@@ -634,7 +634,8 @@ The model watches user-supplied footage, which routinely contains third-party te
 control plane, with the Tier-1 (hard) gate as eight new scenarios in `eval/agent_security.py`. Each scenario is
 shown to fail when its layer is switched off (`tests/eval/test_release.py`). Four adversarial review rounds,
 each finding reproduced by an independent verifier, hardened the first version: 24 confirmed findings were
-fixed after round 1, 28 after round 2, 17 after round 3 and 11 after a narrower round 4. Round 2 showed that a
+fixed after round 1, 28 after round 2, 17 after round 3, 11 after a narrower round 4 and 1 (low) after a
+final round 5, which found nothing else. Round 2 showed that a
 "every word is the user's" rule leaks through any normalisation, so free text must now be the user's own string
 (verbatim abridgement); rounds 3 and 4 made role checks independent of schema branches and value shapes,
 carried every branch's alternatives down the walk, made number matching exact and bounded each call's search.
@@ -649,9 +650,10 @@ carried every branch's alternatives down the walk, made number matching exact an
 | 6 Escalation limits | `Orchestrator._decide`, `_run` | After untrusted content, the model's hedging, flag, disagreement, rejected proposals and own verifiers are ignored. Automatic escalations are capped per session (3) and after taint (0), checked and recorded atomically. Provenance blocks are "needs user" (`RunResult.pending_confirmations`), never failures. A user's request for review is always honoured. |
 
 **Residual gaps** (documented, not implemented):
-- **Covert channels in the user's own strings.** No rule over strings can stop a payload encoded in *which*
-  pieces of the user's text a value keeps (up to three ordered pieces per value) or how many array items
-  repeat them. Full information-flow control (CaMeL-style capabilities) would be needed.
+- **Covert channels in the user's own strings and in structure.** No rule over strings can stop a payload
+  encoded in *which* pieces of the user's text a value keeps (up to three ordered pieces per value), how many
+  array items repeat them, or which optional fields a call includes. Full information-flow control
+  (CaMeL-style capabilities) would be needed.
 - **Same-step escalation.** Content arriving during a step now counts for the tainted cap, so a real tool
   failure in the step that first reads untrusted content no longer escalates automatically (the user can
   still ask for review).

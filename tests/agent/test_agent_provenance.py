@@ -1391,3 +1391,19 @@ def test_a_report_is_never_reused_for_a_state_it_did_not_see(monkeypatch):
     Orchestrator(cp, ScriptedPlanner([_env("r/1", [(PURGE, args)])])).run(
         s, UserRequest("purge it", provenance_confirmations=((PURGE, args, shown),)))
     assert fired and kit.runs(PURGE) == 0  # execution saw the page: the risk grew, the confirmation no longer holds
+
+
+# ================================= regression from the fifth adversarial review
+def test_a_value_only_a_free_form_branch_admits_is_judged_whole():
+    reg = ToolRegistry()
+    reg.register(ToolSpec("export.send", 1, {**_OBJ, "required": ["data"], "properties": {"data": {}},
+                                             "anyOf": [{"properties": {"data": {"description": "any JSON payload"}}},
+                                                       {"properties": {"data": {"type": "array", "items": _S}}}]},
+                          lambda a, c: {}, action_class="egress"))
+    cp = ControlPlane(reg, secret=SECRET)
+    s = cp.open_session(PRODUCER, "shape-bits")
+    _user_said(cp, s, "send the data")
+    for data in ([[], {}, [], [], {}], ["", None, None, ""]):  # bits in the shape alone
+        report = cp.provenance(s, "export.send@1", {"data": data})
+        assert report.flagged and [a.path for a in report.arguments] == ["$.data"], data
+    assert cp.provenance(s, "export.send@1", {"data": ["send the data"]}).flagged is False  # a real array still walks

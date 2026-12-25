@@ -641,9 +641,21 @@ def iter_leaves(arguments: Any, schema: Any, path: str = "$") -> Iterator[tuple[
         yield path, arguments, schema if isinstance(schema, Mapping) else {}, None
 
 
+def _needs_free_form(value: Any, sub: Any) -> bool:
+    """The value is only admitted by a free-form alternative: every alternative with a shape rejects it.
+
+    Such a value is judged whole (as its JSON text); walking it under a shape it does not have would let
+    empty containers and nulls carry data unseen. Roles are unaffected: they are enforced by path.
+    """
+    if _free_form(sub):
+        return True
+    shaped = [b for b in _branches(sub) if any(k in b for k in _SHAPE_KEYWORDS)]
+    return bool(shaped) and len(shaped) < len(_branches(sub)) and all(validate(value, b) for b in shaped)
+
+
 def _iter_child(value: Any, sub: Any, path: str):
     if isinstance(value, (Mapping, list)):
-        if _free_form(sub):
+        if _needs_free_form(value, sub):
             yield path, value, {}, "container"
         else:
             yield from iter_leaves(value, sub, path)
