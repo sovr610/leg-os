@@ -157,6 +157,11 @@ repository and where each landed. Its low-risk defaults (KDA, `kv_heads: 4`, mem
 timestamps, 2-s AV windows) are collected in [`configs/recommended.yaml`](../configs/recommended.yaml)
 and split into proxy-tournament variants; `configs/full.yaml` remains the blueprint baseline.
 
+[`RESEARCH_2026-12.md`](RESEARCH_2026-12.md) updates that review (December 2026). Its §12 lists sixteen
+places in this code where the research says a default or scope should change, for example media parts
+defaulting to `Trust.USER`, the tournament's single-seed loss ranking, and the proxies' MoE sparsity. None
+of them is implemented yet.
+
 ## Not implemented here (next steps on the build program)
 
 * Megatron-Core distributed training (`train/parallel.py` only validates layouts) and a fused

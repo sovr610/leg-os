@@ -2,6 +2,10 @@
 
 *Research snapshot: 2026-11-01. Companion to [`blueprint.md`](blueprint.md) and [`DATASETS.md`](DATASETS.md).*
 
+> **Updated 2026-12-25.** [`RESEARCH_2026-12.md`](RESEARCH_2026-12.md) re-checks this review with primary-source
+> access and adds agentic training, security and evaluation method. Its §13 lists each item here that is now
+> confirmed, updated, contradicted or resolved; where the two differ, the newer document takes precedence.
+
 > **How this was produced.** Five parallel research surveys covered: backbone architecture, MoE and
 > training efficiency, multimodal design, serving, and data / post-training / licensing. Most
 > evidence was read directly from GitHub (tech-report PDFs, configs, READMEs, engine docs).
