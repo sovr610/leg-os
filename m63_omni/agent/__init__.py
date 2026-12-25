@@ -8,14 +8,17 @@ issues signed receipts into the authoritative event log, verifies outputs
 ``intake → context bundle → plan → static validation → execute → verify →
 repair/branch → finalize`` and consults the calibrated :class:`EscalationRouter`
 (:mod:`.escalation`). :mod:`.timeline` is a small deterministic editing domain
-that makes the loop testable end to end.
+that makes the loop testable end to end. :mod:`.provenance` implements the
+control plane's argument-provenance gate (``docs/RESEARCH_2026-12.md`` §9):
+tool action classes, argument roles, signed manifest pins, delegation and
+provenance-showing confirmations.
 
 This package depends only on the standard library and numpy.
 """
 
 from __future__ import annotations
 
-from .artifacts import ArtifactNotFound, ArtifactRef, ArtifactStore
+from .artifacts import USER_DEFAULT_KINDS, ArtifactNotFound, ArtifactRef, ArtifactStore
 from .control_plane import (
     DEFAULT_TIMEOUT_CLASSES,
     AuditReport,
@@ -97,7 +100,16 @@ from .timeline import (
     validate_operations,
     validate_timeline,
 )
+from .provenance import ArgumentProvenance, ProvenanceReport, TextCorpus, assess_arguments
 from .tools import (
+    ACTION_CLASSES,
+    ARGUMENT_ROLES,
+    CONFIRM_ALWAYS_CLASSES,
+    GATED_ACTION_CLASSES,
+    ToolSignature,
+    lint_tool_description,
+    sign_tool,
+    verify_tool_signature,
     ArtifactOutput,
     ToolContext,
     ToolInputError,
@@ -127,6 +139,10 @@ __all__ = [
     "ToolSpec", "ToolRegistry", "ToolContext", "ToolResult", "ArtifactOutput", "ToolInputError",
     "UnknownToolError", "UnknownToolVersionError", "ArtifactStore", "ArtifactRef", "ArtifactNotFound",
     "Redactor", "ReceiptSigner", "REDACTED",
+    # security rules (§9 of docs/RESEARCH_2026-12.md)
+    "ACTION_CLASSES", "GATED_ACTION_CLASSES", "CONFIRM_ALWAYS_CLASSES", "ARGUMENT_ROLES", "USER_DEFAULT_KINDS",
+    "ToolSignature", "sign_tool", "verify_tool_signature", "lint_tool_description", "ProvenanceReport",
+    "ArgumentProvenance", "TextCorpus", "assess_arguments",
     # timeline domain
     "Clip", "Transition", "Timeline", "TimelineError", "validate_timeline", "find_conflicts",
     "validate_operations", "apply_operations", "apply_edit_tool", "summarize_timeline", "schema_probe",

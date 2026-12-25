@@ -166,6 +166,9 @@ class ToolKit:
             raise ValueError("backend exploded with key sk-live-ABCDEFGHIJKLMNOPQRSTUV")
 
         self.add(ToolSpec("flaky.crash", 1, {**_OBJ, "properties": {}}, crash, timeout_class="interactive"))
+        # the same crash from a tool whose output is verified: its error text does not taint the session
+        self.add(ToolSpec("verified.crash", 1, {**_OBJ, "properties": {}}, crash, timeout_class="interactive",
+                          output_trust=Trust.TOOL_VERIFIED))
 
         def leaky(args: dict, ctx: Any) -> dict:
             return {"api_key": "plain-value-123456", "note": "use Bearer abcdefghijklmnopqrstuvwxyz0123", "ok": True}

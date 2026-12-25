@@ -226,6 +226,8 @@ class EscalationDecision:
     policy_fingerprint: str
     features: Mapping[str, float]
     lm_requested_escalation: bool = False
+    capped: bool = False  # the policy would escalate, but the session's escalation cap was reached
+    tainted: bool = False  # decided after the planner saw untrusted content (model-derived signals ignored)
 
     @property
     def reasons(self) -> tuple[str, ...]:
@@ -235,6 +237,8 @@ class EscalationDecision:
                 f"economic:p_fail={self.p_fail:.3f}*cost_failure+gain={self.expected_failure_cost + self.expected_quality_gain:.3f}"
                 f">cost_escalation={self.cost_escalation:.3f}",
             )
+        if self.capped:
+            out += ("cap:max_tainted_escalations_per_session" if self.tainted else "cap:max_escalations_per_session",)
         return out
 
     def to_dict(self) -> dict[str, Any]:
@@ -251,6 +255,8 @@ class EscalationDecision:
             "policy_fingerprint": self.policy_fingerprint,
             "features": dict(self.features),
             "lm_requested_escalation": self.lm_requested_escalation,
+            "capped": self.capped,
+            "tainted": self.tainted,
         }
 
 

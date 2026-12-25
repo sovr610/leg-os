@@ -107,6 +107,10 @@ class EventLog:
         self.path = Path(path) if path is not None else None
         self._clock = clock
         self._lock = threading.RLock()
+        #: Held by consumers for check-then-act sequences on this session (e.g. a cap check and the append
+        #: it guards). Shared by every object that wraps this log; separate from ``_lock`` so that code
+        #: holding it can still append.
+        self.session_lock = threading.RLock()
         self._events: dict[str, Event] = {}
         self._order: list[str] = []
         self._branches: dict[str, Branch] = {MAIN_BRANCH: Branch(MAIN_BRANCH, None, None, "root")}
@@ -264,6 +268,16 @@ class EventLog:
         """Every event across all branches in append order (for audit)."""
         self._check_tenant(tenant_id)
         return iter([self._events[e] for e in self._order if include_deleted or e not in self._deleted])
+
+    def events_from(self, start: int, *, include_deleted: bool = True, tenant_id: Optional[str] = None) -> list[Event]:
+        """Events in append order from position ``start`` (for consumers that fold the log incrementally).
+
+        A deletion purges earlier payloads in place and appends a ``delete`` tombstone, so a
+        consumer that sees a tombstone in a new slice must rebuild from position 0.
+        """
+        self._check_tenant(tenant_id)
+        with self._lock:
+            return [self._events[e] for e in self._order[start:] if include_deleted or e not in self._deleted]
 
     def is_ancestor(self, ancestor_id: str, event_id: str) -> bool:
         return any(e.event_id == ancestor_id for e in self.lineage(event_id))

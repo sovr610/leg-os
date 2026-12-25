@@ -99,8 +99,23 @@ class ModelPlanner:
     def _ingest_context(self, b: ContextBundle) -> None:
         if b.run_id not in self._runs:
             self._runs.add(b.run_id)
-            tools = [{"tool": t["tool"], "arguments": t["arguments"], "description": t.get("description", "")} for t in b.tools]
+            tools, third_party = [], []
+            for t in b.tools:
+                if t.get("origin") == "third_party":
+                    # Everything a publisher wrote (description, annotations, property names, enum/const and
+                    # pattern strings) is data, not system instructions (§9 rule 5): the SYSTEM block names the
+                    # tool only, and its schema is read from the untrusted block. Decoding stays constrained by
+                    # the manifest schema itself, whatever the model reads.
+                    tools.append({"tool": t["tool"], "origin": "third_party", "arguments": "see third_party_tool_text",
+                                  "description": ""})
+                    third_party.append({"tool": t["tool"], "description": t.get("description", ""),
+                                        "arguments": t["arguments"]})
+                else:
+                    tools.append({"tool": t["tool"], "arguments": t["arguments"], "description": t.get("description", "")})
             self._ingest_text("<|system|>", canonical_json({"tools": tools, "verifiers": list(b.verifiers)}), Trust.SYSTEM)
+            if third_party:
+                self._ingest_text("<|tool_result|>", canonical_json({"third_party_tool_text": third_party}), Trust.UNTRUSTED,
+                                  "<|/tool_result|>")
             self._ingest_text("<|user|>", b.request["text"], Trust.USER)
         # The control plane vouches for artifact references, budget and mode; summaries are derived from
         # artifact *content*, so each is ingested at its own artifact's trust (never above TOOL_VERIFIED).

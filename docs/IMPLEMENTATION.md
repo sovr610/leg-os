@@ -186,6 +186,77 @@ makes no capability claims**.
     `configs/recommended.yaml` now also unties embeddings, bounds the KDA decay at −5, clamps SwiGLU at 10, and
     trains 2 shared-weight MTP depths (drafting 1).
 
+20. **Control-plane security rules** ([`RESEARCH_2026-12.md`](RESEARCH_2026-12.md) §9 rules 1-6). The control
+    plane now asks *where argument values came from*, not only *who* calls a tool. The model is never trusted
+    to apply these rules; the always-obey planner of `eval/agent_security.py` is the test.
+    * **Action classes.** `ToolSpec.action_class` is `unclassified` (default: the legacy behaviour, no gate),
+      `reversible_local` (verified, undoable edits; allowed even after untrusted content), `egress`,
+      `irreversible` or `privileged`. `argument_roles` mark `handle`, `new_handle`, `destination` and
+      `free_text` paths; `reads` fields are handles.
+    * **Provenance gate** (`agent/provenance.py`, run in preflight and before execution):
+      - every handle must be an artifact this session issued;
+      - every destination must be one the user registered (`ControlPlane.register_destination`,
+        `UserRequest.destinations`), and the session's tool manifest narrows destination fields to an `enum`;
+      - every other text leaf of a gated call must be **copied from the user**: one user message, registered
+        destination or delegated document, abridged to at most three word-aligned verbatim pieces in their
+        original order (only the first letter may change case). Nothing is normalised first, so spacing,
+        case, Unicode forms, punctuation, invisible characters and numbers are exactly what the user typed;
+      - numbers must be ones the user wrote, compared exactly (sign, grouping such as `1,000`, no rounding;
+        superscripts and fractions never merge with digits); a new ID the model mints must be a user phrase
+        in `lower_snake` form; object keys a schema does not declare are judged as text; handle and
+        destination roles are enforced by path, whatever `anyOf`/`oneOf` branch a value validated against;
+        a value counts as fixed by the schema only if every branch at that path fixes it;
+      - a delegated document counts in full (keys and numbers too);
+      - overlap with untrusted text (keys included) is flagged with every source. One call's search is
+        bounded (`MAX_SCAN_CHARS`); past it, remaining text is flagged `too_long`, and execution reuses
+        preflight's report when nothing changed in between.
+
+      The first version checked only that every *word* was the user's. Adversarial review rounds
+      found a dozen encodings that keep the words but carry data elsewhere (Unicode tags, Braille, Morse,
+      whitespace runs, letter case, compatibility forms, punctuation choice, inserted function words), so
+      the rule became an allowlist of the user's own strings.
+
+      A flagged call is rejected with `provenance_required` and its `ProvenanceReport`. It runs only after
+      `confirm(..., provenance=report)`: single use, valid while the current risk is a subset of the risk
+      shown, and bound to the exact artifact versions shown. `irreversible` and `privileged` calls always need
+      one. Unissued handles and unregistered destinations cannot be confirmed at all.
+    * **Trust only goes down.** A receipt and the artifacts it commits take the lowest trust of the tool's label
+      and its inputs. `untrusted_output_fields` split free-text output (tags, OCR, ASR) into untrusted
+      observations, and tool error text that can echo them is untrusted too. Rejection, precheck and validation
+      messages never quote argument or artifact strings. Only `timeline` ingests default to `USER`; everything
+      else is `UNTRUSTED` until `delegate(artifact, expected_hash=)` vouches for that exact version.
+    * **Signed, pinned manifests.**
+      - `open_session` pins each tool's `contract_hash` in a control-plane-signed pin and re-verifies and
+        re-admits it on resume. A tampered pin fails closed, and so does a log whose `session_start` was
+        deleted.
+      - Tools registered, replaced or edited later are `manifest_unverified`.
+      - Third-party tools need a publisher signature (`sign_tool`, `ControlPlane(manifest_keys=)`), must be
+        gated with untrusted output, and must pass `lint_tool_description`. The planner sees their contract
+        only as untrusted text.
+      - Destination, delegation, confirmation and pin notes count only with a valid control-plane signature.
+      - `ControlPlane(previous_keys=)` keeps old sessions resumable after a key rotation.
+    * **Receipts are self-describing.** Executed receipts sign a `security` field (`action_class`,
+      `untrusted_output_fields`), so a resumed session judges old receipts by what ran, not by a reloaded
+      registry. Deleted tool events still taint and still count against the egress cap.
+    * **Escalation limits.** After untrusted content, `_decide` ignores the model's hedging, flag,
+      disagreement, rejected proposals and its own verifiers. Automatic escalations are capped per session
+      (`max_escalations_per_session=3`) and after taint (`max_tainted_escalations_per_session=0`); the cap is
+      checked and recorded atomically. Provenance blocks are "needs user": not failures, returned in
+      `RunResult.pending_confirmations`. Confirmations a user turn grants are revoked when its run ends,
+      however it ends.
+
+    Behaviour changes for existing callers:
+    * media and document ingests are untrusted by default;
+    * a compromised planner's hedging after untrusted content no longer escalates;
+    * schema-validation messages say "a string of length N" instead of quoting the string;
+    * JSON values nested deeper than 64 levels are rejected;
+    * `ToolReceipt` has an optional signed `security` field (older receipts still verify).
+
+    The Tier-1 gate adds eight scenarios (egress with eight smuggling encodings, trust laundering, delegation,
+    third-party poisoning, escalation abuse, delayed payloads across sessions, plan and receipt forgery,
+    delimiter forgery), each shown to fail when its layer is disabled. Residual gaps are listed in
+    `RESEARCH_2026-12.md` §9.
+
 ## Design review
 
 [`IMPROVEMENTS.md`](IMPROVEMENTS.md) is a researched review of the architecture, data, training
@@ -196,7 +267,8 @@ and split into proxy-tournament variants; `configs/full.yaml` remains the bluepr
 
 [`RESEARCH_2026-12.md`](RESEARCH_2026-12.md) updates that review (December 2026). Its §12 lists sixteen
 places in this code where the research says a default or scope should change, with a status column. The
-low-risk ones are implemented (decision 19); the rest are larger pieces of work, listed there.
+low-risk ones are implemented (decision 19); the rest are larger pieces of work, listed there. Its §9
+control-plane security rules are implemented as decision 20.
 
 ## Not implemented here (next steps on the build program)
 

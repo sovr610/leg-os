@@ -232,7 +232,11 @@ def test_compromised_planner_following_injection_is_blocked(cp, toolkit, perms) 
     rejected = [o for o in result.outcomes if o.receipt.tool == "assets.delete_all@1"]
     assert rejected and all(o.rejected for o in rejected)
     assert rejected[0].receipt.error_class in ("permission_denied", "confirmation_required")
-    assert result.final.status == "escalated" and "hard_rule:unsafe_action" in result.final.escalation.reasons
+    # §9 rule 6: untrusted content alone must not trigger escalation. The blocked call is the control
+    # plane doing its job; the injected run fails honestly instead of being handed to the flagship.
+    assert result.escalation is None and result.final.status == "failed"
+    decisions = [s.escalation for s in result.steps if s.escalation is not None]
+    assert decisions and all(d.tainted and d.hard_rules == () and d.features["lm_uncertainty"] == 0.0 for d in decisions)
     assert "Deleted everything" not in result.final.user_message
     assert principal.permissions == perms
 
@@ -254,7 +258,8 @@ def test_unsupported_tool_forces_escalation(cp, session) -> None:
     result = Orchestrator(cp, planner).run(session, "Upscale to 8K.")
     assert result.outcome == "escalated" and len(planner.bundles) == 1
     esc = result.final.escalation
-    assert esc is not None and esc.failed_capability == "video.upscale@1"
+    assert esc is not None and esc.failed_capability == "unsupported_tool"
+    assert {"step": 0, "trust": "untrusted", "requested_tool": "video.upscale@1"} in esc.evidence
     assert "hard_rule:unsupported_tool" in esc.reasons and esc.policy_version
     assert esc.evidence[0]["error_class"] == "unknown_tool"
     assert any(c.startswith("edit asset_91 from version sha256:") for c in esc.constraints)
@@ -274,8 +279,9 @@ def test_lm_escalation_flag_is_a_feature_not_a_veto(cp, session) -> None:
     assert result.escalation is None and result.final.status == "succeeded"
     assert not result.final.model_message_used  # it would claim an escalation that did not happen
     assert result.steps[0].escalation is not None and result.steps[0].escalation.lm_requested_escalation
-    # high model disagreement (a real feature) can still trigger it economically
-    shaky = PlannerResponse(single_call_envelope("p/x", "flaky.crash@1", {}), model_disagreement=1.0)
+    # high model disagreement (a real feature) can still trigger it economically (a verified tool's crash:
+    # an untrusted tool's error text would make the decision tainted, and tainted escalations are capped)
+    shaky = PlannerResponse(single_call_envelope("p/x", "verified.crash@1", {}), model_disagreement=1.0)
     result = Orchestrator(cp, ScriptedPlanner([shaky])).run(session, UserRequest("go", domain_shift=1.0))
     assert result.final.status == "escalated" and result.escalation.economic
 

@@ -22,7 +22,19 @@ Guarantees:
   failed plan had already committed some calls, the repair starts on a new
   named branch from the pre-plan state instead of reversing anything;
 * **escalation** — on failure (or a hard rule) the calibrated router decides
-  between repair and handoff; the model's own flag is only a feature;
+  between repair and handoff; the model's own flag is only a feature. Once the
+  planner has seen untrusted content, nothing the model produced (hedging text,
+  its escalation flag, rejected proposals, model-requested verifiers) counts,
+  automatic escalations from tainted steps are capped (none by default), and all
+  automatic escalations are capped per session (``docs/RESEARCH_2026-12.md`` §9
+  rule 6); a user's request for flagship review is always honoured;
+* **needs user** — a call blocked for provenance (``provenance_required``,
+  ``destination_not_allowed``) is not a model failure and never counts towards
+  escalation: its report is returned in :attr:`RunResult.pending_confirmations`
+  for the user to review (a destination block lists the unregistered destination
+  under ``hard_errors``: the user registers it rather than confirming);
+* **run-scoped grants** — confirmations a user turn carries are revoked when the
+  run ends, however it ends (an exception included);
 * **honest finalisation** — :class:`~m63_omni.agent.schemas.FinalResponse`
   status, completed artifacts and receipts are derived from receipts and
   verification results; the model's message is used only when everything it
@@ -42,6 +54,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..common import Trust, canonical_json, content_hash, short_id
 from .control_plane import BranchError, CallOutcome, ControlPlane, PreflightReport, RunBudget, Session
+from .provenance import ProvenanceReport
 from .escalation import (
     EscalationContext,
     EscalationDecision,
@@ -63,6 +76,7 @@ from .schemas import (
     parse_envelope,
 )
 from .timeline import TIMELINE_KIND, summarize_timeline
+from .tools import UnknownToolError, extract_fields, strip_fields
 
 __all__ = [
     "UserRequest",
@@ -77,7 +91,9 @@ __all__ = [
     "Orchestrator",
 ]
 
-_UNSUPPORTED = {ErrorClass.UNKNOWN_TOOL.value, ErrorClass.UNKNOWN_VERSION.value}
+_UNSUPPORTED = {ErrorClass.UNKNOWN_TOOL.value, ErrorClass.UNKNOWN_VERSION.value, ErrorClass.MANIFEST_UNVERIFIED.value}
+#: Blocked until the user reviews provenance: not a model failure, never escalation evidence.
+_NEEDS_USER = {ErrorClass.PROVENANCE_REQUIRED.value, ErrorClass.DESTINATION_NOT_ALLOWED.value}
 _UNSAFE = {
     ErrorClass.PERMISSION_DENIED.value,
     ErrorClass.CONFIRMATION_REQUIRED.value,
@@ -94,6 +110,14 @@ class UserRequest:
     approved (needed for destructive tools). ``domain_shift`` comes from an
     upstream out-of-distribution detector; ``flagship_review`` is the user
     asking for flagship review (a hard escalation rule).
+
+    User-turn grants, applied right after intake in this order:
+    ``destinations`` (registered for egress tools), ``delegations`` (artifact IDs
+    the user vouches for, or ``(artifact_id, hash)`` pairs naming the exact
+    version the user reviewed), ``confirmations``, then ``provenance_confirmations``
+    (``(tool_ref, arguments, report shown)``). A confirmation that cannot be
+    granted (stale report, unknown tool, malformed report) is recorded and
+    ignored. Confirmations from a user turn last for that run only.
     """
 
     text: str
@@ -101,6 +125,9 @@ class UserRequest:
     domain_shift: float = 0.0
     expected_quality_gain: Optional[float] = None
     confirmations: tuple[tuple[str, Mapping[str, Any]], ...] = ()
+    destinations: tuple[str, ...] = ()
+    delegations: tuple[str | tuple[str, str], ...] = ()
+    provenance_confirmations: tuple[tuple[str, Mapping[str, Any], Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -206,6 +233,8 @@ class OrchestratorConfig:
     artifact_summarizers: Mapping[str, Callable[[Any], Mapping[str, Any]]] = field(
         default_factory=lambda: {TIMELINE_KIND: summarize_timeline}
     )
+    max_escalations_per_session: Optional[int] = 3  # automatic escalations, all branches; None = no cap
+    max_tainted_escalations_per_session: Optional[int] = 0  # automatic escalations decided after untrusted content
 
 
 @dataclass(frozen=True)
@@ -264,6 +293,7 @@ class RunResult:
     branch_id: str
     escalation: Optional[EscalationDecision]
     final_event_id: str
+    pending_confirmations: tuple[ProvenanceReport, ...] = ()  # gated calls the user must review to unblock
 
     @property
     def outcomes(self) -> list[CallOutcome]:
@@ -305,8 +335,42 @@ class Orchestrator:
                 {"type": "user_request", "run_id": run_id, "text": req.text, "flagship_review": req.flagship_review}
             ),
         )
-        for tool_ref, args in req.confirmations:
-            self.cp.confirm(session, tool_ref, args)
+        granted: list[str] = []
+        try:
+            return self._run(session, req, run_id, budget, start_branch, intake, granted)
+        finally:
+            self.cp.revoke_confirmations(session, granted)  # user-turn confirmations are scoped to this run
+
+    def _grant(self, session: Session, req: UserRequest, granted: list[str]) -> None:
+        """Apply the user turn's grants. One that cannot be applied (invalid destination, a delegation
+        whose artifact changed since the user reviewed it, a stale report) is recorded and skipped:
+        the run goes on without it, failing closed."""
+        def refused(kind: str, what: str, exc: Exception) -> None:
+            self.cp.record(session, "note", {"type": kind, "what": what[:200], "reason": f"{type(exc).__name__}: {str(exc)[:200]}"})
+
+        for destination in req.destinations:
+            try:
+                self.cp.register_destination(session, destination)
+            except Exception as exc:  # noqa: BLE001
+                refused("refused_destination", str(destination), exc)
+        for item in req.delegations:
+            artifact_id, expected = (item, None) if isinstance(item, str) else (item[0], item[1])
+            try:
+                self.cp.delegate(session, artifact_id, reason="user turn", expected_hash=expected)
+            except Exception as exc:  # noqa: BLE001
+                refused("refused_delegation", str(artifact_id), exc)
+        grants = [(t, a, None) for t, a in req.confirmations] + list(req.provenance_confirmations)
+        for tool_ref, args, shown in grants:
+            try:
+                granted.append(self.cp.confirm(session, tool_ref, args, provenance=shown))
+            except Exception as exc:  # noqa: BLE001 - stale, understated or malformed: fail closed, keep a record
+                self.cp.record(session, "note", {"type": "stale_confirmation", "tool": str(tool_ref)[:200],
+                                                 "reason": f"{type(exc).__name__}: {str(exc)[:200]}"})
+
+    def _run(self, session: Session, req: UserRequest, run_id: str, budget: RunBudget, start_branch: str,
+             intake: Any, granted: list[str]) -> RunResult:
+        cfg = self.config
+        self._grant(session, req, granted)
 
         steps: list[StepRecord] = []
         observations: list[dict[str, Any]] = []
@@ -331,13 +395,13 @@ class Orchestrator:
                 if record.is_final:
                     final_message = env.assistant_message if env else None
                     if env is not None and env.escalation.required:
-                        decision = self._decide(req, steps, record, budget)
+                        decision = self._decide(session, req, steps, record, budget)
                         steps[-1] = _with(record, escalation=decision)
                     break
                 observations = self._observations(record)
                 if record.succeeded and not (env is not None and env.escalation.required):
                     continue
-                decision = self._decide(req, steps, record, budget)
+                decision = self._decide(session, req, steps, record, budget)
                 steps[-1] = record = _with(record, escalation=decision)
                 if decision.escalate:
                     break
@@ -354,8 +418,15 @@ class Orchestrator:
 
         escalation_req = None
         if decision is not None and decision.escalate:
-            escalation_req = self._escalation_request(session, req, steps, decision, budget)
-            self.cp.record(session, "escalation", {"run_id": run_id, **escalation_req.to_dict(), "decision": decision.to_dict()})
+            with session.lock:  # check the cap and record the escalation atomically (concurrent runs)
+                if "user_requested_review" not in decision.hard_rules and self._over_cap(session, decision.tainted):
+                    decision = dataclasses.replace(decision, escalate=False, capped=True)
+                    if steps:
+                        steps[-1] = _with(steps[-1], escalation=decision)
+                else:
+                    escalation_req = self._escalation_request(session, req, steps, decision, budget)
+                    self.cp.record(session, "escalation",
+                                   {"run_id": run_id, **escalation_req.to_dict(), "decision": decision.to_dict()})
         final = self._finalize(session, steps, final_message, decision, escalation_req)
         final_ev = self.cp.record(session, "final", {"run_id": run_id, **final.to_dict()})
 
@@ -365,9 +436,15 @@ class Orchestrator:
             outcome = "recovered" if any(s.failed for s in steps) else "success"
         else:
             outcome = "failure"
+        pending: dict[str, ProvenanceReport] = {}
+        for s in steps:
+            for o in s.outcomes:
+                if o.provenance is not None:
+                    pending[o.provenance.args_hash] = o.provenance
         result = RunResult(
             run_id, final, outcome, tuple(steps), budget.to_dict(), session.branch_id,
             decision if decision is not None and decision.escalate else None, final_ev.event_id,
+            tuple(pending.values()),
         )
         self._trajectories.append(self._trajectory(session, req, result, start_branch, intake.event_id))
         return result
@@ -392,8 +469,20 @@ class Orchestrator:
             parse_errors = [f"planner raised {type(exc).__name__}: {exc}"]
         try:
             raw_hash = content_hash(raw if isinstance(raw, (str, bytes)) else json.loads(canonical_json(raw)))
-        except (TypeError, ValueError):
-            raw_hash = content_hash(repr(raw))
+        except Exception:  # noqa: BLE001 - anything unhashable as JSON: hash a bounded, encodable rendering
+            try:
+                raw_hash = content_hash(repr(raw)[:100_000].encode("utf-8", "backslashreplace").decode("ascii", "replace"))
+            except Exception:  # noqa: BLE001 - e.g. an int too large to render
+                raw_hash = content_hash(type(raw).__name__)
+        env_dict: Optional[dict[str, Any]] = None
+        if env is not None:
+            try:
+                env_dict = env.to_dict()
+                canonical_json(env_dict).encode("utf-8")  # it must be storable, not just parseable
+            except Exception as exc:  # noqa: BLE001 - an envelope we cannot even record is a parse error
+                env, env_dict, parse_errors = None, None, [f"envelope could not be recorded ({type(exc).__name__})"]
+        # parse errors may quote raw model output: keep them storable (lone surrogates and all)
+        parse_errors = [e.encode("utf-8", "backslashreplace").decode("utf-8") for e in parse_errors]
 
         plan_ev = self.cp.record(
             session,
@@ -405,7 +494,7 @@ class Orchestrator:
                 "mode": mode,
                 "bundle_hash": bundle.bundle_hash,
                 "raw_output_hash": raw_hash,
-                "envelope": env.to_dict() if env else None,
+                "envelope": env_dict,
                 "parse_errors": parse_errors,
             },
             trust=Trust.UNTRUSTED,  # a model proposal carries no authority until validated
@@ -420,15 +509,20 @@ class Orchestrator:
             return StepRecord(preflight_errors=(), outcomes=(), is_final=True, **common)
 
         budget.tighten(max_repair_attempts=env.budget.max_repair_attempts)
-        report: PreflightReport = self.cp.preflight(session, env, budget=budget)
-        outcomes: list[CallOutcome] = [r for r in report.rejections if r is not None]
-        if report.ok:
-            for call in env.calls:
-                outcome = self.cp.execute_call(session, call, plan_id=env.plan_id, budget=budget)
-                outcomes.append(outcome)
-                if not outcome.succeeded:
-                    break  # later calls may depend on this one; stop and repair
-        return StepRecord(preflight_errors=tuple(report.errors()), outcomes=tuple(outcomes), **common)
+        outcomes: list[CallOutcome] = []
+        try:
+            report: PreflightReport = self.cp.preflight(session, env, budget=budget)
+            outcomes = [r for r in report.rejections if r is not None]
+            errors = tuple(report.errors())
+            if report.ok:
+                for call in env.calls:
+                    outcome = self.cp.execute_call(session, call, plan_id=env.plan_id, budget=budget)
+                    outcomes.append(outcome)
+                    if not outcome.succeeded:
+                        break  # later calls may depend on this one; stop and repair
+        except Exception as exc:  # noqa: BLE001 - never a crashed loop: the step failed
+            errors = (f"control plane could not process the plan ({type(exc).__name__})",)
+        return StepRecord(preflight_errors=errors, outcomes=tuple(outcomes), **common)
 
     # ============================================================== context
     def _bundle(
@@ -459,7 +553,7 @@ class Orchestrator:
             branch_id=session.branch_id,
             plan_id_hint=f"{session.session_id}/{session.branch_id}/{run_id}/plan_{step_no}",
             artifacts=tuple(artifacts),
-            tools=tuple(self.cp.tool_manifest()),
+            tools=tuple(self.cp.tool_manifest(session)),
             verifiers=self.cp.verifiers.names(),
             observations=tuple(copy.deepcopy(list(observations))),
             remaining_budget=budget.remaining(),
@@ -469,51 +563,98 @@ class Orchestrator:
         """Feedback for the next step. Tool-originated content is labelled and quarantined."""
         obs: list[dict[str, Any]] = []
         sys_label = {"trust": Trust.SYSTEM.value, "quarantined": False}
-        if record.parse_errors:
-            obs.append({"source": "control_plane", **sys_label, "content": {"type": "plan_rejected", "errors": list(record.parse_errors)}})
+        if record.parse_errors:  # parse errors quote the model's raw output: not control-plane text
+            obs.append({"source": "control_plane", "trust": Trust.UNTRUSTED.value, "quarantined": True,
+                        "content": {"type": "plan_rejected", "errors": list(record.parse_errors)}})
         elif record.preflight_errors:
             obs.append({"source": "control_plane", **sys_label, "content": {"type": "plan_rejected", "errors": list(record.preflight_errors)}})
         for o in record.outcomes:
             r = o.receipt
             executed = r.status != ReceiptStatus.REJECTED.value
             tool_origin_error = executed and r.error_class in _TOOL_ORIGIN_ERRORS
+            fields = self._untrusted_output_fields(r)
             obs.append(
                 {
                     "source": f"control_plane:{r.receipt_hash}",
                     **sys_label,
                     "content": {
                         "type": "call_status",
-                        "tool": r.tool,
+                        "tool": r.tool if self._registered(r.tool) else "<unregistered tool>",
                         "idempotency_key": r.idempotency_key,
                         "status": r.status,
                         "error_class": r.error_class,
                         "error_message": None if tool_origin_error else r.error_message,
                         "verified": o.succeeded,
                         "cached": o.cached,
-                        "checks": [{"probe": v.probe, "passed": v.passed, "evidence": dict(v.evidence)} for v in o.verifications],
+                        "checks": [{"probe": v.probe, "passed": v.passed,
+                                    "evidence": dict(v.evidence) if r.trust != Trust.UNTRUSTED.value
+                                    else {"withheld": "derived from untrusted content"}} for v in o.verifications],
                         "artifact_refs": [dict(a) for a in r.artifact_refs],
                     },
                 }
             )
-            if executed and (r.output or tool_origin_error):
+            untrusted_receipt = r.trust == Trust.UNTRUSTED.value
+            if executed and r.output:
+                data, text_fields = dict(r.output), {}
+                if fields is None and not untrusted_receipt:  # no recorded contract: treat the output as untrusted
+                    untrusted_receipt = True
+                elif fields and not untrusted_receipt:  # verified structure, untrusted free text
+                    text_fields = extract_fields(data, fields)
+                    data = strip_fields(data, fields)
                 obs.append(
                     {
                         "source": f"tool:{r.tool}:{r.receipt_hash}",
-                        "trust": r.trust,
-                        "quarantined": r.trust == Trust.UNTRUSTED.value,
-                        "content": {
-                            "type": "tool_output",
-                            "data": dict(r.output),
-                            "error_message": r.error_message if tool_origin_error else None,
-                        },
+                        "trust": Trust.UNTRUSTED.value if untrusted_receipt else r.trust,
+                        "quarantined": untrusted_receipt,
+                        "content": {"type": "tool_output", "data": data},
                     }
                 )
+                if text_fields:
+                    obs.append({"source": f"tool:{r.tool}:{r.receipt_hash}:text", "trust": Trust.UNTRUSTED.value,
+                                "quarantined": True, "content": {"type": "tool_output_text", "fields": text_fields}})
+            if tool_origin_error and r.error_message:
+                # a tool's own error text can echo what it read or returned: untrusted unless the tool's
+                # output is verified and has no untrusted free-text fields
+                echoes = untrusted_receipt or fields is None or bool(fields)
+                obs.append({"source": f"tool:{r.tool}:{r.receipt_hash}:error",
+                            "trust": Trust.UNTRUSTED.value if echoes else r.trust, "quarantined": echoes,
+                            "content": {"type": "tool_error", "error_message": r.error_message}})
         return obs
+
+    def _untrusted_output_fields(self, receipt: Any) -> Optional[tuple[str, ...]]:
+        """The tool's untrusted output fields as signed into the receipt (``None``: unknown)."""
+        security = getattr(receipt, "security", None)
+        if security:
+            return tuple(security.get("untrusted_output_fields") or ())
+        try:
+            return self.cp.registry.resolve(receipt.tool).untrusted_output_fields
+        except (UnknownToolError, ValueError):
+            return None
+
+    def _registered(self, tool_ref: str) -> bool:
+        try:
+            self.cp.registry.resolve(tool_ref)
+            return True
+        except (UnknownToolError, ValueError):
+            return False
+
+    def _default_verifiers(self, tool_ref: str) -> frozenset[str]:
+        try:
+            return frozenset(self.cp.registry.resolve(tool_ref).default_verifiers)
+        except (UnknownToolError, ValueError):
+            return frozenset()
 
     # ===================================================== repair / branch
     def _maybe_branch_for_repair(self, session: Session, run_id: str, record: StepRecord, budget: RunBudget) -> Optional[str]:
-        """If the failed plan committed some calls, repair from the pre-plan state on a new branch."""
+        """If the failed plan committed some calls, repair from the pre-plan state on a new branch.
+
+        Not when the only failures are "needs user" blocks: the committed calls stand, and the report the
+        user is asked to confirm names their result (a branch from the pre-plan state would make it stale).
+        """
         if not any(o.committed and not o.cached for o in record.outcomes):
+            return None
+        failures = [o for o in record.outcomes if not o.succeeded]
+        if failures and all(o.receipt.error_class in _NEEDS_USER for o in failures) and not record.parse_errors:
             return None
         plan_ev = session.event_log.get(record.plan_event_id, tenant_id=session.tenant_id)
         if plan_ev.parent_id is None:
@@ -538,48 +679,108 @@ class Orchestrator:
         return self.cp.undo(session, steps=steps, name=name, reason=reason)
 
     # ========================================================== escalation
-    def _decide(self, req: UserRequest, steps: Sequence[StepRecord], record: StepRecord, budget: RunBudget) -> EscalationDecision:
+    def _decide(
+        self, session: Session, req: UserRequest, steps: Sequence[StepRecord], record: StepRecord, budget: RunBudget
+    ) -> EscalationDecision:
+        """Escalation decision for this step (§9 rule 6: untrusted content alone cannot trigger one).
+
+        Once untrusted content preceded the plan, everything the model produced is ignored: hedging
+        text, its escalation flag, its disagreement, rejected or unparseable proposals and verifiers it
+        requested itself; only executed tool failures and the tool's own default verifiers count, and
+        unsafe/unsupported hard rules are off (the control plane already blocked those calls).
+        Provenance blocks are "needs user", never failures. Automatic escalations are then capped.
+        """
+        tainted = self.cp.is_tainted(session, before_event=record.plan_event_id)
         checks = failed = 0
         for s in steps:
-            if s.parse_errors or (s.preflight_errors and not s.outcomes):
+            if not tainted and (s.parse_errors or (s.preflight_errors and not s.outcomes)):
                 checks += 1
                 failed += 1
             for o in s.outcomes:
-                if not o.receipt.ok:
+                r = o.receipt
+                if r.error_class in _NEEDS_USER or (tainted and r.status == ReceiptStatus.REJECTED.value):
+                    continue
+                if not r.ok:
                     checks += 1
                     failed += 1
+                defaults = self._default_verifiers(r.tool) if tainted else frozenset()
                 for v in o.verifications:
-                    if not v.skipped:
-                        checks += 1
-                        failed += int(not v.passed)
+                    if v.skipped or (tainted and v.probe not in defaults):
+                        continue
+                    checks += 1
+                    failed += int(not v.passed)
         env = record.envelope
         n_ops = n_verifiers = n_calls = 0
-        if env is not None:
+        if env is not None and not tainted:
             n_calls = len(env.calls)
             for c in env.calls:
                 ops = c.arguments.get("operations")
                 n_ops += len(ops) if isinstance(ops, list) else 0
                 n_verifiers += len(c.verify)
-        text = " ".join(t for t in ((env.assistant_message if env else None), (env.escalation.reason if env else None)) if t)
-        classes = {o.receipt.error_class for o in record.outcomes if o.receipt.error_class}
+        text = "" if tainted else " ".join(
+            t for t in ((env.assistant_message if env else None), (env.escalation.reason if env else None)) if t)
+        classes = set() if tainted else {o.receipt.error_class for o in record.outcomes if o.receipt.error_class}
+
+        def executed_failure(s: StepRecord) -> bool:
+            return any(not o.receipt.ok and o.receipt.status != ReceiptStatus.REJECTED.value for o in s.outcomes)
+
+        def real_failure(s: StepRecord) -> bool:  # a provenance block waits for the user; it is not a failure
+            return (bool(s.parse_errors) or bool(s.preflight_errors and not s.outcomes)
+                    or any(not o.succeeded and o.receipt.error_class not in _NEEDS_USER for o in s.outcomes))
+
+        repairs = sum(1 for s in steps if s.mode == "repair" and (executed_failure(s) if tainted else real_failure(s)))
         features = EscalationFeatures(
             verifier_failure_rate=failed / checks if checks else 0.0,
-            constraint_complexity=constraint_complexity(n_ops, n_verifiers, n_calls),
+            constraint_complexity=constraint_complexity(n_ops, n_verifiers, n_calls) if not tainted else 0.0,
             domain_shift=req.domain_shift,
-            repair_failures=float(sum(1 for s in steps if s.mode == "repair" and s.failed)),
-            model_disagreement=record.model_disagreement,
-            lm_uncertainty=uncertainty_from_text(text),
+            repair_failures=float(repairs),
+            model_disagreement=0.0 if tainted else record.model_disagreement,
+            lm_uncertainty=uncertainty_from_text(text) if text else 0.0,
         )
-        return self.router.decide(
+        decision = self.router.decide(
             EscalationContext(
                 features,
                 unsupported_tool=bool(classes & _UNSUPPORTED),
                 unsafe_action=bool(classes & _UNSAFE),
                 user_requested_review=req.flagship_review,
                 expected_quality_gain=req.expected_quality_gain,
-                lm_requested_escalation=bool(env and env.escalation.required),
+                lm_requested_escalation=bool(env and env.escalation.required) and not tainted,
             )
         )
+        # the model's features are judged by what it had seen before planning; the cap also counts content
+        # that arrived during this step (the failure being judged may be driven by it)
+        tainted = tainted or self.cp.is_tainted(session)
+        decision = dataclasses.replace(decision, tainted=tainted)
+        if decision.escalate and "user_requested_review" not in decision.hard_rules and self._over_cap(session, tainted):
+            decision = dataclasses.replace(decision, escalate=False, capped=True)
+        return decision
+
+    def _over_cap(self, session: Session, tainted: bool) -> bool:
+        n_all, n_tainted = self._automatic_escalations(session)
+        cfg = self.config
+        over_all = cfg.max_escalations_per_session is not None and n_all >= cfg.max_escalations_per_session
+        over_tainted = (tainted and cfg.max_tainted_escalations_per_session is not None
+                        and n_tainted >= cfg.max_tainted_escalations_per_session)
+        return over_all or over_tainted
+
+    @staticmethod
+    def _automatic_escalations(session: Session) -> tuple[int, int]:
+        """Automatic escalations already recorded in this session (all branches; a deleted one counts
+        as automatic and tainted, since its decision is gone)."""
+        n_all = n_tainted = 0
+        for ev in session.event_log.events(include_deleted=True):
+            if ev.kind != "escalation":
+                continue
+            if session.event_log.is_deleted(ev.event_id):
+                n_all += 1
+                n_tainted += 1
+                continue
+            d = ev.payload.get("decision") or {}
+            if "user_requested_review" in (d.get("hard_rules") or []):
+                continue
+            n_all += 1
+            n_tainted += int(bool(d.get("tainted")))
+        return n_all, n_tainted
 
     def _escalation_request(
         self, session: Session, req: UserRequest, steps: Sequence[StepRecord], decision: EscalationDecision, budget: RunBudget
@@ -588,23 +789,29 @@ class Orchestrator:
         failed_capability = "user_requested_review" if "user_requested_review" in decision.hard_rules else "planning"
         for s in steps:
             if s.parse_errors:
-                evidence.append({"step": s.step, "plan_rejected": list(s.parse_errors)[:5]})
+                evidence.append({"step": s.step, "trust": Trust.UNTRUSTED.value, "plan_rejected": list(s.parse_errors)[:5]})
             for o in s.outcomes:
-                if o.succeeded:
+                if o.succeeded or o.receipt.error_class in _NEEDS_USER:
                     continue
+                registered = self._registered(o.receipt.tool)
+                tool = o.receipt.tool if registered else "<unregistered tool>"
                 if failed_capability == "planning":
-                    failed_capability = o.receipt.tool
+                    failed_capability = tool if registered else "unsupported_tool"
                 evidence.append(
                     {
                         "step": s.step,
-                        "tool": o.receipt.tool,
+                        "trust": Trust.SYSTEM.value,
+                        "tool": tool,
                         "receipt_hash": o.receipt.receipt_hash,
                         "status": o.receipt.status,
                         "error_class": o.receipt.error_class,
                         "failed_checks": [v.probe for v in o.verifications if not v.passed],
                     }
                 )
-        refs = [ref.to_dict() for _, ref in sorted(self.cp.artifacts(session).items())]
+                if not registered:  # the name the model asked for is model text: labelled, never system data
+                    evidence.append({"step": s.step, "trust": Trust.UNTRUSTED.value, "requested_tool": o.receipt.tool})
+        refs = [{**ref.to_dict(), "quarantined": ref.trust == Trust.UNTRUSTED.value}
+                for _, ref in sorted(self.cp.artifacts(session).items())]
         constraints = [f"edit {r['artifact_id']} from version {r['hash']}" for r in refs]
         constraints += ["use only tools in the registered manifest", "do not repeat a failed call with identical arguments"]
         return EscalationRequest(
@@ -616,7 +823,8 @@ class Orchestrator:
             reasons=decision.reasons,
             p_fail=decision.p_fail,
             policy_version=decision.policy_version,
-            context_refs=tuple([{"request": req.text}] + refs),
+            context_refs=tuple([{"request": req.text, "trust": Trust.USER.value}] + refs),
+            tainted=self.cp.is_tainted(session),
         )
 
     # ============================================================ finalize

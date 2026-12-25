@@ -21,9 +21,18 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from ..common import canonical_json, content_hash
+from ..common import Trust, canonical_json, content_hash
 
-__all__ = ["ArtifactRef", "ArtifactNotFound", "ArtifactStore"]
+__all__ = ["ArtifactRef", "ArtifactNotFound", "ArtifactStore", "USER_DEFAULT_KINDS", "default_ingest_trust"]
+
+#: Artifact kinds the user authors through the control plane itself. Everything else (media,
+#: documents, captions, transcripts, OCR, metadata, web pages...) carries third-party content and
+#: is ingested UNTRUSTED unless the caller says otherwise (fail closed; docs/RESEARCH_2026-12.md §9 rule 4).
+USER_DEFAULT_KINDS = frozenset({"timeline"})
+
+
+def default_ingest_trust(kind: str) -> Trust:
+    return Trust.USER if kind in USER_DEFAULT_KINDS else Trust.UNTRUSTED
 
 
 class ArtifactNotFound(KeyError):

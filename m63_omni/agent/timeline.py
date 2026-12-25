@@ -126,7 +126,7 @@ OPERATION_SCHEMAS: dict[str, dict[str, Any]] = {
             "asset_id": _ID,
             "start_ms": _MS,
             "end_ms": _MS,
-            "after_clip_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 128},
+            "after_clip_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 128, "pattern": _ID["pattern"]},
         },
     },
     "delete": {
@@ -553,6 +553,7 @@ def apply_edit_tool(*, cost: float = 1.0) -> ToolSpec:
         writes=("timeline_id",),
         default_verifiers=("timeline_schema",),
         precheck=_apply_edit_precheck,
+        action_class="reversible_local",  # verified, undoable edits on the session branch (§9 rule 1)
         output_schema={
             "type": "object",
             "additionalProperties": False,

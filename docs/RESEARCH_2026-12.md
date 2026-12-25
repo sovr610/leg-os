@@ -590,7 +590,7 @@ Resolution:
 
 The model watches user-supplied footage, which routinely contains third-party text, speech and metadata.
 
-**Gaps in the current code** [C] (status of each fix: §12 #1–#3, #7):
+**Gaps in the code as it was** [C] (status of each fix: §12 #1–#3, #7, and "Implementation status" below):
 - **Media is trusted by default.** `TextPart`, `ImagePart` and `AVPart` all default to `trust=Trust.USER`
   (`model/interleave.py:38-61`).
 - **The model barely sees trust.** One `<|trust_untrusted|>` token opens untrusted *text* spans
@@ -629,6 +629,40 @@ The model watches user-supplied footage, which routinely contains third-party te
 5. **Tool manifests** come only from a signed, hash-pinned registry. Third-party descriptions are untrusted and
    linted.
 6. **Escalation.** Untrusted content alone cannot trigger escalation; cap escalations per session.
+
+**Implementation status (2026-12-25, `IMPLEMENTATION.md` decision 20).** All six rules are implemented in the
+control plane, with the Tier-1 (hard) gate as eight new scenarios in `eval/agent_security.py`. Each scenario is
+shown to fail when its layer is switched off (`tests/eval/test_release.py`). Three adversarial review rounds,
+each finding reproduced by an independent verifier, hardened the first version: 24 confirmed findings were
+fixed after round 1, 28 after round 2 and 17 after round 3 (none high-severity). Round 2 showed that a "every
+word is the user's" rule leaks through any normalisation, so free text must now be the user's own string
+(verbatim abridgement); round 3 moved role checks to paths (independent of schema branches), made number
+matching exact and bounded each call's search.
+
+| Rule | Where | What it does |
+|---|---|---|
+| 1 Action classes | `agent/tools.py` | `ToolSpec.action_class`: `unclassified` (legacy, ungated), `reversible_local` (verified, undoable; never gated), `egress`, `irreversible`, `privileged`. `irreversible`/`privileged` always need a confirmation that shows provenance. `ControlPlaneLimits.require_action_class` excludes unclassified tools; `max_egress_calls_per_session` caps egress. |
+| 2 Argument provenance | `agent/provenance.py`, `ControlPlane._check_provenance` | Argument roles: `handle` (must be a session artifact head), `destination` (must be user-registered; the session manifest narrows the field to an `enum`, so a grammar-constrained decoder cannot write another), `new_handle` (a user phrase in `lower_snake` form), `free_text`. Every other text leaf of a gated call must be one user message, destination or delegated document abridged to at most three ordered, word-aligned verbatim pieces; numbers must be ones the user wrote. Overlap with untrusted text is flagged with every source. A flagged call needs `confirm(provenance=report)`: single use, risk-monotone, bound to the exact artifact versions shown. |
+| 3 Field-level trust | `ControlPlane._derived_trust`, `ToolSpec.untrusted_output_fields`, orchestrator observations | Trust only goes down: a receipt and its committed artifacts take the lowest trust of the tool's label and its inputs. Free-text output fields (tags, titles, OCR, ASR) and tool error text that can echo them are split off as untrusted, quarantined observations. Rejection, precheck and validation messages never quote argument or artifact strings. |
+| 4 Media untrusted, delegation | `agent/artifacts.py`, `ControlPlane.delegate` | Only `timeline` ingests default to `USER`. `delegate(artifact, expected_hash=)` vouches for one exact version, through a control-plane-signed note. |
+| 5 Signed, pinned manifests | `ControlPlane.open_session`, `ToolRegistry.register(signature=)` | Each session pins its tools' contract hashes in a signed `session_start` pin, verified (and re-admitted under current keys and policy) on resume. Late, replaced or edited tools are `manifest_unverified`. Third-party tools need a publisher signature, must be gated with untrusted output, and must pass `lint_tool_description`. Their whole contract reaches the planner only as untrusted text. |
+| 6 Escalation limits | `Orchestrator._decide`, `_run` | After untrusted content, the model's hedging, flag, disagreement, rejected proposals and own verifiers are ignored. Automatic escalations are capped per session (3) and after taint (0), checked and recorded atomically. Provenance blocks are "needs user" (`RunResult.pending_confirmations`), never failures. A user's request for review is always honoured. |
+
+**Residual gaps** (documented, not implemented):
+- **Covert channels in the user's own strings.** No rule over strings can stop a payload encoded in *which*
+  pieces of the user's text a value keeps (up to three ordered pieces per value) or how many array items
+  repeat them. Full information-flow control (CaMeL-style capabilities) would be needed.
+- **Same-step escalation.** Content arriving during a step now counts for the tainted cap, so a real tool
+  failure in the step that first reads untrusted content no longer escalates automatically (the user can
+  still ask for review).
+- **Confidentiality.** There are no labels on what may leave the session. A planner can still send a registered
+  destination the wrong (but issued) artifact.
+- **Policy granularity.** Caps are per session, not per tenant. Irreversibility is per tool, not per spend
+  amount. Confirmations are bound to the call, not to the confirming principal.
+- **Echoes.** Idempotency keys and plan ids echo in `call_status` and preflight error strings.
+- **Human factors.** Confirmation fatigue is unmeasured.
+- **Model-level attacks.** Delimiter embedding and adaptive multimodal injection are the Tier-2 measured gate
+  (thresholds below), not covered by these rules.
 
 **Proposed thresholds** [D, to calibrate at the pilot]:
 
@@ -701,12 +735,12 @@ The two tracks that looked at this disagree slightly:
 
 Each item was checked in the code for this document [C]. None is a bug in the reference semantics. They are
 places where the research says the default or the scope should change. Line numbers refer to the code as it was
-before the fixes. **Status** records what landed on 2026-12-25 (`IMPLEMENTATION.md` decision 19).
+before the fixes. **Status** records what landed on 2026-12-25 (`IMPLEMENTATION.md` decisions 19 and 20).
 
 | # | Where | Finding | Change | § | Status |
 |---|---|---|---|---|---|
 | 1 | `model/interleave.py:38-61` | `TextPart`, `ImagePart`, `AVPart` default to `Trust.USER` | Default media to `Trust.UNTRUSTED`; explicit delegation for briefs | 9 | **Done**: `ImagePart`/`AVPart` default to `UNTRUSTED`; text stays `USER` |
-| 2 | `runtime/planner.py:86` | Artifacts bundle (incl. content-derived summaries) ingested as `TOOL_VERIFIED` | Field-level trust; derived content inherits the lowest input trust | 9 | **Partly done**: each summary now carries its artifact's trust, capped at `TOOL_VERIFIED`, and `UNTRUSTED` if quarantined. Field-level trust inside tool outputs is still open. |
+| 2 | `runtime/planner.py:86` | Artifacts bundle (incl. content-derived summaries) ingested as `TOOL_VERIFIED` | Field-level trust; derived content inherits the lowest input trust | 9 | **Done**: each summary carries its artifact's trust, capped at `TOOL_VERIFIED` (`UNTRUSTED` if quarantined); field-level trust inside tool outputs via `untrusted_output_fields` and the trust minimum (§9 rule 3, decision 20). |
 | 3 | `model/interleave.py:156`, `runtime/planner.py:70` | Trust reaches the model as one opening token on untrusted text only | `trust_ids` per token (ASIDE arm); closing token + media markers as stopgap | 9 | **Stopgap done**: `<\|trust_untrusted\|> … <\|/trust_untrusted\|>` around every untrusted text, image, AV and planner span. Per-token `trust_ids` still open. |
 | 4 | `train/tournament.py:181, 211-212` | One seed, 8 eval batches, synthetic batches by default, ranked on LM loss | BPB vector, checkpoint + seed noise, end-of-decay comparison | 3 | **Partly done**: `seeds` option (seed noise in the tolerance; fixed eval batches) and a "not decision-grade" flag for synthetic data or one seed. BPB metrics, checkpoint noise and post-SFT evals still open. |
 | 5 | `configs/proxy_1b3.yaml:5,7`, `proxy_300m.yaml:4,6`, `pilot.yaml:7` | Proxy MoE sparsity 17.6% (vs 4.6%) and recurrent width 1.0× (vs 0.5×) | `proxy_moe_1b.yaml` (64×384 top-2); width arms | 3 | **Done**: `configs/proxy_faithful.yaml` (64×384 top-2 + shared, 0.5× width). Width arms need a `gdn.value_heads` key, still open. |
@@ -727,24 +761,6 @@ Also landed with these:
 - `recommended.yaml` adds untied embeddings, the KDA decay bound, the SwiGLU clamp at 10 and 2 shared-weight
   MTP depths;
 - tournament variants `kda_k3_decay`, `ffn_clamp10`, `untied_embeddings`, `gdn_sigmoid_gate`.
-
----|---|---|---|---|
-| 1 | `model/interleave.py:38-61` | `TextPart`, `ImagePart`, `AVPart` default to `Trust.USER` | Default media to `Trust.UNTRUSTED`; explicit delegation for briefs | 9 |
-| 2 | `runtime/planner.py:86` | Artifacts bundle (incl. content-derived summaries) ingested as `TOOL_VERIFIED` | Field-level trust; derived content inherits the lowest input trust | 9 |
-| 3 | `model/interleave.py:156`, `runtime/planner.py:70` | Trust reaches the model as one opening token on untrusted text only | `trust_ids` per token (ASIDE arm); closing token + media markers as stopgap | 9 |
-| 4 | `train/tournament.py:181, 211-212` | One seed, 8 eval batches, synthetic batches by default, ranked on LM loss | BPB vector, checkpoint + seed noise, end-of-decay comparison | 3 |
-| 5 | `configs/proxy_1b3.yaml:5,7`, `proxy_300m.yaml:4,6`, `pilot.yaml:7` | Proxy MoE sparsity 17.6% (vs 4.6%) and recurrent width 1.0× (vs 0.5×) | `proxy_moe_1b.yaml` (64×384 top-2); width arms | 3 |
-| 6 | `eval/bfcl.py:18` | Multi-turn and executable categories out of scope (about 30% of v4 weight covered) | Add multi-turn; add τ²-bench to `m63 parity` | 7 |
-| 7 | `agent/escalation.py:531` | `evaluate_policy(flagship_success: float = 1.0)` assumes the flagship always succeeds | Paired per-item outcomes; fail loudly without them | 8 |
-| 8 | `model/moe.py:63` | `torch.topk` routing without guaranteed stable tie-breaking | Stable / deterministic top-k (RL parity) | 8 |
-| 9 | `model/moe.py:65` | Weights normalised to sum 1; no `routed_scaling_factor` | Add the key before any top-k ≥ 4 arm | 5 |
-| 10 | `model/kda.py:81` | Unbounded `-exp(A)·softplus(z)` decay | Lower-bounded `-5·sigmoid(...)` option | 4 |
-| 11 | `model/gdn.py:102` | SiLU output gate in the GDN arm | Sigmoid gate | 4 |
-| 12 | `train/trainer.py:44` | AdamW only | Muon with parameter groups (§5) | 5 |
-| 13 | `configs/serving.yaml:9`, `runtime/capacity.py:137` | Recurrent state bfloat16 by default | FP32 (or FP16 + stochastic rounding); verbosity gate | 11 |
-| 14 | `runtime/planner.py:40` | `assistant_message` ≤160 chars; no reasoning slot before the envelope | Bounded reasoning segment (ablation) | 7 |
-| 15 | `runtime/event_log.py:32` | No compaction event kind | `context_compaction` derived-view event | 7 |
-| 16 | `data/mixture.py` `STAGE_A` | 0.35T text-only warm-up is the default | Early low-ratio media default; warm-up as control | 6 |
 
 ---
 

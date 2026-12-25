@@ -25,7 +25,7 @@ tool-orchestration control plane.
 | `m63_omni/data` | Byte-level BPE + 256 reserved special IDs, exact/near dedup, decontamination with source-event holdouts, PII/quality filters, provenance ledger and immutable manifests, the ten-stage §8 pipeline, token budgeting and AV chunk planning, Stage A–D mixtures, sequence packing |
 | `m63_omni/train` | Combined objective, WSD schedule and batch ramp, reference trainer, exact checkpoint/resume with rolling + milestone tiers, router/numerics/spike monitors, distributed-layout validation |
 | `m63_omni/runtime` | Authoritative hash-chained event log with branches and verified deletion, sessions (governed memory writes, media ingest via the artifact store, frozen-memory generation, CoW forks, branch adoption, replay, TTL reclaim), schema-guided decoding (class-trie token masks) and the `ModelPlanner` that drives the orchestrator, paged KV with copy-on-write, safety-keyed prefix cache, MTP speculative decoding with full state rollback, capacity and training-compute arithmetic |
-| `m63_omni/agent` | `m63.actions/v1` envelopes, tool registry, deterministic control plane (static validation, permissions, idempotency, sandboxed execution, signed receipts), verifiers, calibrated escalation, orchestration loop |
+| `m63_omni/agent` | `m63.actions/v1` envelopes, tool registry with action classes and signed third-party contracts, deterministic control plane (static validation, permissions, idempotency, sandboxed execution, signed receipts, signed per-session manifest pins, an argument-provenance gate for egress/irreversible/privileged tools, trust that only goes down, explicit delegation), verifiers, calibrated escalation with taint-aware caps, orchestration loop |
 | `m63_omni/eval` | Bootstrap CIs and per-cohort reports, scorer self-tests, release gates, IFEval/BFCL scorers and the instruction-following parity gate against a text-only control, long-context probes, efficiency and runtime-security suites |
 | `configs/` | `full.yaml` (the blueprint §11 config), `text_control.yaml` (the parity gate's text-only control), `recommended.yaml` (the researched low-risk defaults: KDA with a lower-bounded decay, 4 KV heads, untied embeddings, SwiGLU clamp, memory off, 2 shared-weight MTP depths, text timestamps, 2-s AV windows), `long_context`, `serving`, `pilot` (10.6B/2.3B active), `proxy_1b3`, `proxy_300m`, `proxy_faithful` (keeps the full model's MoE sparsity and recurrent width), and the proxy-tournament variants (1:1, 3:1, 7:1, full-attention control, KDA, KDA with K3 decay, half KV heads, memory-off, memory decay-to-M0, top-1/top-4, no-shared-expert, SwiGLU clamp, untied embeddings, GDN sigmoid gate, text timestamps, 2-s AV windows, all recommended defaults, optional second-pass loop) |
 
@@ -146,6 +146,13 @@ authorises, executes, signs, and verifies each call.
   tested; sampled speculative decoding passes chi-square distribution tests.
 * `m63 release-check` produces evidence for all six non-negotiable gates; injected tool
   output that a planner *obeys* still executes nothing unauthorised.
+* Control-plane security rules (Tier-1 scenarios in `eval/agent_security.py`, each shown to fail
+  when its layer is disabled): tainted arguments on egress tools need a confirmation that shows
+  their provenance, irreversible and privileged tools always need one, destinations must be
+  registered by the user and handles issued in the session; untrusted inputs make derived
+  artifacts untrusted; media is untrusted until the user delegates it; unsigned, poisoned,
+  replaced or edited tools are refused; untrusted content cannot trigger escalation; payloads
+  memorised in one session fail in the next; forged plans, receipts and delimiters change nothing.
 * With the optional loop, prefill + decode equals the full forward at 1 and 2 passes, one pass
   equals the unlooped model bit for bit, and a session's switch to 2 passes is logged, replayed,
   and respected by forks; training resumes exactly with sampled pass counts.

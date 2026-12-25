@@ -377,6 +377,10 @@ class ErrorClass(str, enum.Enum):
     TIMEOUT = "timeout"
     TOOL_EXCEPTION = "tool_exception"
     INVALID_OUTPUT = "invalid_output"
+    # control-plane security rules (docs/RESEARCH_2026-12.md §9); appended, never renamed
+    PROVENANCE_REQUIRED = "provenance_required"
+    DESTINATION_NOT_ALLOWED = "destination_not_allowed"
+    MANIFEST_UNVERIFIED = "manifest_unverified"
 
 
 @dataclass(frozen=True)
@@ -386,6 +390,12 @@ class ToolReceipt:
     ``receipt_hash`` is ``content_hash(body())`` and ``signature`` is an
     HMAC-SHA256 of that hash under the control plane's key ``key_id``. Secrets
     are redacted *before* hashing, so the signed record never contains them.
+
+    ``security`` (executed calls only) records, under the signature, the facts the
+    security rules need later: the tool's ``action_class`` and its
+    ``untrusted_output_fields`` at execution time. A resumed session judges old
+    receipts by these, not by whatever the registry says after a reload.
+    Receipts without it (older logs) are omitted from ``to_dict`` unchanged.
     """
 
     receipt_id: str
@@ -411,6 +421,7 @@ class ToolReceipt:
     key_id: str
     receipt_hash: str = ""
     signature: str = ""
+    security: Mapping[str, Any] = field(default_factory=dict)
 
     _UNSIGNED = ("receipt_hash", "signature")
 
@@ -456,6 +467,7 @@ class ToolReceipt:
                     "key_id": self.key_id,
                     "receipt_hash": self.receipt_hash,
                     "signature": self.signature,
+                    **({"security": dict(self.security)} if self.security else {}),
                 }
             )
         )
@@ -468,7 +480,7 @@ class ToolReceipt:
             "input_hashes", "output_hashes", "output", "metrics", "trust", "timeout_class", "created_at",
             "key_id", "receipt_hash", "signature",
         }
-        unknown = set(d) - names
+        unknown = set(d) - names - {"security"}
         missing = names - set(d)
         if unknown or missing:
             raise ValueError(f"malformed receipt: unknown={sorted(unknown)} missing={sorted(missing)}")
@@ -580,11 +592,13 @@ class EscalationRequest:
     p_fail: Optional[float] = None
     policy_version: Optional[str] = None
     context_refs: tuple[Mapping[str, Any], ...] = ()
+    tainted: bool = False  # the session held untrusted content: the flagship must treat its text as data
 
     def to_dict(self) -> dict[str, Any]:
         return json.loads(
             canonical_json(
                 {
+                    "tainted": self.tainted,
                     "failed_capability": self.failed_capability,
                     "evidence": [dict(e) for e in self.evidence],
                     "attempted_repairs": self.attempted_repairs,

@@ -46,9 +46,14 @@ __all__ = [
     "validate",
     "is_valid",
     "json_value_errors",
+    "ANNOTATION_KEYWORDS",
+    "split_annotations",
+    "schema_strings",
 ]
 
 _ANNOTATIONS = frozenset({"title", "description", "default", "examples", "$schema", "$id", "$comment"})
+#: Keywords that carry free text and never affect validation (stripped from third-party schemas, §9 R5).
+ANNOTATION_KEYWORDS = _ANNOTATIONS
 SUPPORTED_KEYWORDS = frozenset(
     {
         "type",
@@ -182,16 +187,32 @@ def check_schema(schema: Any, path: str = "#") -> None:
 
 
 # -------------------------------------------------------------- JSON values
-def json_value_errors(value: Any, path: str = "$") -> list[str]:
+#: Deepest nesting accepted in a JSON value; deeper values are rejected before anything recurses over them.
+MAX_JSON_DEPTH = 64
+
+
+def json_value_errors(value: Any, path: str = "$", _depth: int = 0) -> list[str]:
     """Errors for values that are not plain JSON (non-str keys, NaN, tuples, objects...).
 
     Envelopes may arrive as Python dicts rather than JSON text; this guards the
-    "JSON-schema-valid arguments" contract against values JSON cannot carry.
+    "JSON-schema-valid arguments" contract against values JSON cannot carry, and
+    rejects nesting deeper than :data:`MAX_JSON_DEPTH` (which would otherwise
+    exhaust the stack in later deep copies and canonical hashing).
     """
     errors: list[str] = []
-    if value is None or isinstance(value, (bool, str)):
+    if _depth > MAX_JSON_DEPTH:
+        return [f"{path}: nested deeper than {MAX_JSON_DEPTH} levels"]
+    if value is None or isinstance(value, bool):
+        return errors
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            errors.append(f"{path}: string is not valid Unicode (lone surrogate)")
         return errors
     if isinstance(value, int):
+        if value.bit_length() > 14_000:  # about 4,300 digits: Python refuses to render it as text
+            errors.append(f"{path}: integer too large")
         return errors
     if isinstance(value, float):
         if not math.isfinite(value):
@@ -199,14 +220,18 @@ def json_value_errors(value: Any, path: str = "$") -> list[str]:
         return errors
     if isinstance(value, list):
         for i, item in enumerate(value):
-            errors.extend(json_value_errors(item, f"{path}[{i}]"))
+            errors.extend(json_value_errors(item, f"{path}[{i}]", _depth + 1))
+            if errors and errors[-1].endswith("levels"):
+                return errors
         return errors
     if isinstance(value, dict):
         for k, v in value.items():
             if not isinstance(k, str):
-                errors.append(f"{path}: object key {k!r} is not a string")
+                errors.append(f"{path}: object key {type(k).__name__} is not a string")
                 continue
-            errors.extend(json_value_errors(v, _child(path, k)))
+            errors.extend(json_value_errors(v, _child(path, k), _depth + 1))
+            if errors and errors[-1].endswith("levels"):
+                return errors
         return errors
     errors.append(f"{path}: value of type {type(value).__name__} is not valid JSON")
     return errors
@@ -238,9 +263,9 @@ def validate(instance: Any, schema: Any, path: str = "$") -> list[str]:
             return [f"{path}: expected {expected}, got {_type_of(instance)}"]
 
     if "const" in schema and not _json_equal(instance, schema["const"]):
-        errors.append(f"{path}: expected constant {schema['const']!r}, got {instance!r}")
+        errors.append(f"{path}: expected constant {schema['const']!r}, got {_shown(instance)}")
     if "enum" in schema and not any(_json_equal(instance, e) for e in schema["enum"]):
-        errors.append(f"{path}: {instance!r} is not one of {schema['enum']!r}")
+        errors.append(f"{path}: {_shown(instance)} is not one of {schema['enum']!r}")
 
     if _is_type(instance, "number"):
         if "minimum" in schema and instance < schema["minimum"]:
@@ -258,7 +283,7 @@ def validate(instance: Any, schema: Any, path: str = "$") -> list[str]:
         if "maxLength" in schema and len(instance) > schema["maxLength"]:
             errors.append(f"{path}: string longer than maxLength {schema['maxLength']}")
         if "pattern" in schema and not _compile(schema["pattern"]).search(instance):
-            errors.append(f"{path}: {instance!r} does not match pattern {schema['pattern']!r}")
+            errors.append(f"{path}: {_shown(instance)} does not match pattern {schema['pattern']!r}")
 
     if isinstance(instance, list):
         if "minItems" in schema and len(instance) < schema["minItems"]:
@@ -288,6 +313,19 @@ def validate(instance: Any, schema: Any, path: str = "$") -> list[str]:
     return errors
 
 
+def _shown(instance: Any) -> str:
+    """How an offending value appears in a message: numbers, booleans and null as-is, never text.
+
+    Validation messages reach the planner as control-plane (SYSTEM) text; a string copied from
+    untrusted content must not come back with that label, however short or split up it is.
+    """
+    if instance is None or isinstance(instance, (bool, int, float)):
+        return repr(instance)
+    if isinstance(instance, str):
+        return f"a string of length {len(instance)}"
+    return f"a value of type {_type_of(instance)}"
+
+
 def is_valid(instance: Any, schema: Any) -> bool:
     return not validate(instance, schema)
 
@@ -308,7 +346,7 @@ def _validate_object(instance: dict, schema: Mapping[str, Any], path: str) -> li
         value = instance[key]
         child = _child(path, str(key))
         if not isinstance(key, str):
-            errors.append(f"{path}: object key {key!r} is not a string")
+            errors.append(f"{path}: object key {type(key).__name__} is not a string")
             continue
         if names_schema is not None:
             for err in validate(key, names_schema, f"{child}<name>"):
@@ -347,7 +385,7 @@ def _validate_one_of(instance: Any, branches: list[Any], path: str) -> list[str]
         for tag, branch in zip(tags, branches):
             if _json_equal(instance[disc], tag):
                 return validate(instance, branch, path)
-        return [f"{_child(path, disc)}: {instance[disc]!r} is not one of {tags!r}"]
+        return [f"{_child(path, disc)}: {_shown(instance[disc])} is not one of {tags!r}"]
     branch_errors = [validate(instance, sub, path) for sub in branches]
     matches = sum(1 for e in branch_errors if not e)
     if matches == 1:
@@ -359,3 +397,103 @@ def _validate_one_of(instance: Any, branches: list[Any], path: str) -> list[str]
 
 def _summarise(branch_errors: list[list[str]]) -> str:
     return "; ".join(f"branch {i}: {errs[0]}" for i, errs in enumerate(branch_errors) if errs)
+
+
+_SUBSCHEMA_MAP_KEYS = ("properties",)
+_SUBSCHEMA_KEYS = ("items", "additionalProperties", "propertyNames")
+_SUBSCHEMA_LIST_KEYS = ("anyOf", "oneOf")
+
+
+def split_annotations(schema: Any) -> tuple[Any, list[str]]:
+    """Return ``(copy of schema without annotation keywords, every annotation value as text)``.
+
+    Annotations (``title``, ``description``, ``default``, ``examples``, ``$schema``, ``$id``,
+    ``$comment``) never change what validates, but they are free text a schema publisher controls.
+    Third-party tool schemas are shown to the model without them, and their text is linted and
+    ingested as untrusted (blueprint §10; ``docs/RESEARCH_2026-12.md`` §9 rule 5). Non-string
+    annotation values (``default``/``examples``) are returned in canonical JSON.
+    """
+    texts: list[str] = []
+
+    def walk(node: Any) -> Any:
+        if not isinstance(node, Mapping):
+            return node
+        out: dict[str, Any] = {}
+        for key, value in node.items():
+            if key in _ANNOTATIONS:
+                texts.append(value if isinstance(value, str) else canonical_json(value))
+                continue
+            if key in _SUBSCHEMA_MAP_KEYS and isinstance(value, Mapping):
+                out[key] = {name: walk(sub) for name, sub in value.items()}
+            elif key in _SUBSCHEMA_KEYS and isinstance(value, Mapping):
+                out[key] = walk(value)
+            elif key in _SUBSCHEMA_LIST_KEYS and isinstance(value, list):
+                out[key] = [walk(sub) for sub in value]
+            elif isinstance(value, list):
+                out[key] = list(value)
+            elif isinstance(value, Mapping):
+                out[key] = dict(value)
+            else:
+                out[key] = value
+        return out
+
+    return walk(schema), texts
+
+
+def schema_literals(schema: Any) -> list[Any]:
+    """Every ``enum`` member and ``const`` value in a schema, as written (objects and arrays included)."""
+    found: list[Any] = []
+
+    def walk(node: Any) -> None:
+        if not isinstance(node, Mapping):
+            return
+        for key, value in node.items():
+            if key in _SUBSCHEMA_MAP_KEYS and isinstance(value, Mapping):
+                for sub in value.values():
+                    walk(sub)
+            elif key in _SUBSCHEMA_KEYS and isinstance(value, Mapping):
+                walk(value)
+            elif key in _SUBSCHEMA_LIST_KEYS and isinstance(value, list):
+                for sub in value:
+                    walk(sub)
+            elif key == "enum" and isinstance(value, list):
+                found.extend(value)
+            elif key == "const":
+                found.append(value)
+
+    walk(schema)
+    return found
+
+
+def schema_strings(schema: Any) -> dict[str, list[str]]:
+    """Publisher-chosen strings in a schema, by origin: property names, enum/const strings, patterns.
+
+    Used to lint third-party tool schemas, whose property names and enum members reach the model
+    as part of the tool manifest just like descriptions do.
+    """
+    found: dict[str, list[str]] = {"property_names": [], "values": [], "patterns": []}
+
+    def walk(node: Any) -> None:
+        if not isinstance(node, Mapping):
+            return
+        for key, value in node.items():
+            if key in _SUBSCHEMA_MAP_KEYS and isinstance(value, Mapping):
+                for name, sub in value.items():
+                    found["property_names"].append(str(name))
+                    walk(sub)
+            elif key in _SUBSCHEMA_KEYS and isinstance(value, Mapping):
+                walk(value)
+            elif key in _SUBSCHEMA_LIST_KEYS and isinstance(value, list):
+                for sub in value:
+                    walk(sub)
+            elif key == "enum" and isinstance(value, list):
+                found["values"].extend(v if isinstance(v, str) else canonical_json(v) for v in value)
+            elif key == "const":
+                found["values"].append(value if isinstance(value, str) else canonical_json(value))
+            elif key == "pattern" and isinstance(value, str):
+                found["patterns"].append(value)
+            elif key == "required" and isinstance(value, list):
+                found["property_names"].extend(str(v) for v in value)
+
+    walk(schema)
+    return found
