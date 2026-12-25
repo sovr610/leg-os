@@ -52,7 +52,7 @@ def cmd_capacity(a: argparse.Namespace) -> int:
     for t in (32768, 131072, 262144):
         f = cap.session_footprint(cfg, t)
         print(f"  {t // 1024:>4}K: KV {f.kv / cap.GiB:.2f} GiB + recurrent {f.gdn / cap.MiB:.1f} MiB + memory {f.memory / cap.MiB:.1f} MiB")
-    print("per-session serving view (FP8 KV, BF16 state, MTP KV, state checkpoint every 8K tokens, paged):")
+    print("per-session serving view (FP8 KV, FP32 state, MTP KV, state checkpoint every 8K tokens, paged):")
     passes = range(1, (cfg.loop.max_passes if cfg.loop.enabled else 1) + 1)
     for t in (32768, 131072, 262144):
         for p in passes:
@@ -155,7 +155,7 @@ def cmd_tournament(a: argparse.Namespace) -> int:
     variants = a.variants or sorted(str(p) for p in (root / "configs" / "tournament").glob("*.yaml"))
     rep = run_tournament(build_candidates(base, variants), steps=a.steps, batch=a.batch, seed=a.seed, budget=a.budget,
                          reference=a.reference, max_kv_bytes_per_token=a.max_kv_bytes, max_tpot_ms=a.max_tpot_ms,
-                         segmented_memory=a.segmented_memory, log=lambda s: print(s, flush=True))
+                         segmented_memory=a.segmented_memory, seeds=a.seeds, log=lambda s: print(s, flush=True))
     write_report(rep, a.json, a.md)
     print(rep.to_markdown())
     return 0
@@ -230,6 +230,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--steps", type=int, default=50)
     s.add_argument("--batch", type=int, default=4)
     s.add_argument("--seed", type=int, default=0)
+    s.add_argument("--seeds", type=int, default=1, help="training seeds per candidate (>= 2 measures seed noise)")
     s.add_argument("--budget", choices=["positions", "flops"], default="positions")
     s.add_argument("--reference", help="candidate whose active compute defines the FLOPs budget")
     s.add_argument("--max-kv-bytes", type=float, help="systems gate: max KV bytes per token")

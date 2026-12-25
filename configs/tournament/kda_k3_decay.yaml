@@ -1,0 +1,5 @@
+# Mixer ablation: KDA with Kimi K3's lower-bounded decay g = -5 * sigmoid(exp(A) z) (also Ling-3.2, GLM-5.3).
+# Compare with the plain kda variant (unbounded softplus decay).
+extends: ../proxy_1b3.yaml
+model: {hybrid_pattern: [kda, kda, kda, gated_gqa]}
+gdn: {kda_decay_lower_bound: -5.0}

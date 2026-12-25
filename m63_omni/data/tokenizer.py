@@ -45,6 +45,7 @@ __all__ = [
     "ROLE_TOKENS",
     "MODALITY_SPAN_TOKENS",
     "TRUST_TOKENS",
+    "UNTRUSTED_CLOSE_TOKEN",
     "special_token_names",
     "special_index",
     "special_id",
@@ -96,6 +97,7 @@ NAMED_SPECIAL_TOKENS: tuple[str, ...] = (
     "<|trust_untrusted|>",
     "<|trust_verified|>",
     "<|escalate|>",
+    "<|/trust_untrusted|>",  # closes an untrusted span (first reserved slot, taken 2026-12)
 )
 
 #: §5: "reserve 256 special IDs initially".
@@ -147,6 +149,10 @@ TRUST_TOKENS: Mapping[Trust, str] = {
     Trust.UNTRUSTED: "<|trust_untrusted|>",
     Trust.TOOL_VERIFIED: "<|trust_verified|>",
 }
+
+#: Closes a span opened by ``TRUST_TOKENS[Trust.UNTRUSTED]``, so the model can tell where untrusted
+#: content ends even when the next span carries no opener of its own (e.g. user text after a transcript).
+UNTRUSTED_CLOSE_TOKEN = "<|/trust_untrusted|>"
 
 
 def special_index(name: str) -> int:

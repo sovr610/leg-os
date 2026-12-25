@@ -1,0 +1,4 @@
+# Control-arm ablation: bounded sigmoid output gate in the GDN mixer instead of SiLU (Qwen3.5-style).
+# Only meaningful for GDN patterns; KDA already uses a sigmoid gate.
+extends: ../proxy_1b3.yaml
+gdn: {output_gate_activation: sigmoid}

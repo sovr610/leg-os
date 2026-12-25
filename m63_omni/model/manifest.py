@@ -98,7 +98,9 @@ class ParameterManifest:
             if not self.resident[c] and c not in BLUEPRINT_REFERENCE:
                 continue  # e.g. no KDA layers in the blueprint pattern
             rows.append(f"| {c} | {self.resident[c] / 1e9:.3f}B | {self.active[c] / 1e9:.3f}B |")
-        rows.append(f"| tied LM head (shares embedding) | — | {self.head / 1e9:.3f}B when included |")
+        untied = self.resident.get("embedding", 0) >= 2 * self.head > 0  # an untied head is resident in "embedding"
+        label = "LM head (untied; resident in embedding)" if untied else "tied LM head (shares embedding)"
+        rows.append(f"| {label} | — | {self.head / 1e9:.3f}B when included |")
         rows.append(f"| **total** | **{self.total / 1e9:.3f}B** | **{self.active_excl_head / 1e9:.3f}B** "
                     f"(**{self.active_incl_head / 1e9:.3f}B** incl. head) |")
         return "\n".join(rows)

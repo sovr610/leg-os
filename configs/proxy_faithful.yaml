@@ -1,0 +1,9 @@
+# Proxy that keeps the full model's *ratios* (docs/RESEARCH_2026-12.md §3), unlike proxy_1b3:
+# - MoE sparsity: 64 routed experts, top-2, 1 shared -> activation ratio 3/65 = 4.6% and Ling granularity
+#   2*1024/384 = 5.3, both equal to configs/full.yaml (proxy_1b3: 16 experts -> 17.6%, granularity 2);
+# - recurrent width: 4 heads x 128 = 512 = 0.5x hidden, equal to full.yaml (proxy_1b3: 1.0x).
+# Optimal LR and batch shift with the activation ratio, so MoE and mixer variants should be judged on this
+# base: m63 tournament --base configs/proxy_faithful.yaml. 1.47B resident / 0.105B active (proxy_1b3: 1.13B / 0.23B).
+extends: proxy_1b3.yaml
+gdn: {heads: 4, inner_width: 512}
+moe: {routed_experts: 64, top_k: 2, shared_experts: 1, expert_hidden: 384, experts_per_node: 8}

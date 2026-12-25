@@ -18,6 +18,15 @@ later media. Media positions hold ``<|media|>`` placeholder IDs whose
 embeddings are replaced by encoder outputs. Raw binary assets never enter the
 stream — only encoder representations plus typed references (asset IDs,
 content hashes).
+
+Trust: every untrusted part, text or media, is wrapped as
+``<|trust_untrusted|> ... <|/trust_untrusted|>`` so the model sees where
+untrusted content starts and ends. Media parts default to ``Trust.UNTRUSTED``:
+uploaded footage, subtitles, speech and images routinely carry third-party text,
+so they must not inherit the user's authority unless the caller grants it
+explicitly (pass ``trust=Trust.USER`` for media the user vouches for, e.g. a brief).
+Text parts default to ``Trust.USER`` (the typed request); label transcripts,
+OCR and tool output explicitly.
 """
 
 from __future__ import annotations
@@ -30,6 +39,7 @@ import torch
 
 from ..common import Modality, Trust, content_hash
 from ..data.media import timestamp_text
+from ..data.tokenizer import TRUST_TOKENS, UNTRUSTED_CLOSE_TOKEN
 from .m63 import M63Omni
 
 NO_TIME = -1
@@ -46,7 +56,7 @@ class ImagePart:
     image: torch.Tensor  # [3, H, W]
     n_tokens: int = 64
     asset_id: str = ""
-    trust: Trust = Trust.USER
+    trust: Trust = Trust.UNTRUSTED  # media carries third-party content; grant USER explicitly
 
 
 @dataclass
@@ -58,7 +68,7 @@ class AVPart:
     tokens_per_frame: int = 16
     window_ms: Optional[int] = None  # default: multimodal.av_chunk_ms, else the audio encoder's chunk (4 s)
     high_fidelity_audio: bool = False
-    trust: Trust = Trust.USER
+    trust: Trust = Trust.UNTRUSTED  # media carries third-party content; grant USER explicitly
 
 
 Part = Union[TextPart, ImagePart, AVPart]
@@ -151,9 +161,13 @@ def build_sequence(model: M63Omni, parts: Sequence[Part], *, text_encoder: Optio
     b.text_encoder = text_encoder
     ctc: list[torch.Tensor] = []
     for part in parts:
+        if not isinstance(part, (TextPart, ImagePart, AVPart)):
+            raise TypeError(f"unknown part {type(part).__name__}")
+        untrusted = part.trust is Trust.UNTRUSTED
+        asset = None if isinstance(part, TextPart) else part.asset_id
+        if untrusted:
+            b.token(TRUST_TOKENS[Trust.UNTRUSTED], part.trust, asset=asset)
         if isinstance(part, TextPart):
-            if part.trust is Trust.UNTRUSTED:
-                b.token("<|trust_untrusted|>", part.trust)
             for t in part.ids:
                 b.token(int(t), part.trust)
             b.hash_parts.append(["text", list(map(int, part.ids)), part.trust.value])
@@ -164,10 +178,10 @@ def build_sequence(model: M63Omni, parts: Sequence[Part], *, text_encoder: Optio
             b.token("<|/image|>", part.trust, asset=part.asset_id)
             b.hash_parts.append(["image", part.asset_id, content_hash(part.image.detach().cpu().numpy().tobytes()),
                                  part.n_tokens, part.trust.value])
-        elif isinstance(part, AVPart):
-            ctc.extend(_add_av(b, mm, part))
         else:
-            raise TypeError(f"unknown part {type(part).__name__}")
+            ctc.extend(_add_av(b, mm, part))
+        if untrusted:
+            b.token(UNTRUSTED_CLOSE_TOKEN, part.trust, asset=asset)
     b._flush_text()
     dev = model.embed.weight.device
     preprocessing = {"patch": mm.cfg.patch_size, "sr": mm.cfg.audio_sample_rate, "hop_ms": mm.cfg.hop_ms,

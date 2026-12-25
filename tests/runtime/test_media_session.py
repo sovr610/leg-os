@@ -70,6 +70,14 @@ def test_untrusted_media_never_writes_memory(mm_model):
     assert s.memory_hash() != h0
 
 
+def test_media_ingested_without_a_trust_grant_is_untrusted(mm_model):
+    g = torch.Generator().manual_seed(3)
+    s = Session(mm_model, "t", "s")
+    h0 = s.memory_hash()
+    ev = s.ingest_media([ImagePart(torch.randn(3, 16, 16, generator=g), 4, "upload")])  # no trust argument
+    assert ev.trust == Trust.UNTRUSTED.value and s.memory_hash() == h0
+
+
 def test_delete_releases_media_but_not_other_sessions_copy(mm_model):
     store = ArtifactStore()
     a = Session(mm_model, "t", "a", artifact_store=store)

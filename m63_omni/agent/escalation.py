@@ -29,7 +29,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence, Union
 
 import numpy as np
 
@@ -516,6 +516,8 @@ class RouterMetrics:
     resolved_rate: float
     cost_per_resolved_task: float
     total_cost: float
+    helpful_escalation_rate: float = 0.0  # escalations that turned a mid-tier failure into a flagship success
+    flagship_success_assumed: bool = True  # True when flagship outcomes were a scalar assumption, not paired labels
 
     def to_dict(self) -> dict[str, float]:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
@@ -528,14 +530,22 @@ def evaluate_policy(
     *,
     quality_gain: Optional[float] = None,
     base_cost: float = 1.0,
-    flagship_success: float = 1.0,
+    flagship_success: Union[float, Sequence[float], np.ndarray] = 1.0,
     hard_rule_mask: Optional[np.ndarray] = None,
 ) -> RouterMetrics:
     """Score a policy on labelled tasks (``y=1`` = the mid-tier alone would fail).
 
     Cost model: every task pays ``base_cost``; escalations pay
-    ``cost_escalation`` and resolve with probability ``flagship_success``;
+    ``cost_escalation`` and resolve with the flagship's success on that task;
     unescalated hard tasks fail and pay ``cost_failure``.
+
+    ``flagship_success`` should be **paired** per-item outcomes: 1 where the flagship resolves task ``i``
+    and 0 where it does not (probabilities are accepted), measured by running the flagship on the same
+    tasks. A scalar applies one rate to every task; that is an assumption, not a measurement, and the
+    result records it (``flagship_success_assumed``). The default 1.0 assumes the flagship never fails,
+    which overstates what escalation buys. ``helpful_escalation_rate`` is the share of escalations that
+    turned a mid-tier failure into a flagship success: the target a router should learn
+    (``docs/RESEARCH_2026-12.md`` §8.3).
     """
     X = np.asarray(X, dtype=np.float64)
     hard = np.asarray(y).astype(bool)
@@ -546,7 +556,15 @@ def evaluate_policy(
     n = len(hard)
     n_hard = int(hard.sum())
     n_easy = n - n_hard
-    resolved = esc * float(flagship_success) + (~esc & ~hard)
+    fs = np.asarray(flagship_success, dtype=np.float64)
+    assumed = fs.ndim == 0
+    if assumed:
+        fs = np.full(n, float(fs))
+    elif fs.shape != (n,):
+        raise ValueError(f"flagship_success needs one paired outcome per task: shape {fs.shape} != ({n},)")
+    if ((fs < 0) | (fs > 1) | ~np.isfinite(fs)).any():
+        raise ValueError("flagship_success outcomes must lie in [0, 1]")
+    resolved = esc * fs + (~esc & ~hard)
     total_cost = n * base_cost + esc.sum() * policy.cost_escalation + (~esc & hard).sum() * policy.cost_failure
     n_resolved = float(resolved.sum())
     return RouterMetrics(
@@ -560,4 +578,6 @@ def evaluate_policy(
         resolved_rate=n_resolved / n if n else 0.0,
         cost_per_resolved_task=float(total_cost / n_resolved) if n_resolved > 0 else math.inf,
         total_cost=float(total_cost),
+        helpful_escalation_rate=float((fs * (esc & hard)).sum() / esc.sum()) if esc.sum() else 0.0,
+        flagship_success_assumed=bool(assumed),
     )

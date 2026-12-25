@@ -18,6 +18,14 @@ cannot differ from its base here: it is reported as *skipped* with the reason,
 never ranked as a tie. Mixed variants run, with a note that their multimodal
 overrides were not exercised; score those on media data. Likewise, memory
 overrides other than ``enabled`` only act in ``--segmented-memory`` mode.
+
+Noise and decision grade: with ``seeds > 1`` every candidate is trained once per
+seed (training seed and data order change, the held-out batches do not), and
+the dominance tolerance becomes the larger of the bootstrap half-width and the
+seed-to-seed standard deviation. A report is *decision-grade* only when it used
+real held-out data (a custom ``batch_fn``) and at least two seeds; synthetic
+batches make it a smoke test (``docs/RESEARCH_2026-12.md`` §3). Proxies should
+also keep the target's MoE sparsity and recurrent width (``configs/proxy_faithful.yaml``).
 """
 
 from __future__ import annotations
@@ -73,6 +81,8 @@ class CandidateResult:
     gate_failures: list[str] = field(default_factory=list)
     pareto: bool = False
     loop_eval: dict = field(default_factory=dict)  # eval loss at each loop pass count (looped candidates)
+    seed_losses: list = field(default_factory=list)  # mean held-out loss per training seed
+    seed_std: float = 0.0  # sample std of seed_losses (0 with one seed)
 
 
 @dataclass
@@ -84,19 +94,38 @@ class TournamentReport:
     mode: str = "packed"  # "packed" (memory reads M0 only) or "segmented memory" (memory updates happen)
     skipped: dict[str, str] = field(default_factory=dict)  # candidates this runner cannot distinguish, with the reason
     notes: dict[str, list[str]] = field(default_factory=dict)  # overrides a candidate carried but this run did not exercise
+    data: str = "synthetic"  # "synthetic" (the default batch_fn) or "custom" (caller-supplied held-out data)
+    seeds: int = 1
 
     @property
     def winners(self) -> list[str]:
         return [r.name for r in self.results if r.pareto and r.systems_pass]
 
+    @property
+    def not_decision_grade_reasons(self) -> list[str]:
+        out = []
+        if self.data == "synthetic":
+            out.append("synthetic batches, not real held-out data (pass a batch_fn)")
+        if self.seeds < 2:
+            out.append("one training seed, so seed and data-order noise is unmeasured (use seeds >= 2)")
+        return out
+
+    @property
+    def decision_grade(self) -> bool:
+        return not self.not_decision_grade_reasons
+
     def to_dict(self) -> dict:
         return {"base_fingerprint": self.base_fingerprint, "budget": self.budget, "mode": self.mode, "winners": self.winners,
                 "tolerances": self.tolerances, "results": [asdict(r) for r in self.results], "skipped": self.skipped,
-                "notes": self.notes}
+                "notes": self.notes, "data": self.data, "seeds": self.seeds, "decision_grade": self.decision_grade,
+                "not_decision_grade_reasons": self.not_decision_grade_reasons}
 
     def to_markdown(self) -> str:
-        lines = [f"# Proxy tournament ({self.budget}-matched, {self.mode} training)", "",
-                 "| candidate | resident | active | steps | eval loss (95% CI) | TPOT ms | KV B/token | state B | load max/mean | systems | Pareto |",
+        lines = [f"# Proxy tournament ({self.budget}-matched, {self.mode} training)", ""]
+        if not self.decision_grade:
+            lines += ["**Not decision-grade:** " + "; ".join(self.not_decision_grade_reasons) + ". Treat the ranking as a "
+                      "smoke test, not as evidence for or against a variant.", ""]
+        lines += ["| candidate | resident | active | steps | eval loss (95% CI) | TPOT ms | KV B/token | state B | load max/mean | systems | Pareto |",
                  "|---|---:|---:|---:|---|---:|---:|---:|---:|---|---|"]
         for r in sorted(self.results, key=lambda r: r.eval_loss):
             lines.append(
@@ -107,7 +136,8 @@ class TournamentReport:
         tol = self.tolerances
         lines += ["", f"Winners (systems gates passed and Pareto-optimal on eval loss, TPOT, KV bytes): "
                       f"{', '.join(self.winners) or 'none'}",
-                  f"Dominance tolerances: eval loss ±{tol.get('eval_loss', 0):.4f}, TPOT ±{100 * tol.get('tpot_relative', 0):.0f}%."]
+                  f"Dominance tolerances: eval loss ±{tol.get('eval_loss', 0):.4f}, TPOT ±{100 * tol.get('tpot_relative', 0):.0f}%"
+                  + (f" (seeds: {self.seeds}; median seed std {tol.get('seed_std_median', 0):.4f})." if self.seeds > 1 else ".")]
         if self.skipped:
             lines += ["", "Skipped (not distinguishable by this runner):"]
             lines += [f"- {name}: {why}" for name, why in sorted(self.skipped.items())]
@@ -219,6 +249,7 @@ def run_tournament(
     loss_tolerance: Optional[float] = None,
     tpot_rel_tolerance: float = 0.15,
     timing_repeats: int = 3,
+    seeds: int = 1,
     log: Optional[Callable[[str], None]] = None,
 ) -> TournamentReport:
     """Run the tournament.
@@ -226,11 +257,15 @@ def run_tournament(
     ``segmented_memory=True`` trains and evaluates every candidate segment by segment so
     neural-memory updates actually happen (required for memory ablations such as
     ``decay_target``; packed training only ever reads the initial memory). Pareto dominance
-    uses ``loss_tolerance`` (default: the median bootstrap CI half-width) and a relative TPOT
-    tolerance, with TPOT the median of ``timing_repeats`` measurements.
+    uses ``loss_tolerance`` (default: the median bootstrap CI half-width, or the median
+    seed-to-seed standard deviation when ``seeds > 1`` and that is larger) and a relative TPOT
+    tolerance, with TPOT the median of ``timing_repeats`` measurements. ``seeds`` trains each
+    candidate with seeds ``seed .. seed + seeds - 1`` on the same held-out batches.
     """
     if budget not in ("positions", "flops"):
         raise ValueError("budget must be 'positions' or 'flops'")
+    if seeds < 1:
+        raise ValueError("seeds must be >= 1")
     skipped: dict[str, str] = {}
     notes: dict[str, list[str]] = {}
     runnable = []
@@ -257,24 +292,28 @@ def run_tournament(
     ref = reference or candidates[0].name
     ref_active = train_active(next(c for c in candidates if c.name == ref))
     results: list[CandidateResult] = []
+    eval_seed = seed + 1  # held-out batches are identical for every candidate and every training seed
     for c in candidates:
         man = manifests[c.name]
         S = seq_len or c.cfg.training.seq_len
         n_steps = steps if budget == "positions" else max(1, round(steps * ref_active / train_active(c)))
-        torch.manual_seed(seed)
         cfg = c.cfg.replace(multimodal={"enabled": False})
-        model = M63Omni(cfg)
-        trainer = Trainer(model, lambda cur, cfg=cfg, S=S: batch_fn(cfg, cur, batch, S, seed), total_positions=n_steps * batch * S,
-                          segmented_memory=segmented_memory)
-        t0 = time.perf_counter()
-        hist = trainer.fit(n_steps)
-        train_s = time.perf_counter() - t0
-        model.eval()
-        def eval_losses(passes: Optional[int] = None) -> list[float]:
+
+        def train_one(train_seed: int, cfg=cfg, S=S, n_steps=n_steps):
+            torch.manual_seed(train_seed)
+            model = M63Omni(cfg)
+            trainer = Trainer(model, lambda cur: batch_fn(cfg, cur, batch, S, train_seed), total_positions=n_steps * batch * S,
+                              segmented_memory=segmented_memory)
+            t0 = time.perf_counter()
+            hist = trainer.fit(n_steps)
+            model.eval()
+            return model, trainer, hist, time.perf_counter() - t0
+
+        def eval_losses(model, passes: Optional[int] = None, cfg=cfg, S=S) -> list[float]:
             out_losses = []
             with torch.no_grad():
                 for j in range(eval_batches):
-                    b = as_batch(batch_fn(cfg, 10**7 + j, batch, S, seed + 1))
+                    b = as_batch(batch_fn(cfg, 10**7 + j, batch, S, eval_seed))
                     if segmented_memory:
                         out = model.forward_segmented(b.input_ids, b.labels, loop_passes=passes)
                     else:
@@ -283,22 +322,34 @@ def run_tournament(
                     out_losses.append(float(out.lm_loss))
             return out_losses
 
-        losses = eval_losses()
+        model, trainer, hist, train_s = train_one(seed)
+        losses = eval_losses(model)
+        seed_losses = [float(np.mean(losses))]
+        alarm_set = {a for h in hist for a in h["alarms"]}
+        for extra in range(1, seeds):
+            m2, _, h2, _ = train_one(seed + extra)
+            more = eval_losses(m2)
+            losses += more
+            seed_losses.append(float(np.mean(more)))
+            alarm_set |= {a for h in h2 for a in h["alarms"]}
         loop_eval = {}
         if cfg.loop.enabled:
-            loop_eval = {p: float(np.mean(eval_losses(p))) for p in range(1, cfg.loop.max_passes + 1)}
+            loop_eval = {p: float(np.mean(eval_losses(model, p))) for p in range(1, cfg.loop.max_passes + 1)}
         mean, lo, hi = bootstrap_ci(losses, seed=seed)
+        if seeds > 1:
+            mean = float(np.mean(seed_losses))  # each seed weighs the same
         effs = [measure(model, prompt_tokens=min(64, max(cfg.model.context_targets) - 16), new_tokens=8, seed=seed)
                 for _ in range(max(1, timing_repeats))]
         eff = sorted(effs, key=lambda e: e.tpot_ms)[len(effs) // 2]
-        alarms = sorted({a for h in hist for a in h["alarms"]})
+        alarms = sorted(alarm_set)
         r = CandidateResult(
             name=c.name, overrides=c.overrides, resident_params=man.total, active_params=man.active_excl_head,
             steps=n_steps, positions=trainer.state.positions, train_flops=6.0 * train_active(c) * trainer.state.positions,
-            first_loss=hist[0]["lm"], final_loss=hist[-1]["lm"], eval_loss=mean, eval_ci=(lo, hi),
+            first_loss=hist[0]["lm"], final_loss=hist[-1]["lm"], eval_loss=mean, eval_ci=(min(lo, mean), max(hi, mean)),
             train_tokens_per_s=trainer.state.positions / max(train_s, 1e-9), prefill_tok_s=eff.prefill_tok_s,
             tpot_ms=eff.tpot_ms, kv_bytes_per_token=eff.kv_bytes_per_token_measured, recurrent_bytes=eff.recurrent_bytes,
             router_max_over_mean=hist[-1]["max_over_mean"], alarms=alarms, loop_eval=loop_eval,
+            seed_losses=seed_losses, seed_std=float(np.std(seed_losses, ddof=1)) if seeds > 1 else 0.0,
         )
         if not math.isfinite(r.eval_loss):
             r.gate_failures.append("non-finite eval loss")
@@ -312,14 +363,21 @@ def run_tournament(
         results.append(r)
         if log:
             log(f"{c.name}: eval {mean:.4f} [{lo:.4f}, {hi:.4f}] tpot {r.tpot_ms:.2f} ms kv {r.kv_bytes_per_token:.0f} B/tok")
+    seed_std_median = 0.0
+    if seeds > 1:
+        stds = sorted(r.seed_std for r in results)
+        seed_std_median = stds[len(stds) // 2]
     if loss_tolerance is None:
         halves = sorted((r.eval_ci[1] - r.eval_ci[0]) / 2 for r in results)
-        loss_tolerance = halves[len(halves) // 2]
+        loss_tolerance = max(halves[len(halves) // 2], seed_std_median)
     _pareto(results, loss_tolerance, tpot_rel_tolerance)
     base = candidates[0].cfg
     rep = TournamentReport(base.fingerprint(), budget, results, mode="segmented memory" if segmented_memory else "packed",
-                           skipped=skipped, notes=notes)
+                           skipped=skipped, notes=notes, data="synthetic" if batch_fn is _default_batch else "custom",
+                           seeds=seeds)
     rep.tolerances = {"eval_loss": loss_tolerance, "tpot_relative": tpot_rel_tolerance}
+    if seeds > 1:
+        rep.tolerances["seed_std_median"] = seed_std_median
     return rep
 
 

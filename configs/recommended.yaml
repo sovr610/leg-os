@@ -1,17 +1,24 @@
-# Recommended defaults (docs/IMPROVEMENTS.md §1, §3, §4, §9): the low-risk changes, selectable as one config.
-# full.yaml remains the blueprint baseline; each change here is also a separate proxy-tournament
-# variant (configs/tournament/{kda,kv_heads_half,memory_off,text_timestamps,av_chunk_2s,recommended_defaults}.yaml)
-# and must win there before it replaces the baseline.
+# Recommended defaults (docs/IMPROVEMENTS.md §1, §3, §4, §9; docs/RESEARCH_2026-12.md §4, §5, §11): the
+# low-risk changes, selectable as one config. full.yaml remains the blueprint baseline; each change here is also a
+# separate proxy-tournament variant (configs/tournament/{kda,kv_heads_half,memory_off,text_timestamps,av_chunk_2s,
+# kda_k3_decay,ffn_clamp10,untied_embeddings,recommended_defaults}.yaml) and must win there before it replaces the
+# baseline.
 extends: full.yaml
 model:
   hybrid_pattern: [kda, kda, kda, gated_gqa]  # Kimi Delta Attention replaces GDN; the 3:1 ratio is kept
+  tie_embeddings: false  # every 2026 hybrid-MoE peer >= 9B unties: +0.54B resident, no extra active compute
+gdn:
+  kda_decay_lower_bound: -5.0  # Kimi K3 / Ling-3.2 / GLM-5.3: g = -5 * sigmoid(exp(A) z), retention > exp(-5)
+moe:
+  ffn_clamp: 10.0  # DeepSeek-V4 SwiGLU clamp (gate <= 10, linear branch in [-10, 10]) against outlier-driven spikes
 attention:
   kv_heads: 4  # 48 -> 24 KiB/token at BF16 (12 KiB with FP8 KV in serving)
 memory:
   enabled: false  # Titans-style memory becomes a research track
 mtp:
-  layers: 1
-  draft_tokens: 1  # draft only what the MTP depth was trained for
+  layers: 2  # two trained depths with shared weights (Nemotron 3 Super); serving adapts k between 1 and 2
+  share_weights: true
+  draft_tokens: 1  # draft only what the MTP depth was trained for; raise to 2 at low load
 multimodal:
   timestamp_mode: text  # "<|av_chunk|> 12": readable by the recurrent layers, which see no RoPE or time embedding
   av_chunk_ms: 2000  # 2-second AV windows

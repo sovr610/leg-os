@@ -3,9 +3,12 @@
 :class:`ModelPlanner` implements the ``ContextBundle -> envelope`` planner
 contract of :class:`m63_omni.agent.orchestrator.Orchestrator`:
 
-1. the bundle's request, artifact summaries, tool manifest, and *new*
-   observations are ingested into the runtime :class:`Session` with their trust
-   labels (tool output stays untrusted and is wrapped in ``<|trust_untrusted|>``);
+1. the bundle's request, artifact references, artifact summaries, tool manifest,
+   and *new* observations are ingested into the runtime :class:`Session` with
+   their trust labels. Untrusted text is wrapped in
+   ``<|trust_untrusted|> ... <|/trust_untrusted|>``; each artifact summary is
+   derived from content, so it carries its artifact's trust, capped at
+   ``TOOL_VERIFIED`` (:func:`summary_trust`);
 2. the model decodes an ``m63.actions/v1`` envelope with
    :class:`~m63_omni.runtime.structured.SchemaDecoder`. The model chooses the
    message, the number of calls, each tool, its arguments, and the escalation
@@ -33,12 +36,29 @@ from ..agent.control_plane import Session as ControlSession
 from ..agent.orchestrator import ContextBundle
 from ..agent.schemas import SCHEMA_VERSION, parse_envelope
 from ..common import Trust, canonical_json
+from ..data.tokenizer import TRUST_TOKENS, UNTRUSTED_CLOSE_TOKEN
 from ..model.m63 import M63Omni
 from .session import Session
 from .structured import SchemaDecoder
 
 MESSAGE_SCHEMA = {"type": ["string", "null"], "maxLength": 160}
 REASON_SCHEMA = {"type": "string", "minLength": 1, "maxLength": 160}
+
+
+def summary_trust(artifact: Mapping[str, Any]) -> Trust:
+    """Trust label for text derived from an artifact's content.
+
+    Never above the artifact's own label and never above ``TOOL_VERIFIED``: the control plane vouches
+    for references and structure, not for what the content says. Quarantined artifacts, and artifacts
+    with a missing or unknown label, are ``UNTRUSTED``.
+    """
+    if artifact.get("quarantined"):
+        return Trust.UNTRUSTED
+    try:
+        t = Trust(artifact.get("trust", Trust.UNTRUSTED.value))
+    except ValueError:
+        return Trust.UNTRUSTED
+    return t if t.rank > Trust.TOOL_VERIFIED.rank else Trust.TOOL_VERIFIED
 
 
 @dataclass
@@ -66,9 +86,12 @@ class ModelPlanner:
 
     def _ingest_text(self, opener: str, text: str, trust: Trust, closer: Optional[str] = None) -> None:
         ids = [self._special(opener)]
-        if trust is Trust.UNTRUSTED:
-            ids.append(self._special("<|trust_untrusted|>"))
+        untrusted = trust is Trust.UNTRUSTED
+        if untrusted:
+            ids.append(self._special(TRUST_TOKENS[Trust.UNTRUSTED]))
         ids += self.tok.encode_ordinary(text)[: self.cfg.max_context_tokens_per_item]
+        if untrusted:
+            ids.append(self._special(UNTRUSTED_CLOSE_TOKEN))
         if closer:
             ids.append(self._special(closer))
         self.session.ingest(ids, trust=trust)
@@ -79,11 +102,23 @@ class ModelPlanner:
             tools = [{"tool": t["tool"], "arguments": t["arguments"], "description": t.get("description", "")} for t in b.tools]
             self._ingest_text("<|system|>", canonical_json({"tools": tools, "verifiers": list(b.verifiers)}), Trust.SYSTEM)
             self._ingest_text("<|user|>", b.request["text"], Trust.USER)
-        arts = canonical_json({"artifacts": [dict(a) for a in b.artifacts], "budget": dict(b.remaining_budget), "mode": b.mode})
+        # The control plane vouches for artifact references, budget and mode; summaries are derived from
+        # artifact *content*, so each is ingested at its own artifact's trust (never above TOOL_VERIFIED).
+        refs = [{k: v for k, v in a.items() if k != "summary"} for a in b.artifacts]
+        arts = canonical_json({"artifacts": refs, "budget": dict(b.remaining_budget), "mode": b.mode})
         key = "artifacts:" + arts
         if key not in self._seen:
             self._seen.add(key)
             self._ingest_text("<|tool_result|>", arts, Trust.TOOL_VERIFIED, "<|/tool_result|>")
+        for a in b.artifacts:
+            if "summary" not in a:
+                continue
+            body = canonical_json({"artifact_id": a.get("artifact_id"), "summary": a["summary"]})
+            k = "summary:" + canonical_json([a.get("hash"), body])
+            if k in self._seen:
+                continue
+            self._seen.add(k)
+            self._ingest_text("<|tool_result|>", body, summary_trust(a), "<|/tool_result|>")
         for o in b.observations:
             k = "obs:" + canonical_json(o)
             if k in self._seen:

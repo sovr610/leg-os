@@ -134,9 +134,15 @@ def session_footprint(
     )
 
 
-def serving_footprint(cfg: M63Config, context_tokens: int, *, kv_dtype: str = "fp8", state_dtype: str = "bfloat16",
+def serving_footprint(cfg: M63Config, context_tokens: int, *, kv_dtype: str = "fp8", state_dtype: str = "float32",
                       checkpoint_every: int = 8192, loop_passes: int = 1) -> SessionFootprint:
-    """The serving view used in ``docs/IMPROVEMENTS.md`` §8: FP8 KV, BF16 state, MTP KV, periodic checkpoints."""
+    """The serving view: FP8 KV, FP32 recurrent and memory state, MTP KV, periodic state checkpoints.
+
+    State defaults to FP32 (``docs/RESEARCH_2026-12.md`` §11): storing a hybrid's recurrent state in FP16 left
+    accuracy flat but made Nemotron 3 Super's outputs 37-40% longer, and BF16 has fewer mantissa bits than
+    FP16; SGLang also defaults GDN/KDA state to FP32. Pass ``state_dtype="bfloat16"`` only for an engine
+    configuration that has passed an output-length (verbosity) gate.
+    """
     return session_footprint(
         cfg, context_tokens, kv_dtype_bytes=DTYPE_BYTES[kv_dtype], state_dtype_bytes=DTYPE_BYTES[state_dtype],
         memory_dtype_bytes=DTYPE_BYTES[state_dtype], include_conv=True, include_mtp=True,

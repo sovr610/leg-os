@@ -1,0 +1,4 @@
+# Embedding ablation: separate input embedding and LM head (every 2026 hybrid-MoE peer >= 9B unties).
+# More resident parameters, the same active compute per token.
+extends: ../proxy_1b3.yaml
+model: {tie_embeddings: false}

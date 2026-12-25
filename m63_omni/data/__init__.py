@@ -115,6 +115,7 @@ from .tokenizer import (
     ROLE_TOKENS,
     SPECIAL_TOKENS,
     TRUST_TOKENS,
+    UNTRUSTED_CLOSE_TOKEN,
     ByteBPETokenizer,
     FertilityStats,
     TokenizerError,
@@ -132,7 +133,7 @@ from .tokenizer import (
 
 __all__ = [
     # tokenizer
-    "SPECIAL_TOKENS", "NAMED_SPECIAL_TOKENS", "ROLE_TOKENS", "MODALITY_SPAN_TOKENS", "TRUST_TOKENS",
+    "SPECIAL_TOKENS", "NAMED_SPECIAL_TOKENS", "ROLE_TOKENS", "MODALITY_SPAN_TOKENS", "TRUST_TOKENS", "UNTRUSTED_CLOSE_TOKEN",
     "special_id", "special_ids", "special_ids_for_config", "special_index", "special_name", "special_token_names",
     "is_special_id", "pretokenize", "ByteBPETokenizer", "train_bpe", "FertilityStats", "fertility_report",
     "TokenizerError",

@@ -344,7 +344,7 @@ blueprint baseline. See the table at the end of this section.
 | Item | Where it landed |
 |---|---|
 | 1. FLOP model | `capacity.training_compute` (6·N·D with the head, MTP per depth, attention per stage, recurrent, encoders) and named `HARDWARE` profiles without a stacked overhead; `m63 capacity`, model card. The blueprint's `training_flops` stays for the §14 table. |
-| 2. Session footprint | `capacity.session_footprint(kv_dtype_bytes=, state_dtype_bytes=, memory_dtype_bytes=, include_mtp=, state_checkpoints=, page_tokens=)` rejects FP8 recurrent/memory state; `capacity.serving_footprint` is the §8 view (3.84 GB per 128K session). |
+| 2. Session footprint | `capacity.session_footprint(kv_dtype_bytes=, state_dtype_bytes=, memory_dtype_bytes=, include_mtp=, state_checkpoints=, page_tokens=)` rejects FP8 recurrent/memory state; `capacity.serving_footprint` is the §8 view (3.84 GB per 128K session; 4.18 GB since its state default moved to FP32, see `RESEARCH_2026-12.md` §11). |
 | 3. MTP drafting | Sequential multi-depth MTP (`mtp.layers`, `mtp.share_weights`), one depth per draft, loss averaged over depths; `draft_tokens ≤ layers` is validated and the default is 1. |
 | 4. Node limit | `Router.node_limited` skips the restriction when `top_k ≤ max_nodes_per_token`, where it can never bind. |
 | 8. Chunk length | `multimodal.av_chunk_ms` (2000 in `recommended.yaml`) with `audio_attention: causal` and end-time audio assignment; `multimodal.timestamp_mode: text`. |

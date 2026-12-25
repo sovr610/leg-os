@@ -26,15 +26,21 @@ class RMSNorm(nn.Module):
 
 
 class SwiGLU(nn.Module):
-    """Dense SwiGLU FFN: ``down(silu(gate(x)) * up(x))`` — 3·d·h parameters."""
+    """Dense SwiGLU FFN: ``down(silu(gate(x)) * up(x))`` — 3·d·h parameters.
 
-    def __init__(self, d: int, hidden: int) -> None:
+    ``clamp > 0`` bounds the activation exactly like the routed experts (``kernels.moe.swiglu_act``).
+    """
+
+    def __init__(self, d: int, hidden: int, clamp: float = 0.0) -> None:
         super().__init__()
         self.gate = nn.Linear(d, hidden, bias=False)
         self.up = nn.Linear(d, hidden, bias=False)
         self.down = nn.Linear(hidden, d, bias=False)
+        self.clamp = float(clamp)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.clamp > 0:
+            return self.down(F.silu(self.gate(x).clamp(max=self.clamp)) * self.up(x).clamp(-self.clamp, self.clamp))
         return self.down(F.silu(self.gate(x)) * self.up(x))
 
 

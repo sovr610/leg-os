@@ -4,8 +4,14 @@ Router: ``s = sigmoid(W h)`` in FP32. Selection uses the top-k of ``s + b``
 where ``b`` is a load-balancing bias (a buffer, not a gradient-trained
 parameter, checkpointed with the model). Output weights use the *original*
 affinities normalised over the selected experts, so the bias never scales
-expert outputs. Node-limited routing restricts each token to experts on at most
+expert outputs, then multiplied by ``routed_scaling_factor`` (1.0 by default).
+Node-limited routing restricts each token to experts on at most
 ``max_nodes_per_token`` expert-parallel nodes. Computation is dropless.
+
+Selection breaks ties toward the lower expert index (:func:`stable_topk_indices`)
+instead of relying on ``torch.topk``, whose tie order is unspecified and can
+differ between devices and kernels: a rollout engine and the trainer must route
+identical logits identically, or RL sees a train/inference mismatch.
 """
 
 from __future__ import annotations
@@ -24,6 +30,11 @@ from ..kernels.moe import IMPLEMENTATIONS, TokenDropError, expert_counts
 from .layers import SwiGLU
 
 NUM_MODALITIES = len(Modality)
+
+
+def stable_topk_indices(x: torch.Tensor, k: int) -> torch.Tensor:
+    """Indices of the ``k`` largest entries along the last dim, largest first, ties toward the lower index."""
+    return torch.sort(x, dim=-1, descending=True, stable=True).indices[..., :k]
 
 
 @dataclass
@@ -57,12 +68,14 @@ class Router(nn.Module):
             per_node = sel.view(-1, n_nodes, cfg.experts_per_node)
             m = min(cfg.experts_per_node, max(1, math.ceil(cfg.top_k / cfg.max_nodes_per_token)))
             node_score = per_node.topk(m, dim=-1).values.sum(-1)  # [N, nodes]
-            keep_nodes = node_score.topk(cfg.max_nodes_per_token, dim=-1).indices
+            keep_nodes = stable_topk_indices(node_score, cfg.max_nodes_per_token)
             node_mask = torch.zeros_like(node_score, dtype=torch.bool).scatter_(1, keep_nodes, True)
             sel = sel.masked_fill(~node_mask.repeat_interleave(cfg.experts_per_node, dim=1), float("-inf"))
-        idx = sel.topk(cfg.top_k, dim=-1).indices
+        idx = stable_topk_indices(sel, cfg.top_k)
         w = s.gather(-1, idx)
         w = w / w.sum(-1, keepdim=True).clamp(min=1e-9)
+        if cfg.routed_scaling_factor != 1.0:
+            w = w * cfg.routed_scaling_factor
         return idx, w, s, logits
 
     @property
@@ -96,7 +109,7 @@ class MoELayer(nn.Module):
         self.w_gate = nn.Parameter(torch.empty(E, d_model, h))
         self.w_up = nn.Parameter(torch.empty(E, d_model, h))
         self.w_down = nn.Parameter(torch.empty(E, h, d_model))
-        self.shared = nn.ModuleList([SwiGLU(d_model, h) for _ in range(cfg.shared_experts)])
+        self.shared = nn.ModuleList([SwiGLU(d_model, h, clamp=cfg.ffn_clamp) for _ in range(cfg.shared_experts)])
         self.impl = "grouped"
 
     def reset_parameters(self, std: float, out_std: float) -> None:
@@ -110,7 +123,10 @@ class MoELayer(nn.Module):
         flat = x.reshape(-1, d)
         N = flat.shape[0]
         idx, w, s, logits = self.router(flat)
-        out = IMPLEMENTATIONS[self.impl](flat, idx, w, self.w_gate, self.w_up, self.w_down)
+        # ``clamp`` is passed only when on, so a registered kernel without clamp support keeps working
+        # unclamped and fails loudly (TypeError) rather than silently ignoring a requested clamp.
+        kw = {"clamp": self.cfg.ffn_clamp} if self.cfg.ffn_clamp > 0 else {}
+        out = IMPLEMENTATIONS[self.impl](flat, idx, w, self.w_gate, self.w_up, self.w_down, **kw)
         for sh in self.shared:
             out = out + sh(flat)
         # ---- statistics and balancing losses (valid tokens only)

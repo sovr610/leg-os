@@ -96,8 +96,11 @@ def test_session_footprint_separates_kv_state_and_checkpoints():
         cap.session_footprint(c, 131072, kv_dtype_bytes=1, state_dtype_bytes=1)
     s = cap.serving_footprint(c, 131072)
     assert s.mtp_kv == cap.kv_bytes(c, 131072, 1) / 12  # one MTP GQA layer next to 12 backbone ones
-    assert s.checkpoints == 16 * cap.gdn_state_bytes(c, 2, include_conv=True)  # every 8K tokens
-    assert 3.5e9 < s.total < 4.2e9
+    assert s.checkpoints == 16 * cap.gdn_state_bytes(c, 4, include_conv=True)  # every 8K tokens, FP32 state
+    assert s.gdn == cap.gdn_state_bytes(c, 4, include_conv=True)
+    assert 4.1e9 < s.total < 4.3e9
+    bf16 = cap.serving_footprint(c, 131072, state_dtype="bfloat16")  # the pre-2026-12 view, still available
+    assert bf16.kv == s.kv and 2 * bf16.checkpoints == s.checkpoints and 3.5e9 < bf16.total < 4.0e9
     padded = cap.session_footprint(c, 1000, page_tokens=256)
     assert padded.kv == cap.kv_bytes(c, 1024)
     n_lb = cap.sessions_per_deployment(c, 62.48e9, 4, 80e9, 131072)

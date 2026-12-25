@@ -29,7 +29,7 @@ EXPECTED_NAMED = [
     "<|pad|>", "<|bos|>", "<|eos|>", "<|system|>", "<|developer|>", "<|user|>", "<|assistant|>", "<|tool|>",
     "<|tool_call|>", "<|/tool_call|>", "<|tool_result|>", "<|/tool_result|>", "<|image|>", "<|/image|>",
     "<|video|>", "<|/video|>", "<|audio|>", "<|/audio|>", "<|av_chunk|>", "<|ts|>", "<|media|>", "<|memory|>",
-    "<|asset_ref|>", "<|trust_untrusted|>", "<|trust_verified|>", "<|escalate|>",
+    "<|asset_ref|>", "<|trust_untrusted|>", "<|trust_verified|>", "<|escalate|>", "<|/trust_untrusted|>",
 ]
 
 UNICODE_SAMPLES = [
@@ -64,11 +64,11 @@ def test_special_registry_order_and_padding():
     assert list(NAMED_SPECIAL_TOKENS) == EXPECTED_NAMED
     assert list(SPECIAL_TOKENS[: len(EXPECTED_NAMED)]) == EXPECTED_NAMED
     assert len(SPECIAL_TOKENS) == 256
-    assert SPECIAL_TOKENS[26] == "<|reserved_0|>"
-    assert SPECIAL_TOKENS[-1] == "<|reserved_229|>"
+    assert SPECIAL_TOKENS[27] == "<|reserved_0|>"
+    assert SPECIAL_TOKENS[-1] == "<|reserved_228|>"
     assert len(set(SPECIAL_TOKENS)) == 256
     assert special_token_names(64) == SPECIAL_TOKENS[:64]
-    assert special_token_names(300)[256] == "<|reserved_230|>"
+    assert special_token_names(300)[256] == "<|reserved_229|>"
     with pytest.raises(TokenizerError):
         special_token_names(10)
 
@@ -80,7 +80,7 @@ def test_special_ids_at_top_of_reference_vocab():
     assert special_id("<|pad|>", V, S) == V - S == 130816
     assert special_id("<|media|>", V, S) == 130816 + 20
     assert special_id("<|escalate|>", V, S) == 130816 + 25
-    assert special_id("<|reserved_229|>", V, S) == V - 1
+    assert special_id("<|reserved_228|>", V, S) == V - 1
     ids = special_ids_for_config(cfg)
     assert len(ids) == S and sorted(ids.values()) == list(range(V - S, V))
     for name, i in ids.items():
@@ -96,7 +96,7 @@ def test_special_ids_tiny_config(tiny_cfg):
     ids = special_ids(V, S)
     assert ids["<|pad|>"] == 448 and ids["<|tool_call|>"] == 456 and max(ids.values()) == 511
     with pytest.raises(KeyError):
-        special_id("<|reserved_38|>", V, S)  # index 64 does not fit in 64 specials
+        special_id("<|reserved_37|>", V, S)  # index 64 does not fit in 64 specials
     with pytest.raises(KeyError):
         special_id("<|nope|>", V, S)
     with pytest.raises(TokenizerError):

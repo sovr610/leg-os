@@ -55,6 +55,10 @@ class GDNConfig:
     decay_gate_dtype: str = "float32"
     output_gate: bool = True
     kda_low_rank: int = 0  # KDA forget/output-gate projection rank; 0 = key_dim (Kimi Linear)
+    # KDA decay g = lb * sigmoid(exp(A) * z) when < 0 (Kimi K3 / Ling-3.2 / GLM-5.3 use -5): every retention
+    # factor stays above exp(lb). 0 keeps the unbounded Kimi Linear form g = -exp(A) * softplus(z).
+    kda_decay_lower_bound: float = 0.0
+    output_gate_activation: str = "silu"  # GDN output gate: "silu" (reference) or "sigmoid" (bounded, Qwen3.5-style)
 
 
 @dataclass(frozen=True)
@@ -82,6 +86,8 @@ class MoEConfig:
     bias_update_rate: float = 1e-3  # auxiliary-loss-free balancing step (DeepSeek-V3 style)
     aux_loss_coef: float = 1e-4  # small global-batch balancing loss for warm-up / fallback
     z_loss_coef: float = 0.0  # enabled if router logits drift
+    routed_scaling_factor: float = 1.0  # multiplies the normalised routed weights (DeepSeek/Ling use ~2.5 at top-k >= 4)
+    ffn_clamp: float = 0.0  # > 0: SwiGLU gate capped at +c and linear branch clamped to [-c, c] (DeepSeek-V4 uses 10)
 
 
 @dataclass(frozen=True)
@@ -365,6 +371,10 @@ def validate(cfg: M63Config) -> None:
         errs.append("gdn.key_dim must equal gdn.value_dim (shared conv/projection width)")
     if g.kda_low_rank < 0:
         errs.append("gdn.kda_low_rank must be >= 0 (0 = key_dim)")
+    if not g.kda_decay_lower_bound <= 0 or g.kda_decay_lower_bound != g.kda_decay_lower_bound:
+        errs.append("gdn.kda_decay_lower_bound must be <= 0 (0 = unbounded softplus decay; Kimi K3 uses -5)")
+    if g.output_gate_activation not in ("silu", "sigmoid"):
+        errs.append("gdn.output_gate_activation must be 'silu' or 'sigmoid'")
     if g.decay_gate_dtype != "float32":
         errs.append("gdn.decay_gate_dtype must be float32 (§4: cumulative decay in FP32)")
     if a.query_heads % a.kv_heads != 0:
@@ -377,6 +387,10 @@ def validate(cfg: M63Config) -> None:
         errs.append("moe.routed_experts must be divisible by experts_per_node")
     if moe.max_nodes_per_token * moe.experts_per_node < moe.top_k:
         errs.append("node-limited routing cannot satisfy top_k")
+    if not moe.routed_scaling_factor > 0:
+        errs.append("moe.routed_scaling_factor must be > 0")
+    if not moe.ffn_clamp >= 0:
+        errs.append("moe.ffn_clamp must be >= 0 (0 = off)")
     if moe.token_dropping or cfg.training.token_dropping:
         errs.append("token dropping is forbidden in training and inference (§4, §7)")
     if mem.enabled:

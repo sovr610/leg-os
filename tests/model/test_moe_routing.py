@@ -70,3 +70,53 @@ def test_layer_stats_are_dropless_and_exclude_padding():
     assert int(st.counts.sum()) == 17 * cfg.top_k
     assert int(st.modality_counts[2].sum()) == 4 * cfg.top_k
     assert st.tokens == 17 and torch.isfinite(st.aux_loss)
+
+
+def test_selection_breaks_ties_toward_the_lower_expert_index():
+    """Identical logits must route identically in a rollout engine and the trainer (RL parity)."""
+    from m63_omni.model.moe import stable_topk_indices
+
+    x = torch.tensor([[0.5, 0.9, 0.9, 0.1, 0.9, 0.2, 0.0, 0.0]])
+    assert stable_topk_indices(x, 3).tolist() == [[1, 2, 4]]
+    r, cfg = _router()
+    with torch.no_grad():
+        r.weight.zero_()  # every affinity equal: all ties
+    idx, *_ = r(torch.randn(5, 16))
+    assert idx.tolist() == [[0, 1]] * 5
+    h = torch.randn(64, 16)
+    r2, _ = _router()
+    ref = r2(h)[0]
+    s = torch.sigmoid(h @ r2.weight.t()) + r2.bias
+    assert (ref.sort(-1).values == s.topk(cfg.top_k, dim=-1).indices.sort(-1).values).all()  # same set as topk off ties
+
+
+def test_routed_scaling_factor_scales_only_the_routed_path():
+    torch.manual_seed(0)
+    base = tiny(moe={"shared_experts": 0}).moe
+    layer = MoELayer(16, base)
+    layer.reset_parameters(0.3, 0.3)
+    x = torch.randn(2, 5, 16)
+    out1, _ = layer(x)
+    layer.cfg = layer.router.cfg = tiny(moe={"shared_experts": 0, "routed_scaling_factor": 2.5}).moe
+    out2, _ = layer(x)
+    torch.testing.assert_close(out2, 2.5 * out1)
+    _, w, *_ = layer.router(x.reshape(-1, 16))
+    torch.testing.assert_close(w.sum(-1), torch.full((10,), 2.5))
+
+
+def test_ffn_clamp_bounds_routed_and_shared_experts():
+    torch.manual_seed(0)
+    cfg = tiny(moe={"ffn_clamp": 0.05}).moe
+    layer = MoELayer(16, cfg)
+    layer.reset_parameters(1.0, 1.0)
+    x = torch.randn(2, 5, 16) * 4
+    clamped, _ = layer(x)
+    layer.cfg = tiny().moe
+    for sh in layer.shared:
+        sh.clamp = 0.0
+    plain, _ = layer(x)
+    assert not torch.allclose(clamped, plain)
+    layer.cfg = tiny(moe={"ffn_clamp": 1e9}).moe  # a clamp nothing reaches is the plain SwiGLU
+    for sh in layer.shared:
+        sh.clamp = 1e9
+    torch.testing.assert_close(layer(x)[0], plain)

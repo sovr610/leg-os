@@ -89,3 +89,25 @@ def test_kda_layer_gradcheck_and_modes_agree():
     g = layer.decay(x)
     assert g.shape == (1, 7, 1, 4) and (g < 0).all()
     assert not torch.allclose(g[..., 0], g[..., 1])  # channel-wise, not per head
+
+
+def test_lower_bounded_kda_decay():
+    """Kimi K3's decay g = lb * sigmoid(exp(A) z) stays in (lb, 0); the default keeps the unbounded form."""
+    torch.manual_seed(0)
+    shape = dict(heads=1, key_dim=4, value_dim=4, inner_width=4, conv_kernel=2, train_chunk=3)
+    plain = KimiDeltaAttention(8, GDNConfig(**shape)).double()
+    bounded = KimiDeltaAttention(8, GDNConfig(**shape, kda_decay_lower_bound=-5.0)).double()
+    bounded.load_state_dict(plain.state_dict())
+    x = torch.randn(1, 9, 8, dtype=D64) * 30  # large inputs drive the unbounded decay far below -5
+    gp, gb = plain.decay(x), bounded.decay(x)
+    assert gp.min() < -5 and (gb > -5).all() and (gb < 0).all()
+    z = (plain.f_up(plain.f_down(x)) + plain.dt_bias).view(1, 9, 1, 4)
+    a = torch.exp(plain.A_log).repeat_interleave(4).view(1, 1, 1, 4)
+    torch.testing.assert_close(gp, -a * F.softplus(z))  # default unchanged
+    torch.testing.assert_close(gb, -5.0 * torch.sigmoid(a * z))
+    x = torch.randn(1, 7, 8, dtype=D64, requires_grad=True)
+    assert gradcheck(lambda t: bounded(t, mode="chunked")[0], (x,))
+    oc, sc = bounded(x, mode="chunked")
+    orr, sr = bounded(x, mode="recurrent")
+    torch.testing.assert_close(oc, orr)
+    torch.testing.assert_close(sc.recurrent, sr.recurrent)

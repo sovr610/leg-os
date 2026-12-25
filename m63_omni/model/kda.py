@@ -75,10 +75,18 @@ class KimiDeltaAttention(nn.Module):
         )
 
     def decay(self, x: torch.Tensor) -> torch.Tensor:
-        """Channel-wise log-decay ``g [B, T, H, Dk]`` in >= FP32 (§4: decay arithmetic in FP32)."""
+        """Channel-wise log-decay ``g [B, T, H, Dk]`` in >= FP32 (§4: decay arithmetic in FP32).
+
+        Default (Kimi Linear): ``g = -exp(A) * softplus(z)``, unbounded below. With
+        ``gdn.kda_decay_lower_bound = lb < 0`` (Kimi K3): ``g = lb * sigmoid(exp(A) * z)``, so ``g`` lies in
+        ``(lb, 0)`` and every per-step retention factor stays above ``exp(lb)``. That bounds the cumulative
+        decay's dynamic range in a chunk (BF16-safe, and lets fused kernels use dense tiles throughout).
+        """
         B, T, _ = x.shape
         z = acc(self.f_up(self.f_down(x))) + acc(self.dt_bias)
-        g = -torch.exp(acc(self.A_log)).repeat_interleave(self.Dk) * F.softplus(z)
+        a = torch.exp(acc(self.A_log)).repeat_interleave(self.Dk)
+        lb = self.cfg.kda_decay_lower_bound
+        g = lb * torch.sigmoid(a * z) if lb < 0 else -a * F.softplus(z)
         return g.view(B, T, self.H, self.Dk)
 
     def forward(

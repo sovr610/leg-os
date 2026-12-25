@@ -32,6 +32,30 @@ def test_every_tournament_variant_maps_onto_the_tiny_base():
     assert rec.multimodal.av_chunk_ms == 2000 and rec.multimodal.audio_attention == "causal"
     loop = by["loop_second_pass"].loop  # proxy range 5-12 does not fit 8 layers: re-fitted to the middle groups
     assert loop.enabled and (loop.first_layer, loop.last_layer) == (1, 4)
+    # 2026-12 research variants (docs/RESEARCH_2026-12.md §4-§5)
+    assert by["kda_k3_decay"].gdn.kda_decay_lower_bound == -5.0 and by["kda_k3_decay"].layer_kinds().count("kda") == 6
+    assert by["ffn_clamp10"].moe.ffn_clamp == 10.0 and not by["untied_embeddings"].model.tie_embeddings
+    assert by["gdn_sigmoid_gate"].gdn.output_gate_activation == "sigmoid"
+    assert not rec.model.tie_embeddings and rec.gdn.kda_decay_lower_bound == -5.0 and rec.moe.ffn_clamp == 10.0
+    assert rec.mtp.layers == 2 and rec.mtp.share_weights and rec.mtp.draft_tokens == 1
+
+
+def test_faithful_proxy_keeps_the_full_models_ratios():
+    from m63_omni.config import load_config, reference
+
+    full, proxy, old = reference(), load_config(ROOT / "configs" / "proxy_faithful.yaml"), load_config(ROOT / "configs" / "proxy_1b3.yaml")
+
+    def activation(c):  # Ling activation ratio, shared expert as wide as a routed one
+        return (c.moe.top_k + c.moe.shared_experts) / (c.moe.routed_experts + c.moe.shared_experts)
+
+    def granularity(c):
+        return 2 * c.model.hidden_size / c.moe.expert_hidden
+
+    def width(c):
+        return c.gdn.inner_width / c.model.hidden_size
+
+    assert activation(proxy) == activation(full) and granularity(proxy) == granularity(full) and width(proxy) == width(full)
+    assert activation(old) > 3 * activation(full) and width(old) == 2 * width(full)  # why proxy_1b3 misleads
 
 
 def test_matched_positions_metrics_and_pareto(tmp_path):
@@ -113,3 +137,29 @@ def test_looped_candidate_is_scored_at_every_pass_count_under_a_flops_budget():
     assert set(by["loop_second_pass"].loop_eval) == {1, 2} and not by["ratio_3to1"].loop_eval
     assert by["loop_second_pass"].steps < 4  # the expected extra pass costs compute
     assert "Eval loss by loop pass count" in rep.to_markdown()
+
+
+
+def test_seed_noise_widens_tolerance_and_decision_grade_needs_real_data_and_seeds():
+    from m63_omni.train.trainer import synthetic_batch
+
+    one = run_tournament(_cands("ratio_3to1", "memory_off"), steps=2, batch=2, eval_batches=2)
+    assert not one.decision_grade and len(one.not_decision_grade_reasons) == 2  # synthetic data and one seed
+    assert "Not decision-grade" in one.to_markdown() and one.to_dict()["decision_grade"] is False
+    assert all(len(r.seed_losses) == 1 and r.seed_std == 0.0 for r in one.results)
+
+    def held_out(cfg, cursor, batch, seq_len, seed):  # stands in for a real held-out data loader
+        return synthetic_batch(cfg, cursor, batch, seq_len, seed)
+
+    rep = run_tournament(_cands("ratio_3to1", "memory_off"), steps=2, batch=2, eval_batches=2, seeds=2, batch_fn=held_out)
+    assert rep.decision_grade and rep.data == "custom" and rep.seeds == 2
+    assert "Not decision-grade" not in rep.to_markdown()
+    for r in rep.results:
+        assert len(r.seed_losses) == 2 and r.seed_std > 0
+        assert r.eval_loss == pytest.approx(sum(r.seed_losses) / 2)
+        assert r.eval_ci[0] <= r.eval_loss <= r.eval_ci[1]
+    assert rep.tolerances["eval_loss"] >= rep.tolerances["seed_std_median"] > 0
+    first = run_tournament(_cands("ratio_3to1"), steps=2, batch=2, eval_batches=2, batch_fn=held_out)
+    assert first.results[0].seed_losses[0] == pytest.approx(rep.results[0].seed_losses[0])  # seed 0 is the 1-seed run
+    with pytest.raises(ValueError, match="seeds"):
+        run_tournament(_cands("ratio_3to1"), steps=1, seeds=0)

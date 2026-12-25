@@ -1,0 +1,4 @@
+# Stability ablation: DeepSeek-V4's SwiGLU clamp on routed and shared experts (gate <= 10, linear in [-10, 10]).
+# Expected to be loss-neutral; its value is fewer outlier-driven spikes and FP8/FP4-friendly activations.
+extends: ../proxy_1b3.yaml
+moe: {ffn_clamp: 10.0}

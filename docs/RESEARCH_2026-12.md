@@ -590,7 +590,7 @@ Resolution:
 
 The model watches user-supplied footage, which routinely contains third-party text, speech and metadata.
 
-**Gaps in the current code** [C]:
+**Gaps in the current code** [C] (status of each fix: §12 #1–#3, #7):
 - **Media is trusted by default.** `TextPart`, `ImagePart` and `AVPart` all default to `trust=Trust.USER`
   (`model/interleave.py:38-61`).
 - **The model barely sees trust.** One `<|trust_untrusted|>` token opens untrusted *text* spans
@@ -689,7 +689,7 @@ The two tracks that looked at this disagree slightly:
 | Item | Evidence | Rec. |
 |---|---|---|
 | **Engines now cover most of M63's hybrid path** | vLLM main (2026-12-25) [P]: hybrid prefix caching with shared-prefix checkpoints and a t−1 state kept for tool retries; P/D disaggregation for GDN/Mamba hybrids with state transfer; KV offloading of recurrent checkpoints; **MTP on a hybrid's prefill instance**; Kimi-Linear / Kimi-K3 (KDA + MTP) supported. SGLang: separate state pool, default **FP32** KDA/GDN state, checkpoint level 2 [P]. | Contradicts IMPROVEMENTS' "hybrid + MTP + P/D is not validated". Keep deferring P/D on cost grounds only. M63 needs a model port (reusing Kimi-Linear and Qwen3.5 modules), not new kernels. |
-| **Recurrent-state precision changes output length** | Nemotron 3 Super: FP16 state cache, accuracy flat (72.91 → 73.24) but **completion tokens +37–40%**; stochastic rounding fixed it [P]. BF16 has fewer mantissa bits than FP16 [D]. STEPQuant: uniform state quantisation drops sharply even at 8 bits [P]. | **FP32 KDA state** (36 MiB per session, 2.3% of a 128K FP8 KV) [D]. `configs/serving.yaml:9` and `runtime/capacity.py:137` default to bfloat16 [C]. Add a verbosity gate (median completion tokens within ±5%) to every quantisation change. |
+| **Recurrent-state precision changes output length** | Nemotron 3 Super: FP16 state cache, accuracy flat (72.91 → 73.24) but **completion tokens +37–40%**; stochastic rounding fixed it [P]. BF16 has fewer mantissa bits than FP16 [D]. STEPQuant: uniform state quantisation drops sharply even at 8 bits [P]. | **FP32 KDA state** (36 MiB per session, 2.3% of a 128K FP8 KV) [D]. `runtime/capacity.py` `serving_footprint` defaulted to bfloat16 [C]; now FP32 (§12 #13). Add a verbosity gate (median completion tokens within ±5%) to every quantisation change. |
 | **MTP** | Nemotron 3 Super trains 2 shared-weight MTP layers: acceptance length 3.45 at draft 7, vs 3.33 for Qwen3-Next [P]. On a GDN-MoE model, verification time grows +71% from 4 to 16 tokens [P]. For coarse top-2-of-64 MoE at batch 1, drafting k=3 touches about 2× the expert bytes [D]. | `mtp.layers: 2, share_weights: true` (already implemented); k adaptive 1–3 via vLLM adaptive verification; an MTP-healing step after RL; a post-quantisation acceptance gate. ABLATE schema-forced filling of the action envelope (ToolSpec: up to 4.2× on tool calls [P]) and suffix decoding. |
 | **NVFP4 by PTQ** | Nemotron 3 Super NVFP4 PTQ with AutoQuantize (routed experts FP4, attention and Mamba projections FP8/BF16): 99.8% median accuracy; RULER-1M 91.60 vs 91.64 BF16 [P] | PTQ first, QAT as fallback (but see §8.2 on rollout precision). Keep router (FP32), attention projections, MTP and LM head out of FP4. |
 | FP8 KV | Held to 1M on Nemotron 3 Super [P]; the Hopper 128K NIAH drop was an FA3 accumulation bug, since fixed [S] | Keep, with the per-engine 128K gate |
@@ -700,10 +700,35 @@ The two tracks that looked at this disagree slightly:
 ## 12. Findings in this repository's code
 
 Each item was checked in the code for this document [C]. None is a bug in the reference semantics. They are
-places where the research says the default or the scope should change.
+places where the research says the default or the scope should change. Line numbers refer to the code as it was
+before the fixes. **Status** records what landed on 2026-12-25 (`IMPLEMENTATION.md` decision 19).
 
-| # | Where | Finding | Change | § |
-|---|---|---|---|---|
+| # | Where | Finding | Change | § | Status |
+|---|---|---|---|---|---|
+| 1 | `model/interleave.py:38-61` | `TextPart`, `ImagePart`, `AVPart` default to `Trust.USER` | Default media to `Trust.UNTRUSTED`; explicit delegation for briefs | 9 | **Done**: `ImagePart`/`AVPart` default to `UNTRUSTED`; text stays `USER` |
+| 2 | `runtime/planner.py:86` | Artifacts bundle (incl. content-derived summaries) ingested as `TOOL_VERIFIED` | Field-level trust; derived content inherits the lowest input trust | 9 | **Partly done**: each summary now carries its artifact's trust, capped at `TOOL_VERIFIED`, and `UNTRUSTED` if quarantined. Field-level trust inside tool outputs is still open. |
+| 3 | `model/interleave.py:156`, `runtime/planner.py:70` | Trust reaches the model as one opening token on untrusted text only | `trust_ids` per token (ASIDE arm); closing token + media markers as stopgap | 9 | **Stopgap done**: `<\|trust_untrusted\|> … <\|/trust_untrusted\|>` around every untrusted text, image, AV and planner span. Per-token `trust_ids` still open. |
+| 4 | `train/tournament.py:181, 211-212` | One seed, 8 eval batches, synthetic batches by default, ranked on LM loss | BPB vector, checkpoint + seed noise, end-of-decay comparison | 3 | **Partly done**: `seeds` option (seed noise in the tolerance; fixed eval batches) and a "not decision-grade" flag for synthetic data or one seed. BPB metrics, checkpoint noise and post-SFT evals still open. |
+| 5 | `configs/proxy_1b3.yaml:5,7`, `proxy_300m.yaml:4,6`, `pilot.yaml:7` | Proxy MoE sparsity 17.6% (vs 4.6%) and recurrent width 1.0× (vs 0.5×) | `proxy_moe_1b.yaml` (64×384 top-2); width arms | 3 | **Done**: `configs/proxy_faithful.yaml` (64×384 top-2 + shared, 0.5× width). Width arms need a `gdn.value_heads` key, still open. |
+| 6 | `eval/bfcl.py:18` | Multi-turn and executable categories out of scope (about 30% of v4 weight covered) | Add multi-turn; add τ²-bench to `m63 parity` | 7 | Open |
+| 7 | `agent/escalation.py:531` | `evaluate_policy(flagship_success: float = 1.0)` assumes the flagship always succeeds | Paired per-item outcomes; fail loudly without them | 8 | **Done**: per-item paired outcomes accepted; metrics report `helpful_escalation_rate` and `flagship_success_assumed`. The scalar default stays for existing callers, flagged as an assumption. |
+| 8 | `model/moe.py:63` | `torch.topk` routing without guaranteed stable tie-breaking | Stable / deterministic top-k (RL parity) | 8 | **Done**: `stable_topk_indices`, ties toward the lower index |
+| 9 | `model/moe.py:65` | Weights normalised to sum 1; no `routed_scaling_factor` | Add the key before any top-k ≥ 4 arm | 5 | **Done**: `moe.routed_scaling_factor` (default 1.0) |
+| 10 | `model/kda.py:81` | Unbounded `-exp(A)·softplus(z)` decay | Lower-bounded `-5·sigmoid(...)` option | 4 | **Done**: `gdn.kda_decay_lower_bound` (−5 in `recommended.yaml`) |
+| 11 | `model/gdn.py:102` | SiLU output gate in the GDN arm | Sigmoid gate | 4 | **Done**: `gdn.output_gate_activation: sigmoid` option |
+| 12 | `train/trainer.py:44` | AdamW only | Muon with parameter groups (§5) | 5 | Open |
+| 13 | `runtime/capacity.py:137` | The serving view (`serving_footprint`) assumes bfloat16 recurrent and memory state. (`configs/serving.yaml:9` is `memory.state_dtype`, the neural-memory snapshot dtype, not the recurrent state; the first version of this table conflated the two.) | FP32 (or FP16 + stochastic rounding); verbosity gate | 11 | **Done**: FP32 default (128K reference session 3.84 → 4.18 GB). Verbosity gate still open. |
+| 14 | `runtime/planner.py:40` | `assistant_message` ≤160 chars; no reasoning slot before the envelope | Bounded reasoning segment (ablation) | 7 | Open |
+| 15 | `runtime/event_log.py:32` | No compaction event kind | `context_compaction` derived-view event | 7 | Open |
+| 16 | `data/mixture.py` `STAGE_A` | 0.35T text-only warm-up is the default | Early low-ratio media default; warm-up as control | 6 | Open (needs the proxy result first) |
+
+Also landed with these:
+- the SwiGLU clamp option `moe.ffn_clamp` (§5);
+- `recommended.yaml` adds untied embeddings, the KDA decay bound, the SwiGLU clamp at 10 and 2 shared-weight
+  MTP depths;
+- tournament variants `kda_k3_decay`, `ffn_clamp10`, `untied_embeddings`, `gdn_sigmoid_gate`.
+
+---|---|---|---|---|
 | 1 | `model/interleave.py:38-61` | `TextPart`, `ImagePart`, `AVPart` default to `Trust.USER` | Default media to `Trust.UNTRUSTED`; explicit delegation for briefs | 9 |
 | 2 | `runtime/planner.py:86` | Artifacts bundle (incl. content-derived summaries) ingested as `TOOL_VERIFIED` | Field-level trust; derived content inherits the lowest input trust | 9 |
 | 3 | `model/interleave.py:156`, `runtime/planner.py:70` | Trust reaches the model as one opening token on untrusted text only | `trust_ids` per token (ASIDE arm); closing token + media markers as stopgap | 9 |

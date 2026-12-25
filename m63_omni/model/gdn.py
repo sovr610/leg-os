@@ -3,8 +3,9 @@
 Reference shape: 16 heads, 128-dim keys/values, 2,048-dim inner width, short
 causal convolutions (kernel 4) on q/k/v, L2-normalised q/k, Mamba-2-style
 data-dependent decay ``g = -exp(A_log) * softplus(a(x) + dt_bias)`` computed in
-FP32, ``beta = sigmoid(b(x))``, gated per-head RMSNorm on the output, and an
-output projection. Chunkwise kernel for training/prefill, recurrent kernel for
+FP32, ``beta = sigmoid(b(x))``, gated per-head RMSNorm on the output (SiLU gate;
+``gdn.output_gate_activation: sigmoid`` gives the bounded gate), and an output
+projection. Chunkwise kernel for training/prefill, recurrent kernel for
 decoding; both are cross-checked in ``tests/``.
 """
 
@@ -99,5 +100,6 @@ class GatedDeltaNet(nn.Module):
         o = o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + self.eps) * self.o_norm_weight.to(o.dtype)
         o = o.to(x.dtype).reshape(B, T, H * Dv)
         if self.g_proj is not None:
-            o = o * F.silu(self.g_proj(x))
+            gate = self.g_proj(x)
+            o = o * (torch.sigmoid(gate) if self.cfg.output_gate_activation == "sigmoid" else F.silu(gate))
         return self.o_proj(o), GDNLayerState(new_conv, S)

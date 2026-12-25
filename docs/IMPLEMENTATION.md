@@ -149,6 +149,43 @@ makes no capability claims**.
     budget that charges the expected extra pass) all account for it. Whether the second pass beats
     spending the same compute elsewhere is untested.
 
+19. **December 2026 research fixes** ([`RESEARCH_2026-12.md`](RESEARCH_2026-12.md) §12). Behaviour changes:
+    * **Media is untrusted by default.** `ImagePart` and `AVPart` default to `Trust.UNTRUSTED`; text parts stay
+      `Trust.USER`. Media the user vouches for (a brief) needs an explicit `trust=Trust.USER`.
+    * **Untrusted spans are bracketed.** Every untrusted text, image or AV part, and every untrusted planner
+      ingest, is wrapped as `<|trust_untrusted|> ... <|/trust_untrusted|>`. The closing token takes the first
+      reserved special slot (offset 26), so `<|reserved_N|>` names shift down by one. No checkpoints exist,
+      so no IDs in use moved. An event log recorded before this change replays untrusted spans with the
+      new markers, so regenerate such logs rather than replaying them.
+    * **Artifact summaries keep their artifact's trust.** The planner ingests artifact references, budget and
+      mode as `TOOL_VERIFIED`, and each content-derived summary at `summary_trust(artifact)`: never above the
+      artifact's own label or `TOOL_VERIFIED`, and `UNTRUSTED` when quarantined.
+    * **Deterministic routing.** The router breaks ties toward the lower expert index (`stable_topk_indices`), so
+      identical logits route identically across devices and kernels (RL train/inference parity).
+    * **FP32 serving state.** `capacity.serving_footprint` assumes FP32 recurrent and memory state (128K
+      reference session 3.84 → 4.18 GB).
+    * **Tournament decision grade.** The tournament takes `seeds` (CLI `--seeds`): with two or more, each
+      candidate trains per seed on fixed held-out batches, and the dominance tolerance is at least the median
+      seed standard deviation. Reports say they are *not decision-grade* when they used synthetic batches or a
+      single seed.
+
+    New options, off by default so `configs/full.yaml` behaves as before:
+    * `gdn.kda_decay_lower_bound` (Kimi K3's `g = lb·sigmoid(exp(A)·z)`);
+    * `gdn.output_gate_activation: sigmoid`;
+    * `moe.routed_scaling_factor`;
+    * `moe.ffn_clamp` (the DeepSeek-V4 SwiGLU clamp, applied identically by all four MoE kernels and the shared
+      experts);
+    * paired per-item `flagship_success` outcomes in `evaluate_policy`, which now reports
+      `helpful_escalation_rate` and whether flagship success was assumed.
+
+    New configs:
+    * `configs/proxy_faithful.yaml`: the full model's MoE activation ratio (4.6%), granularity (5.3) and
+      recurrent width (0.5× hidden);
+    * tournament variants `kda_k3_decay`, `ffn_clamp10`, `untied_embeddings`, `gdn_sigmoid_gate`.
+
+    `configs/recommended.yaml` now also unties embeddings, bounds the KDA decay at −5, clamps SwiGLU at 10, and
+    trains 2 shared-weight MTP depths (drafting 1).
+
 ## Design review
 
 [`IMPROVEMENTS.md`](IMPROVEMENTS.md) is a researched review of the architecture, data, training
@@ -158,9 +195,8 @@ timestamps, 2-s AV windows) are collected in [`configs/recommended.yaml`](../con
 and split into proxy-tournament variants; `configs/full.yaml` remains the blueprint baseline.
 
 [`RESEARCH_2026-12.md`](RESEARCH_2026-12.md) updates that review (December 2026). Its §12 lists sixteen
-places in this code where the research says a default or scope should change, for example media parts
-defaulting to `Trust.USER`, the tournament's single-seed loss ranking, and the proxies' MoE sparsity. None
-of them is implemented yet.
+places in this code where the research says a default or scope should change, with a status column. The
+low-risk ones are implemented (decision 19); the rest are larger pieces of work, listed there.
 
 ## Not implemented here (next steps on the build program)
 

@@ -82,3 +82,23 @@ def test_mask_semantics():
     body = m[:, 2:]
     assert body.tolist() == [[True, False, False, False], [True, True, False, False],
                              [False, False, True, False], [False, False, True, True]]
+
+
+@pytest.mark.parametrize("impl", [moe_grouped, moe_padded_bmm])
+def test_moe_activation_clamp_is_identical_across_implementations(impl):
+    from m63_omni.kernels.moe import IMPLEMENTATIONS, swiglu_act
+
+    x, idx, w, ws = _moe_inputs(seed=5)
+    x = x * 6  # push activations past the clamp
+    ref = moe_reference(x, idx, w, *ws, clamp=0.5)
+    torch.testing.assert_close(impl(x, idx, w, *ws, clamp=0.5), ref, atol=1e-5, rtol=1e-5)
+    assert not torch.allclose(ref, moe_reference(x, idx, w, *ws))
+    if "grouped_mm" in IMPLEMENTATIONS:
+        try:
+            got = IMPLEMENTATIONS["grouped_mm"](x, idx, w, *ws, clamp=0.5)
+        except RuntimeError:  # the private grouped-mm kernel is CUDA/BF16-only on some builds
+            got = None
+        if got is not None:
+            torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-4)
+    g, u = torch.tensor([-20.0, 3.0, 50.0]), torch.tensor([30.0, -40.0, 0.5])
+    torch.testing.assert_close(swiglu_act(g, u, 10.0), torch.nn.functional.silu(torch.tensor([-20.0, 3.0, 10.0])) * torch.tensor([10.0, -10.0, 0.5]))

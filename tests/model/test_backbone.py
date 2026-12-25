@@ -130,3 +130,22 @@ def test_kda_backbone_prefill_decode_and_isolation(kda_model, rand_ids):
         alone = model(ids[:1, 11:]).logits
     torch.testing.assert_close(packed[:, 11:], alone, atol=1e-5, rtol=1e-5)
     assert cache.recurrent_bytes() > 0
+
+
+def test_gdn_sigmoid_output_gate_option():
+    from m63_omni.config import GDNConfig
+    from m63_omni.model.gdn import GatedDeltaNet
+
+    torch.manual_seed(0)
+    shape = dict(heads=1, key_dim=4, value_dim=4, inner_width=4, conv_kernel=2, train_chunk=3)
+    silu = GatedDeltaNet(8, GDNConfig(**shape))
+    sig = GatedDeltaNet(8, GDNConfig(**shape, output_gate_activation="sigmoid"))
+    ungated = GatedDeltaNet(8, GDNConfig(**shape, output_gate=False))
+    sig.load_state_dict(silu.state_dict())
+    ungated.load_state_dict({k: v for k, v in silu.state_dict().items() if not k.startswith("g_proj")})
+    with torch.no_grad():
+        silu.g_proj.weight.zero_()
+        sig.g_proj.weight.zero_()
+    x = torch.randn(1, 6, 8)
+    assert torch.allclose(silu(x)[0], torch.zeros(1, 6, 8))  # silu(0) = 0 closes the gate
+    torch.testing.assert_close(sig(x)[0], 0.5 * ungated(x)[0])  # sigmoid(0) = 0.5 half-opens it

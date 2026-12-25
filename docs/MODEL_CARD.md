@@ -1,6 +1,6 @@
 # Model card config — m63_omni
 
-Config fingerprint: `sha256:f8c0674effda7ef7df8bf3aff9b75aa5408b4b351c442a56009e99c70d06e21e`  
+Config fingerprint: `sha256:f4b15dcf0ba989b378abc9825cdb085015af24d0ecb3851d514edfd0d90aa09d`  
 Generated from code; do not edit by hand. Values are derived from configuration, not measured.
 
 ## Parameters (code-generated manifest)

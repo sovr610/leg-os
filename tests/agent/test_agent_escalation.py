@@ -146,3 +146,25 @@ def test_expected_calibration_error_known_values() -> None:
     p = np.array([0.25] * 4 + [0.75] * 4)
     y = np.array([0, 0, 0, 1, 1, 1, 1, 0], dtype=float)
     assert expected_calibration_error(p, y) == pytest.approx(0.0)
+
+
+def test_paired_flagship_outcomes_replace_the_always_succeeds_assumption() -> None:
+    X, y = synth(2000, 2)
+    always = _policy(20.0)  # escalates everything
+    assumed = evaluate_policy(always, X, y)
+    assert assumed.flagship_success_assumed and assumed.resolved_rate == 1.0
+    rng = np.random.default_rng(0)
+    flag = (rng.random(len(y)) < 0.7).astype(float)  # the flagship resolves ~70% of tasks
+    paired = evaluate_policy(always, X, y, flagship_success=flag)
+    assert not paired.flagship_success_assumed
+    assert paired.resolved_rate == pytest.approx(flag.mean())
+    hard = np.asarray(y).astype(bool)
+    assert paired.helpful_escalation_rate == pytest.approx((flag * hard).sum() / len(y))
+    assert paired.helpful_escalation_rate < assumed.helpful_escalation_rate  # the assumption overstated the value
+    scalar = evaluate_policy(always, X, y, flagship_success=0.7)
+    assert scalar.flagship_success_assumed and scalar.resolved_rate == pytest.approx(0.7)
+    assert evaluate_policy(_policy(-20.0), X, y, flagship_success=flag).helpful_escalation_rate == 0.0
+    with pytest.raises(ValueError, match="one paired outcome per task"):
+        evaluate_policy(always, X, y, flagship_success=flag[:10])
+    with pytest.raises(ValueError, match=r"\[0, 1\]"):
+        evaluate_policy(always, X, y, flagship_success=flag * 2)

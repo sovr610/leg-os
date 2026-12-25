@@ -10,7 +10,10 @@ Three implementations share one contract and are cross-checked in tests:
   (fast when loads are balanced; padding is masked, never dropped).
 
 Expert weights are stacked: ``w_gate, w_up: [E, d, h]``, ``w_down: [E, h, d]``;
-an expert computes ``down(silu(x @ w_gate) * (x @ w_up))`` (SwiGLU).
+an expert computes ``down(silu(x @ w_gate) * (x @ w_up))`` (SwiGLU). With
+``clamp > 0`` every implementation applies the same activation clamp
+(:func:`swiglu_act`, DeepSeek-V4): the gate pre-activation is capped at
+``+clamp`` and the linear branch is clamped to ``[-clamp, clamp]``.
 """
 
 from __future__ import annotations
@@ -23,12 +26,25 @@ class TokenDropError(RuntimeError):
     """Raised if any routed token-slot would not be computed (a correctness bug)."""
 
 
-def _swiglu(x: torch.Tensor, wg: torch.Tensor, wu: torch.Tensor, wd: torch.Tensor) -> torch.Tensor:
-    return (F.silu(x @ wg) * (x @ wu)) @ wd
+def swiglu_act(gate: torch.Tensor, up: torch.Tensor, clamp: float = 0.0) -> torch.Tensor:
+    """``silu(gate) * up``; with ``clamp > 0`` the gate is capped at ``+clamp`` and ``up`` clamped to ``[-clamp, clamp]``.
+
+    DeepSeek-V4 ties MoE loss spikes to activation outliers and bounds them this way at no quality cost;
+    bounded activations also suit FP8/FP4. ``clamp = 0`` is the plain SwiGLU.
+    """
+    if clamp > 0:
+        gate = gate.clamp(max=clamp)
+        up = up.clamp(-clamp, clamp)
+    return F.silu(gate) * up
+
+
+def _swiglu(x: torch.Tensor, wg: torch.Tensor, wu: torch.Tensor, wd: torch.Tensor, clamp: float = 0.0) -> torch.Tensor:
+    return swiglu_act(x @ wg, x @ wu, clamp) @ wd
 
 
 def moe_reference(
-    x: torch.Tensor, idx: torch.Tensor, weight: torch.Tensor, w_gate: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor
+    x: torch.Tensor, idx: torch.Tensor, weight: torch.Tensor, w_gate: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor,
+    *, clamp: float = 0.0,
 ) -> torch.Tensor:
     """x: [N, d]; idx, weight: [N, k]. Returns [N, d]."""
     out = torch.zeros_like(x)
@@ -38,7 +54,7 @@ def moe_reference(
         if not rows.any():
             continue
         w = (weight * hit).sum(dim=-1)[rows].unsqueeze(-1)
-        out[rows] += w.to(x.dtype) * _swiglu(x[rows], w_gate[e], w_up[e], w_down[e])
+        out[rows] += w.to(x.dtype) * _swiglu(x[rows], w_gate[e], w_up[e], w_down[e], clamp)
     return out
 
 
@@ -47,7 +63,8 @@ def expert_counts(idx: torch.Tensor, num_experts: int) -> torch.Tensor:
 
 
 def moe_grouped(
-    x: torch.Tensor, idx: torch.Tensor, weight: torch.Tensor, w_gate: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor
+    x: torch.Tensor, idx: torch.Tensor, weight: torch.Tensor, w_gate: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor,
+    *, clamp: float = 0.0,
 ) -> torch.Tensor:
     N, k = idx.shape
     E = w_gate.shape[0]
@@ -62,7 +79,7 @@ def moe_grouped(
     start = 0
     for e, c in enumerate(counts.tolist()):
         if c:
-            ys[start : start + c] = _swiglu(xs[start : start + c], w_gate[e], w_up[e], w_down[e])
+            ys[start : start + c] = _swiglu(xs[start : start + c], w_gate[e], w_up[e], w_down[e], clamp)
             start += c
     ws = weight.reshape(-1)[order].unsqueeze(-1).to(x.dtype)
     out = torch.zeros_like(x)
@@ -71,7 +88,8 @@ def moe_grouped(
 
 
 def moe_padded_bmm(
-    x: torch.Tensor, idx: torch.Tensor, weight: torch.Tensor, w_gate: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor
+    x: torch.Tensor, idx: torch.Tensor, weight: torch.Tensor, w_gate: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor,
+    *, clamp: float = 0.0,
 ) -> torch.Tensor:
     N, k = idx.shape
     E, d, _ = w_gate.shape
@@ -86,7 +104,7 @@ def moe_padded_bmm(
     rank_in_group = torch.arange(N * k, device=x.device) - offsets[sorted_e]
     buf = x.new_zeros(E, cap, d)
     buf[sorted_e, rank_in_group] = x[order // k]
-    h = F.silu(torch.bmm(buf, w_gate)) * torch.bmm(buf, w_up)
+    h = swiglu_act(torch.bmm(buf, w_gate), torch.bmm(buf, w_up), clamp)
     yb = torch.bmm(h, w_down)  # [E, cap, d]
     ys = yb[sorted_e, rank_in_group]
     if ys.shape[0] != N * k:
@@ -102,7 +120,8 @@ def grouped_mm_available() -> bool:
 
 
 def moe_grouped_mm(
-    x: torch.Tensor, idx: torch.Tensor, weight: torch.Tensor, w_gate: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor
+    x: torch.Tensor, idx: torch.Tensor, weight: torch.Tensor, w_gate: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor,
+    *, clamp: float = 0.0,
 ) -> torch.Tensor:
     """One grouped GEMM per projection via ``torch._grouped_mm`` (variable-size expert groups).
 
@@ -121,7 +140,7 @@ def moe_grouped_mm(
         raise TokenDropError("grouped-mm dispatch lost token slots")
     offs = torch.cumsum(counts, 0).to(torch.int32)
     xs = x[order // k]
-    h = F.silu(torch._grouped_mm(xs, w_gate, offs=offs)) * torch._grouped_mm(xs, w_up, offs=offs)
+    h = swiglu_act(torch._grouped_mm(xs, w_gate, offs=offs), torch._grouped_mm(xs, w_up, offs=offs), clamp)
     ys = torch._grouped_mm(h, w_down, offs=offs)
     ws = weight.reshape(-1)[order].unsqueeze(-1).to(x.dtype)
     out = torch.zeros_like(x)
