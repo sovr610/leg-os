@@ -56,7 +56,7 @@ from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
 
 from ..common import content_hash
 from .jsonschema_lite import validate
-from .tools import CONFIRM_ALWAYS_CLASSES, GATED_ACTION_CLASSES, pattern_of, schemas_at
+from .tools import CONFIRM_ALWAYS_CLASSES, GATED_ACTION_CLASSES, pattern_of
 
 __all__ = [
     "N_MAX",
@@ -88,6 +88,8 @@ MAX_GRAM_TOKENS = 256
 #: Characters of corpus text one call's assessment may search, shared by all its leaves (a few tenths of a second of
 #: substring search). Once spent, the remaining untraced leaves are flagged ``too_long`` (fail closed).
 MAX_SCAN_CHARS = 16_000_000
+#: Longer numeric literals are ignored: JSON integers are capped at about 4,300 digits.
+MAX_NUMBER_DIGITS = 4_400
 #: The exact (non-greedy) abridgement search runs only for values with at most this many word boundaries.
 MAX_EXACT_BOUNDS = 64
 #: Per-source cap on indexed text; well above the control plane's output limits. A longer source
@@ -132,6 +134,8 @@ def numbers(text: str) -> list[Fraction]:
     out = []
     for sign, digits in _NUMBER_RE.findall(text):
         literal = re.sub(f"[{_GROUP_SEPARATORS}]", "", digits)
+        if len(literal) > MAX_NUMBER_DIGITS:
+            continue  # no accepted JSON number has this many digits, and converting it is quadratic
         try:
             out.append(Fraction(Decimal(("-" if sign and sign != "+" else "") + literal)))
         except (InvalidOperation, ValueError):  # pragma: no cover - the regex only matches valid literals
@@ -161,7 +165,10 @@ def text_of(obj: Any, limit: Optional[int] = None, *, keys: bool = False, scalar
         if isinstance(node, str):
             parts.append(node)
         elif scalars and isinstance(node, (int, float)) and not isinstance(node, bool):
-            parts.append(repr(node) if isinstance(node, float) else str(node))
+            try:
+                parts.append(repr(node) if isinstance(node, float) else str(node))
+            except ValueError:  # an int too large to render: no user could have written it either
+                pass
         elif isinstance(node, Mapping):
             for k, v in node.items():
                 if keys:
@@ -192,11 +199,15 @@ def _boundary(text: str, k: int) -> bool:
     return not (_word_char(a) and _word_char(b)) or _per_char(a) or _per_char(b)
 
 
-def _aligned_find(source: str, piece: str, start: int) -> int:
+def _aligned_find(source: str, piece: str, start: int, budget: Optional["ScanBudget"] = None) -> int:
+    if budget is not None:
+        budget.spend(max(len(source) - start, 0) + 1)
     idx = source.find(piece, start)
     while idx != -1:
         if _boundary(source, idx) and _boundary(source, idx + len(piece)):
             return idx
+        if budget is not None:
+            budget.spend(max(len(source) - idx, 0) + 16)  # each misaligned occurrence costs another search
         idx = source.find(piece, idx + 1)
     return -1
 
@@ -205,7 +216,8 @@ def _value_bounds(value: str) -> list[int]:
     return [k for k in range(1, len(value) + 1) if _boundary(value, k)]
 
 
-def _abridgement(value: str, source: str, max_pieces: int, bounds: Optional[list[int]] = None) -> Optional[list[str]]:
+def _abridgement(value: str, source: str, max_pieces: int, bounds: Optional[list[int]] = None,
+                 budget: Optional["ScanBudget"] = None) -> Optional[list[str]]:
     """``value`` as at most ``max_pieces`` ordered, word-aligned verbatim pieces of ``source``.
 
     Greedy first: each piece is the longest prefix of the rest of ``value`` that occurs word-aligned in
@@ -218,13 +230,14 @@ def _abridgement(value: str, source: str, max_pieces: int, bounds: Optional[list
     if not value or len(value) > len(source):
         return None
     bounds = _value_bounds(value) if bounds is None else bounds
-    pieces = _greedy_abridgement(value, source, max_pieces, bounds)
+    pieces = _greedy_abridgement(value, source, max_pieces, bounds, budget)
     if pieces is None and len(bounds) <= MAX_EXACT_BOUNDS:
-        pieces = _exact_abridgement(value, source, max_pieces, bounds, 0, 0)
+        pieces = _exact_abridgement(value, source, max_pieces, bounds, 0, 0, budget)
     return pieces
 
 
-def _greedy_abridgement(value: str, source: str, max_pieces: int, bounds: list[int]) -> Optional[list[str]]:
+def _greedy_abridgement(value: str, source: str, max_pieces: int, bounds: list[int],
+                        budget: Optional["ScanBudget"] = None) -> Optional[list[str]]:
     i = cursor = 0
     pieces: list[str] = []
     while i < len(value):
@@ -234,7 +247,7 @@ def _greedy_abridgement(value: str, source: str, max_pieces: int, bounds: list[i
         lo, hi, best = 0, len(cands) - 1, None
         while lo <= hi:
             mid = (lo + hi) // 2
-            pos = _aligned_find(source, value[i:cands[mid]], cursor)
+            pos = _aligned_find(source, value[i:cands[mid]], cursor, budget)
             if pos != -1:
                 best, lo = (cands[mid], pos), mid + 1
             else:
@@ -250,19 +263,20 @@ def _greedy_abridgement(value: str, source: str, max_pieces: int, bounds: list[i
     return pieces
 
 
-def _exact_abridgement(value: str, source: str, left: int, bounds: list[int], i: int, cursor: int) -> Optional[list[str]]:
+def _exact_abridgement(value: str, source: str, left: int, bounds: list[int], i: int, cursor: int,
+                       budget: Optional["ScanBudget"] = None) -> Optional[list[str]]:
     if left == 0:
         return None
     for k in ([len(value)] if left == 1 else [b for b in bounds if b > i]):
         piece = value[i:k]
         if not any(_word_char(c) for c in piece):
             continue
-        pos = _aligned_find(source, piece, cursor)
+        pos = _aligned_find(source, piece, cursor, budget)
         if pos == -1:
             continue
         if k == len(value):
             return [piece]
-        rest = _exact_abridgement(value, source, left - 1, bounds, k, pos + len(piece))
+        rest = _exact_abridgement(value, source, left - 1, bounds, k, pos + len(piece), budget)
         if rest is not None:
             return [piece, *rest]
     return None
@@ -354,8 +368,11 @@ class TextCorpus:
                  budget: Optional["ScanBudget"] = None) -> tuple[Optional[str], list[str]]:
         """``(source, pieces)`` if ``value`` abridges one source verbatim (see :func:`_abridgement`).
 
-        Only sources that contain every token of the value and are at least as long are tried.
+        Only sources that contain every token of the value and are at least as long are tried. The search
+        is charged to ``budget`` (a fresh :class:`ScanBudget` if none) and raises :class:`BudgetSpent` when
+        it runs out.
         """
+        budget = budget if budget is not None else ScanBudget()
         toks = tokens(value)
         if not value or any(t not in self._tokens for t in toks):
             return None, []  # quick reject: some word the user never wrote
@@ -372,9 +389,7 @@ class TextCorpus:
             if len(raw) < len(value):
                 continue
             for v in variants:
-                if budget is not None:
-                    budget.spend(len(raw) * (1 + len(bounds[v]) // 8))
-                pieces = _abridgement(v, raw, max_pieces, bounds[v])
+                pieces = _abridgement(v, raw, max_pieces, bounds[v], budget)
                 if pieces is not None:
                     return source, pieces
         return None, []
@@ -555,25 +570,46 @@ def _object_branch(schema: Any, value: Mapping[str, Any]) -> Mapping[str, Any]:
     if not branches:
         return {}
     matching = [b for b in branches if _matches_discriminator(b, value) and not validate(value, b)] or branches
-    props: dict[str, Any] = {}
-    # accepted branches first (their subschemas win), then every other branch: a key that ANY branch
-    # declares is walked as declared, so a role on it cannot be dodged through additionalProperties
-    for b in matching + [b for b in branches if all(b is not m for m in matching)]:
+    ordered = matching + [b for b in branches if all(b is not m for m in matching)]
+    # a key that ANY branch declares is walked as declared (so a role on it cannot be dodged through another
+    # branch's additionalProperties), under the union of every branch's subschema for it: a value one
+    # branch fixes and another does not is a choice, never "fixed by the schema"
+    alternatives: dict[str, list[Any]] = {}
+    for b in ordered:
         for k, sub in (b.get("properties") or {}).items():
-            props.setdefault(k, sub)
-    return {**matching[0], "properties": props}
+            alternatives.setdefault(k, []).append(sub)
+    extras = [b["additionalProperties"] for b in ordered if isinstance(b.get("additionalProperties"), Mapping)]
+    merged = {k: _union(subs) for k, subs in alternatives.items()}
+    out = {**matching[0], "properties": merged}
+    if extras:
+        out["additionalProperties"] = _union(extras)
+    return out
+
+
+def _identity(value: Any) -> str:
+    try:
+        return json.dumps(value, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return repr(value)
+
+
+def _union(subs: list[Any]) -> Any:
+    """One subschema for alternatives: itself if they are all equal, else ``anyOf`` of the distinct ones."""
+    distinct: list[Any] = []
+    for sub in subs:
+        if all(sub != d for d in distinct):
+            distinct.append(sub)
+    return distinct[0] if len(distinct) == 1 else {"anyOf": distinct}
 
 
 def _array_items(schema: Any, value: list) -> Mapping[str, Any]:
-    """Items schema of the accepted array branch(es); several are united as ``anyOf`` so each item is walked
-    under every accepted branch's item schema (and so under every role)."""
+    """Items schema of every array branch (accepted ones first), united as ``anyOf`` when they differ, so
+    each item is walked under every branch's item schema and a choice between branches stays a choice."""
     branches = [b for b in _branches(schema) if isinstance(b.get("items"), Mapping)]
-    matching = [b for b in branches if not validate(value, b)] or branches
-    if not matching:
+    if not branches:
         return {}
-    if len(matching) == 1:
-        return matching[0]["items"]
-    return {"anyOf": [b["items"] for b in matching]}
+    matching = [b for b in branches if not validate(value, b)] or branches
+    return _union([b["items"] for b in matching + [b for b in branches if all(b is not m for m in matching)]])
 
 
 def iter_leaves(arguments: Any, schema: Any, path: str = "$") -> Iterator[tuple[str, Any, Mapping[str, Any], Optional[str]]]:
@@ -721,31 +757,31 @@ def _text_provenance(text: str, *, user: TextCorpus, untrusted: TextCorpus, new_
 
 
 def _values_at(arguments: Any, pattern: str) -> list[tuple[str, Any]]:
-    """``(concrete path, value)`` for every value an ``argument_roles`` pattern names in ``arguments``."""
+    """``(concrete path, value)`` for every value an ``argument_roles`` pattern names in ``arguments``.
+
+    Shape mismatches still yield values (so the role check rejects them rather than missing them): a list
+    where an object is expected is searched item by item, and a non-list at an ``[]`` segment is taken as
+    the single item.
+    """
     found: list[tuple[str, Any]] = [("$", arguments)]
     for seg in pattern.split("."):
         name, is_array = (seg[:-2], True) if seg.endswith("[]") else (seg, False)
-        nxt = []
-        for path, node in found:
-            if isinstance(node, Mapping) and name in node:
-                child, cpath = node[name], f"{path}.{name}"
-                if is_array:
-                    if isinstance(child, list):
-                        nxt.extend((f"{cpath}[{i}]", item) for i, item in enumerate(child))
-                else:
-                    nxt.append((cpath, child))
+        nxt: list[tuple[str, Any]] = []
+        stack = list(found)
+        while stack:
+            path, node = stack.pop(0)
+            if isinstance(node, list):
+                stack[:0] = [(f"{path}[{i}]", item) for i, item in enumerate(node)]
+                continue
+            if not isinstance(node, Mapping) or name not in node:
+                continue
+            child, cpath = node[name], f"{path}.{name}"
+            if is_array and isinstance(child, list):
+                nxt.extend((f"{cpath}[{i}]", item) for i, item in enumerate(child))
+            else:
+                nxt.append((cpath, child))
         found = nxt
     return found
-
-
-def _fixed_everywhere(value: Any, path: str, sub: Mapping[str, Any], schema: Mapping[str, Any]) -> bool:
-    """Schema-fixed across EVERY subschema the path can name (all combinator branches), not just the branch
-    the validator accepted: a discriminated union of object branches is still a choice."""
-    try:
-        subs = schemas_at(schema, pattern_of(path))
-    except ValueError:  # a placeholder path: only the walked subschema is known
-        subs = []
-    return _schema_fixed(value, sub) and all(_schema_fixed(value, s) for s in subs)
 
 
 def assess_arguments(
@@ -796,19 +832,19 @@ def assess_arguments(
             hard.append((path, "unregistered_destination"))
             out.append(ArgumentProvenance(path, role, (), ("unregistered_destination",), excerpt=excerpt))
 
-    checked: set[str] = set()
+    checked: set[tuple[str, str]] = set()
     for path, value, sub, kind in iter_leaves(arguments, schema):
         role = "key" if kind == "key" else ("value" if kind == "container" else roles.get(pattern_of(path), "value"))
         excerpt = _excerpt(value)
         if role in ("handle", "destination"):
             check_role(path, value, role, excerpt)
-            checked.add(path)
+            checked.add((path, _identity(value)))
             continue
         if not gated:
             out.append(ArgumentProvenance(path, role, ("new_handle",) if role == "new_handle" else ("ungated",),
                                           excerpt=excerpt))
             continue
-        if kind is None and origin == "first_party" and _fixed_everywhere(value, path, sub, schema):
+        if kind is None and origin == "first_party" and _schema_fixed(value, sub):
             out.append(ArgumentProvenance(path, role, ("schema",), excerpt=excerpt))
             continue
         if isinstance(value, bool):
@@ -839,9 +875,9 @@ def assess_arguments(
         if role not in ("handle", "destination"):
             continue
         for path, value in _values_at(arguments, pattern):
-            if path not in checked and not isinstance(value, (Mapping, list)):
+            if (path, _identity(value)) not in checked:  # a list or object here fails the check: a hard error
                 check_role(path, value, role, _excerpt(value))
-                checked.add(path)
+                checked.add((path, _identity(value)))
     class_flags = ("confirm_always",) if action_class in CONFIRM_ALWAYS_CLASSES else ()
     return ProvenanceReport(tool_ref, action_class, args_hash, bool(tainted), tuple(out), tuple(hard), class_flags, origin)
 

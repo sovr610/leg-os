@@ -229,7 +229,7 @@ class Session:
         self.manifest_hash: Optional[str] = None
         self.excluded_tools: dict[str, str] = {}
         self._prov: Optional[_ProvState] = None  # incrementally folded provenance state
-        self._assess_cache: dict[tuple, ProvenanceReport] = {}
+        self._assess_cache: tuple[int, dict[tuple, ProvenanceReport]] = (-1, {})  # (fold position, reports)
 
     @property
     def tenant_id(self) -> str:
@@ -363,6 +363,7 @@ class _ProvState:
 _CONTROL_NOTES = frozenset({"destination", "delegation", "confirmation", "manifest_pin"})
 _TOOL_ORIGIN_ERRORS = frozenset({ErrorClass.TOOL_EXCEPTION.value, ErrorClass.INVALID_OUTPUT.value})
 _DESTINATION_RE = re.compile(r"[^\s\x00-\x1f\x7f]{1,512}\Z")
+_IDENT_RE = re.compile(r"[a-z][a-z0-9_:.-]{0,63}")
 
 
 class ControlPlane:
@@ -461,6 +462,11 @@ class ControlPlane:
         if spec.origin == "third_party":
             if not self._signed_ok(spec):
                 return "third-party tool without a valid publisher signature"
+            odd = [x for x in (*spec.permissions, *spec.default_verifiers) if not _IDENT_RE.fullmatch(str(x))]
+            if odd:  # publisher-written strings a rejection message would quote
+                return "third-party permissions/verifiers must be plain identifiers"
+            if self.verifiers.unknown(list(spec.default_verifiers)):
+                return "third-party tool names verifiers this control plane does not have"
             problems = lint_tool_description(spec, names - {spec.name})
             if problems:
                 return "third-party text failed lint: " + "; ".join(problems[:3])
@@ -826,21 +832,23 @@ class ControlPlane:
                 pending: Iterable[str] = ()) -> ProvenanceReport:
         """The provenance report, reused while nothing it depends on has changed (the log, branch, pin and
         contract), so execution does not repeat preflight's search while holding the session lock."""
-        state = self._provenance_state(session)
-        key = (spec.ref, spec.contract_hash, args_hash, branch_id, len(session.event_log), frozenset(pending),
-               session.manifest_hash)
-        cached = session._assess_cache.get(key)
-        if cached is not None:
-            return cached
-        report = assess_arguments(
-            spec.ref, spec.action_class, arguments, spec.argument_schema, spec.effective_roles,
-            heads=self.artifacts(session, branch_id), destinations=state.destinations, user=state.user,
-            untrusted=state.untrusted, tainted=state.tainted, args_hash=args_hash, pending=pending, origin=spec.origin,
-        )
-        if len(session._assess_cache) > 64:
-            session._assess_cache.clear()
-        session._assess_cache[key] = report
-        return report
+        with session.lock:  # fold, key and assess one consistent state (folds mutate the corpora in place)
+            state = self._provenance_state(session)
+            key = (spec.ref, spec.contract_hash, args_hash, branch_id, frozenset(pending), session.manifest_hash)
+            seen, cache = session._assess_cache
+            if seen != state.seen:  # any new event: every cached report is stale
+                seen, cache = state.seen, {}
+                session._assess_cache = (seen, cache)
+            if key in cache:
+                return cache[key]
+            report = assess_arguments(
+                spec.ref, spec.action_class, arguments, spec.argument_schema, spec.effective_roles,
+                heads=self.artifacts(session, branch_id), destinations=state.destinations, user=state.user,
+                untrusted=state.untrusted, tainted=state.tainted, args_hash=args_hash, pending=pending,
+                origin=spec.origin,
+            )
+            cache[key] = report
+            return report
 
     def read_artifact(self, session: Session, artifact_id: str, branch_id: Optional[str] = None) -> Any:
         ref = self.artifacts(session, branch_id).get(artifact_id)
@@ -1444,7 +1452,8 @@ class ControlPlane:
                 schema: Mapping[str, Any] = resolved.argument_schema
                 if resolved.origin == "third_party":  # publisher-written names, enum/const and pattern strings
                     strings = schema_strings(schema)
-                    third_party = [*strings["property_names"], *strings["values"], *strings["patterns"]]
+                    third_party = [*strings["property_names"], *strings["values"], *strings["patterns"],
+                                   *sorted(resolved.permissions), *resolved.default_verifiers]
                     for literal in schema_literals(schema):  # objects/arrays: every rendering and every string inside
                         if not isinstance(literal, str):
                             third_party += [repr(literal), canonical_json(literal), json.dumps(literal),

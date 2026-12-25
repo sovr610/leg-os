@@ -204,8 +204,9 @@ makes no capability claims**.
       - numbers must be ones the user wrote, compared exactly (sign, grouping such as `1,000`, no rounding;
         superscripts and fractions never merge with digits); a new ID the model mints must be a user phrase
         in `lower_snake` form; object keys a schema does not declare are judged as text; handle and
-        destination roles are enforced by path, whatever `anyOf`/`oneOf` branch a value validated against;
-        a value counts as fixed by the schema only if every branch at that path fixes it;
+        destination roles are enforced by path, whatever `anyOf`/`oneOf` branch a value validated against
+        (a list, object or number where a handle or destination belongs is a hard error); a value counts as
+        fixed by the schema only if every branch at that position fixes it;
       - a delegated document counts in full (keys and numbers too);
       - overlap with untrusted text (keys included) is flagged with every source. One call's search is
         bounded (`MAX_SCAN_CHARS`); past it, remaining text is flagged `too_long`, and execution reuses
@@ -231,8 +232,9 @@ makes no capability claims**.
         deleted.
       - Tools registered, replaced or edited later are `manifest_unverified`.
       - Third-party tools need a publisher signature (`sign_tool`, `ControlPlane(manifest_keys=)`), must be
-        gated with untrusted output, and must pass `lint_tool_description`. The planner sees their contract
-        only as untrusted text.
+        gated with untrusted output, must pass `lint_tool_description`, and may name only plain-identifier
+        permissions and known verifiers. The planner sees their contract only as untrusted text, and
+        rejection messages replace their schema strings with placeholders.
       - Destination, delegation, confirmation and pin notes count only with a valid control-plane signature.
       - `ControlPlane(previous_keys=)` keeps old sessions resumable after a key rotation.
     * **Receipts are self-describing.** Executed receipts sign a `security` field (`action_class`,

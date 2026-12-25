@@ -229,6 +229,11 @@ def json_value_errors(value: Any, path: str = "$", _depth: int = 0) -> list[str]
             if not isinstance(k, str):
                 errors.append(f"{path}: object key {type(k).__name__} is not a string")
                 continue
+            try:
+                k.encode("utf-8")
+            except UnicodeEncodeError:
+                errors.append(f"{path}: object key is not valid Unicode (lone surrogate)")
+                continue
             errors.extend(json_value_errors(v, _child(path, k), _depth + 1))
             if errors and errors[-1].endswith("levels"):
                 return errors

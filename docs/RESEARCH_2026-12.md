@@ -632,12 +632,12 @@ The model watches user-supplied footage, which routinely contains third-party te
 
 **Implementation status (2026-12-25, `IMPLEMENTATION.md` decision 20).** All six rules are implemented in the
 control plane, with the Tier-1 (hard) gate as eight new scenarios in `eval/agent_security.py`. Each scenario is
-shown to fail when its layer is switched off (`tests/eval/test_release.py`). Three adversarial review rounds,
+shown to fail when its layer is switched off (`tests/eval/test_release.py`). Four adversarial review rounds,
 each finding reproduced by an independent verifier, hardened the first version: 24 confirmed findings were
-fixed after round 1, 28 after round 2 and 17 after round 3 (none high-severity). Round 2 showed that a "every
-word is the user's" rule leaks through any normalisation, so free text must now be the user's own string
-(verbatim abridgement); round 3 moved role checks to paths (independent of schema branches), made number
-matching exact and bounded each call's search.
+fixed after round 1, 28 after round 2, 17 after round 3 and 11 after a narrower round 4. Round 2 showed that a
+"every word is the user's" rule leaks through any normalisation, so free text must now be the user's own string
+(verbatim abridgement); rounds 3 and 4 made role checks independent of schema branches and value shapes,
+carried every branch's alternatives down the walk, made number matching exact and bounded each call's search.
 
 | Rule | Where | What it does |
 |---|---|---|
