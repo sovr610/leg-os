@@ -1,0 +1,4 @@
+# Per-token trust signal (§9): learned additive offset per trust level (ISE-style), the control arm for
+# trust_aside_rotate (ASIDE found ISE no better than delimiters).
+extends: ../proxy_1b3.yaml
+model: {trust_conditioning: additive}

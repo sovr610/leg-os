@@ -1,0 +1,6 @@
+# Residual stream (docs/RESEARCH_2026-12.md §4.2, Track A §1.2): Block Attention Residuals, Kimi K3's shipped choice
+# and the cheapest upgrade (one pseudo-query per sublayer, ~0 parameters). 8 blocks ("N ~ 8 recovers most of the
+# benefit"); the proxy's 16 layers give 2 layers (4 sublayers) per block, Qwen's best Block AttnRes setting.
+# Gate on post-SFT evals and FP8/FP4 robustness too: AttnRes worsens attention sinks and outliers (OASIS).
+extends: ../proxy_1b3.yaml
+model: {residual: block_attnres, residual_blocks: 8}

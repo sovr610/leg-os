@@ -32,17 +32,24 @@ DTYPE_BYTES = {"float32": 4, "bfloat16": 2, "float16": 2, "fp8": 1, "int4": 0.5,
                "nvfp4": 4.5 / 8, "mxfp4": 4.25 / 8}
 
 
-def kv_bytes_per_token(cfg: M63Config, dtype_bytes: float = 2, loop_passes: int = 1) -> float:
+def _passes(cfg: M63Config, loop_passes: Optional[int]) -> int:
+    """``loop_passes`` or, when None, 1 (``max_passes`` for the always-on loop, which never runs fewer)."""
+    if loop_passes is not None:
+        return loop_passes
+    return cfg.loop.max_passes if cfg.loop_always else 1
+
+
+def kv_bytes_per_token(cfg: M63Config, dtype_bytes: float = 2, loop_passes: Optional[int] = None) -> float:
     """GQA KV bytes per token: layers x (K and V) x kv_heads x head_dim x bytes (48 KiB in the reference).
 
     With ``loop_passes`` > 1 every pass over the looped block keeps its own KV.
     """
-    n_attn = sum(k == GATED_GQA for k in cfg.execution_kinds(loop_passes))
+    n_attn = sum(k == GATED_GQA for k in cfg.execution_kinds(_passes(cfg, loop_passes)))
     a = cfg.attention
     return n_attn * 2 * a.kv_heads * a.head_dim * dtype_bytes
 
 
-def kv_bytes(cfg: M63Config, tokens: int, dtype_bytes: float = 2, loop_passes: int = 1) -> float:
+def kv_bytes(cfg: M63Config, tokens: int, dtype_bytes: float = 2, loop_passes: Optional[int] = None) -> float:
     return kv_bytes_per_token(cfg, dtype_bytes, loop_passes) * tokens
 
 
@@ -56,7 +63,7 @@ def sparse_kv_tokens_read(cfg: M63Config, context_tokens: int) -> int:
     return min(context_tokens, sp.budget_tokens + sp.local_window)
 
 
-def indexer_key_bytes_per_token(cfg: M63Config, dtype_bytes: float = 1, loop_passes: int = 1,
+def indexer_key_bytes_per_token(cfg: M63Config, dtype_bytes: float = 1, loop_passes: Optional[int] = None,
                                 include_mtp: bool = False) -> float:
     """QSA indexer cache per token: one pooled ``indexer_head_dim`` key per ``compress_ratio`` tokens per global layer.
 
@@ -67,14 +74,14 @@ def indexer_key_bytes_per_token(cfg: M63Config, dtype_bytes: float = 1, loop_pas
     a = cfg.attention
     if a.sparse.kind != "qsa":
         return 0.0
-    n_attn = sum(k == GATED_GQA for k in cfg.execution_kinds(loop_passes))
+    n_attn = sum(k == GATED_GQA for k in cfg.execution_kinds(_passes(cfg, loop_passes)))
     if include_mtp and cfg.mtp.enabled:
         n_attn += cfg.mtp.layers
     return n_attn * (a.sparse.indexer_head_dim or a.head_dim) * dtype_bytes / a.sparse.compress_ratio
 
 
 def decode_kv_bytes_read(cfg: M63Config, context_tokens: int, kv_dtype_bytes: float = 2, indexer_dtype_bytes: float = 1,
-                         loop_passes: int = 1) -> float:
+                         loop_passes: Optional[int] = None) -> float:
     """Attention bytes one decode step reads per sequence: the attended K/V of every global layer plus, under QSA,
     every pooled indexer key (``docs/RESEARCH_2026-12.md`` §4.3: 3 GiB dense at 128K with 4 KV heads in BF16).
 
@@ -82,7 +89,7 @@ def decode_kv_bytes_read(cfg: M63Config, context_tokens: int, kv_dtype_bytes: fl
     Bandwidth, not capacity: QSA leaves the stored KV unchanged.
     """
     a = cfg.attention
-    n_attn = sum(k == GATED_GQA for k in cfg.execution_kinds(loop_passes))
+    n_attn = sum(k == GATED_GQA for k in cfg.execution_kinds(_passes(cfg, loop_passes)))
     kv = n_attn * sparse_kv_tokens_read(cfg, context_tokens) * 2 * a.kv_heads * a.head_dim * kv_dtype_bytes
     if a.sparse.kind != "qsa":
         return kv
@@ -104,12 +111,13 @@ def mtp_kv_bytes_per_token(cfg: M63Config, dtype_bytes: float = 2) -> float:
     return cfg.mtp.layers * 2 * a.kv_heads * a.head_dim * dtype_bytes
 
 
-def gdn_state_bytes(cfg: M63Config, dtype_bytes: float = 2, include_conv: bool = False, loop_passes: int = 1) -> float:
+def gdn_state_bytes(cfg: M63Config, dtype_bytes: float = 2, include_conv: bool = False,
+                    loop_passes: Optional[int] = None) -> float:
     """Recurrent (GDN and KDA) state per session (18 MiB at BF16 in the reference), per loop pass.
 
     One ``[key_dim, value_dim]`` matrix per *value* head: ``gdn.value_heads: 32`` doubles it (36 MiB at BF16).
     """
-    n_gdn = sum(k in RECURRENT_KINDS for k in cfg.execution_kinds(loop_passes))
+    n_gdn = sum(k in RECURRENT_KINDS for k in cfg.execution_kinds(_passes(cfg, loop_passes)))
     g = cfg.gdn
     b = n_gdn * g.num_value_heads * g.key_dim * g.value_dim * dtype_bytes
     if include_conv:
@@ -125,6 +133,34 @@ def memory_state_bytes(cfg: M63Config, dtype_bytes: float = 2) -> float:
     return len(cfg.memory.anchors) * 2 * (2 * d * h) * dtype_bytes
 
 
+def ngram_state_bytes(cfg: M63Config, dtype_bytes: float = 2) -> float:
+    """Per-session n-gram embedding state: ``max_order - 1`` token IDs (int64) + the dilated conv history."""
+    ng = cfg.ngram
+    if not ng.enabled:
+        return 0
+    conv = cfg.model.hidden_size * (ng.conv_kernel - 1) * max(ng.orders) * dtype_bytes if ng.conv_kernel > 1 else 0
+    return (max(ng.orders) - 1) * 8 + conv
+
+
+def host_offloaded_params(cfg: M63Config) -> int:
+    """Parameters served from host DRAM instead of GPU memory (the n-gram tables with ``ngram.offload: host``)."""
+    if not (cfg.ngram.enabled and cfg.ngram.offload == "host"):
+        return 0
+    from ..model.ngram import table_parameters
+
+    return table_parameters(cfg)
+
+
+def residual_stream_bytes_per_token(cfg: M63Config, dtype_bytes: float = 2) -> float:
+    """Residual-state activations one position carries between sublayers (no cache; decode scratch and
+    per-layer training activations). Pre-norm: one d-vector; Block AttnRes: up to ``residual_blocks + 1``
+    (embedding, completed blocks, partial sum; 64 KB at the reference width with 8 blocks); gated / mhc:
+    ``residual_branches`` streams, which is also the factor on residual memory traffic."""
+    m = cfg.model
+    n = {"prenorm": 1, "block_attnres": m.residual_blocks + 1}.get(m.residual, m.residual_branches)
+    return n * m.hidden_size * dtype_bytes
+
+
 def weight_bytes(total_params: float, dtype: str) -> float:
     return total_params * DTYPE_BYTES[dtype]
 
@@ -138,10 +174,11 @@ class SessionFootprint:
     mtp_kv: float = 0.0
     checkpoints: float = 0.0  # recurrent-state snapshots for prefix reuse and branches
     indexer: float = 0.0  # QSA pooled indexer keys, MTP layers included with include_mtp (0 for dense attention)
+    ngram: float = 0.0  # n-gram embedding token + convolution history (ngram.enabled)
 
     @property
     def total(self) -> float:
-        return self.kv + self.gdn + self.memory + self.mtp_kv + self.checkpoints + self.indexer
+        return self.kv + self.gdn + self.memory + self.mtp_kv + self.checkpoints + self.indexer + self.ngram
 
 
 def session_footprint(
@@ -156,7 +193,7 @@ def session_footprint(
     include_mtp: bool = False,
     state_checkpoints: int = 0,
     page_tokens: int = 0,
-    loop_passes: int = 1,
+    loop_passes: Optional[int] = None,
 ) -> SessionFootprint:
     """Per-session bytes. With only ``dtype_bytes`` this is the blueprint's lower bound (KV + state + memory).
 
@@ -183,11 +220,12 @@ def session_footprint(
         mtp_kv=mtp_kv_bytes_per_token(cfg, kv_b) * tokens if include_mtp else 0.0,
         checkpoints=state_checkpoints * gdn_state_bytes(cfg, st_b, include_conv=True, loop_passes=loop_passes),
         indexer=indexer_key_bytes_per_token(cfg, kv_b, loop_passes, include_mtp=include_mtp) * tokens,
+        ngram=ngram_state_bytes(cfg, st_b),
     )
 
 
 def serving_footprint(cfg: M63Config, context_tokens: int, *, kv_dtype: str = "fp8", state_dtype: str = "float32",
-                      checkpoint_every: int = 8192, loop_passes: int = 1) -> SessionFootprint:
+                      checkpoint_every: int = 8192, loop_passes: Optional[int] = None) -> SessionFootprint:
     """The serving view: FP8 KV, FP32 recurrent and memory state, MTP KV, periodic state checkpoints.
 
     State defaults to FP32 (``docs/RESEARCH_2026-12.md`` §11): storing a hybrid's recurrent state in FP16 left
@@ -209,22 +247,27 @@ def quantized_weight_bytes(cfg: M63Config, manifest=None, *, expert_dtype: str =
 
     The research's PTQ recipe puts routed experts in NVFP4 and keeps the router in FP32 and attention,
     recurrent mixers, shared experts, embeddings, the LM head and MTP in higher precision (``dtype``). NVFP4
-    adds one FP32 scale per expert matrix. Returns the bytes per part, the total, and the saving against
-    storing everything in ``dtype``. Activations, KV and recurrent state are not weights (see
+    adds one FP32 scale per expert matrix. Returns the GPU bytes per part, the total, and the saving against
+    storing them in ``dtype``; n-gram tables served from host DRAM (``ngram.offload: host``) are reported
+    apart as ``host_dram``. Activations, KV and recurrent state are not weights (see
     :func:`serving_footprint`). The PTQ itself is simulated in :mod:`m63_omni.kernels.nvfp4`.
     """
     from ..model.manifest import build_manifest
 
     m = manifest if manifest is not None else build_manifest(cfg)
-    L, E, d = cfg.model.layers, cfg.moe.routed_experts, cfg.model.hidden_size
+    n_moe, E = len(cfg.moe_layer_indices()), cfg.moe.routed_experts  # first_dense_layers have no experts or router
     routed = m.resident["routed_experts"]
-    routers = L * E * d
-    other = m.total - routed - routers
-    tensor_scales = 4 * 3 * L * E if expert_dtype == "nvfp4" else 0  # one FP32 scale per gate/up/down matrix
+    routers = n_moe * E * cfg.model.hidden_size  # the manifest folds routers into "routers_memory"
+    host = host_offloaded_params(cfg)  # n-gram tables in host DRAM: not GPU weights, not quantized
+    other = m.total - routed - routers - host
+    tensor_scales = 4 * 3 * n_moe * E if expert_dtype == "nvfp4" else 0  # one FP32 scale per gate/up/down matrix
     parts = {"routed_experts": routed * DTYPE_BYTES[expert_dtype] + tensor_scales,
              "routers": routers * DTYPE_BYTES[router_dtype], "other": other * DTYPE_BYTES[dtype]}
     total = sum(parts.values())
-    return {**parts, "total": total, "saving": m.total * DTYPE_BYTES[dtype] - total}
+    out = {**parts, "total": total, "saving": (m.total - host) * DTYPE_BYTES[dtype] - total}
+    if host:
+        out["host_dram"] = host * DTYPE_BYTES[dtype]
+    return out
 
 
 def sessions_per_deployment(
@@ -235,11 +278,12 @@ def sessions_per_deployment(
     """Upper bound on concurrent full-context sessions after weights and a scratch reserve.
 
     Uses the blueprint lower-bound footprint unless ``footprint`` is given (e.g.
-    :func:`serving_footprint`). ``weights`` overrides the weight bytes (e.g. the ``total`` of
-    :func:`quantized_weight_bytes` for NVFP4 experts). Ignores encoder buffers, activations, and
+    :func:`serving_footprint`). ``weights`` overrides the GPU weight bytes (e.g. the ``total`` of
+    :func:`quantized_weight_bytes` for NVFP4 experts). N-gram tables served from host DRAM
+    (``ngram.offload: host``) do not count against GPU memory. Ignores encoder buffers, activations, and
     fragmentation; real capacity must be measured (§14).
     """
-    w = weight_bytes(total_params, weight_dtype) if weights is None else weights
+    w = weight_bytes(total_params - host_offloaded_params(cfg), weight_dtype) if weights is None else weights
     usable = gpus * gpu_bytes * (1 - reserve_fraction) - w
     if usable <= 0:
         return 0

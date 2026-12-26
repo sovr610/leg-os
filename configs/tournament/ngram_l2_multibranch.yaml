@@ -1,0 +1,5 @@
+# Does the n-gram gain need a multi-branch residual? Engram's largest ablation regression removed its mHC
+# integration. ngram_l2 on mHC x 4; swap in the residual arm that wins (residual_*) once it is known.
+extends: ../proxy_1b3.yaml
+model: {residual: mhc, residual_branches: 4}
+ngram: {enabled: true, layer: 2, orders: [2, 3], heads_per_order: 8, head_dim: 64, vocab_multiple: 15.0}

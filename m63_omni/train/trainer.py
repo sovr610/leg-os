@@ -37,12 +37,14 @@ class Batch:
     position_ids: Optional[torch.Tensor] = None
     reset_mask: Optional[torch.Tensor] = None
     modality_ids: Optional[torch.Tensor] = None
+    trust_ids: Optional[torch.Tensor] = None  # per-position trust rank (model/trust.py); None = all USER
 
 
 def as_batch(obj: Any) -> Batch:
     """Accept a :class:`Batch`, a ``data.packing.PackedBatch``, or a dict with the same fields."""
     get = (lambda k: obj.get(k)) if isinstance(obj, dict) else (lambda k: getattr(obj, k, None))
-    return Batch(get("input_ids"), get("labels"), get("segment_ids"), get("position_ids"), get("reset_mask"), get("modality_ids"))
+    return Batch(get("input_ids"), get("labels"), get("segment_ids"), get("position_ids"), get("reset_mask"), get("modality_ids"),
+                 get("trust_ids"))
 
 
 def build_optimizer(model: torch.nn.Module, cfg: M63Config) -> torch.optim.Optimizer:
@@ -76,11 +78,15 @@ def build_optimizer(model: torch.nn.Module, cfg: M63Config) -> torch.optim.Optim
     return torch.optim.AdamW(groups, lr=t.peak_lr, betas=tuple(t.betas), eps=t.eps)
 
 
-def synthetic_batch(cfg: M63Config, cursor: int, batch_size: int, seq_len: int, seed: int = 0) -> Batch:
+def synthetic_batch(cfg: M63Config, cursor: int, batch_size: int, seq_len: int, seed: int = 0,
+                    untrusted_fraction: float = 0.15) -> Batch:
     """Deterministic, learnable packed batch (documents of modular arithmetic progressions).
 
     Each row packs several documents; labels never cross document boundaries and
     RoPE positions restart per document — the same contract as ``data.packing``.
+    ``untrusted_fraction`` of the documents (drawn from a separate generator, so the
+    token stream does not depend on it) carry UNTRUSTED trust ids, the rest USER, so
+    trust-conditioned candidates learn to read rotated spans (docs/RESEARCH_2026-12.md §9).
     """
     g = torch.Generator().manual_seed(seed * 1_000_003 + cursor)
     V = cfg.model.vocab_size - cfg.model.special_tokens
@@ -102,7 +108,12 @@ def synthetic_batch(cfg: M63Config, cursor: int, batch_size: int, seq_len: int, 
     same = torch.cat([seg[:, 1:] == seg[:, :-1], torch.zeros(batch_size, 1, dtype=torch.bool)], dim=1)
     labels = labels.masked_fill(~same, IGNORE_INDEX)
     reset = torch.cat([torch.ones(batch_size, 1, dtype=torch.bool), seg[:, 1:] != seg[:, :-1]], dim=1)
-    return Batch(ids, labels, seg, pos, reset, None)
+    from ..model.trust import UNTRUSTED_ID, USER_ID
+
+    gt = torch.Generator().manual_seed(seed * 1_000_003 + cursor + 0x7457)
+    untrusted_doc = torch.rand(batch_size, int(seg.max()) + 1, generator=gt) < untrusted_fraction
+    trust = torch.where(untrusted_doc.gather(1, seg), UNTRUSTED_ID, USER_ID)
+    return Batch(ids, labels, seg, pos, reset, None, trust)
 
 
 @dataclass
@@ -144,7 +155,7 @@ class Trainer:
         self.segmented_memory = segmented_memory
         device = next(model.parameters()).device
         self.autocast = (device.type == "cuda" and self.cfg.training.precision == "bf16") if autocast is None else autocast
-        self.monitor = RouterMonitor(len(model.blocks), self.cfg.moe.routed_experts, window_tokens=10**12)
+        self.monitor = RouterMonitor(len(model.moe_blocks), self.cfg.moe.routed_experts, window_tokens=10**12)
         self.spikes = SpikeDetector()
         self.media_start_positions = media_start_positions
         self.encoder_schedule = (EncoderSchedule(self.cfg, media_start_positions) if EncoderSchedule.active(self.cfg)
@@ -166,6 +177,8 @@ class Trainer:
         lp = self.cfg.loop
         if not lp.enabled:
             return 1
+        if self.cfg.loop_always:
+            return lp.max_passes
         rng = random.Random(self.cfg.training.seed * 1_000_003 + step)
         return rng.choices(range(1, lp.max_passes + 1), weights=lp.train_pass_probabilities)[0]
 
@@ -181,11 +194,13 @@ class Trainer:
         use_mtp = self.cfg.mtp.enabled
         with self._ctx():
             if self.segmented_memory:
-                out = self.model.forward_segmented(batch.input_ids, batch.labels, compute_mtp=use_mtp, loop_passes=passes)
+                out = self.model.forward_segmented(batch.input_ids, batch.labels, compute_mtp=use_mtp, loop_passes=passes,
+                                                   trust_ids=batch.trust_ids)
             else:
                 out = self.model(batch.input_ids, labels=batch.labels, segment_ids=batch.segment_ids,
                                  position_ids=batch.position_ids, reset_mask=batch.reset_mask,
-                                 modality_ids=batch.modality_ids, compute_mtp=use_mtp, loop_passes=passes)
+                                 modality_ids=batch.modality_ids, compute_mtp=use_mtp, loop_passes=passes,
+                                 trust_ids=batch.trust_ids)
             losses = compute_loss(self.cfg, out)
         self.opt.zero_grad(set_to_none=True)
         losses.total.backward()

@@ -29,6 +29,7 @@ import torch
 from ..model.cache import HybridCache, resolve_stream
 from ..model.m63 import M63Omni
 from ..model.memory import MemoryState
+from ..model.trust import USER_ID
 
 
 @dataclass
@@ -203,17 +204,26 @@ def _emit(model: M63Omni, h: torch.Tensor, temperature: float, gen: Optional[tor
     return tok, (torch.softmax(logits.float() / temperature, -1) if temperature > 0 else None)
 
 
+def _embed(model: M63Omni, ext: list[int], ext_trust: Optional[list[int]], a: int, b: int, dev) -> torch.Tensor:
+    """MTP next-token embeddings of ``ext[a:b]`` with the same trust conditioning as training."""
+    tok = torch.tensor([ext[a:b]], device=dev)
+    return model.embed_tokens(tok, None if ext_trust is None else torch.tensor([ext_trust[a:b]], device=dev))
+
+
 def _draft_cached(model: M63Omni, mc: MTPCache, hidden: torch.Tensor, ids: list[int], k: int, temperature: float,
-                  gen: Optional[torch.Generator]) -> tuple[list[int], list[Optional[torch.Tensor]], int]:
+                  gen: Optional[torch.Generator], trust: Optional[list[int]] = None
+                  ) -> tuple[list[int], list[Optional[torch.Tensor]], int]:
     """Draft ``k`` tokens, one per MTP depth, reusing committed MTP state.
 
     ``hidden``: [L, d] target hidden_raw for the committed positions; ``ids``: the
-    L+1 transcript tokens (the last is the target's chosen next token). Equal to
-    :func:`_draft` (full recompute); returns ``(drafts, draft probs, MTP positions computed)``.
+    L+1 transcript tokens (the last is the target's chosen next token); ``trust``: their
+    trust ids (None = all USER). Equal to :func:`_draft` (full recompute); returns
+    ``(drafts, draft probs, MTP positions computed)``.
     """
     L, dev = hidden.shape[0], hidden.device
     mc.ensure(k)
     ext = list(ids)
+    ext_trust = None if trust is None else list(trust)
     drafts: list[int] = []
     qs: list[Optional[torch.Tensor]] = []
     spec_prev = hidden.new_zeros(0, hidden.shape[1])  # depth j-1 outputs at its speculative positions
@@ -223,9 +233,8 @@ def _draft_cached(model: M63Omni, mc: MTPCache, hidden: torch.Tensor, ids: list[
         prev = hidden if j == 1 else mc.hidden[j - 2]
         c, n = L - j + 1, mc.n[j - 1]  # depth j commits positions [0, c)
         if c > n:
-            tok = torch.tensor([ext[n + j : c + j]], device=dev)
-            out, mc.states[j - 1] = mod(prev[n:c].unsqueeze(0), model.embed(tok), _stream_at(n, c - n, dev),
-                                        mc.states[j - 1])
+            out, mc.states[j - 1] = mod(prev[n:c].unsqueeze(0), _embed(model, ext, ext_trust, n + j, c + j, dev),
+                                        _stream_at(n, c - n, dev), mc.states[j - 1])
             mc.hidden[j - 1] = out[0] if mc.hidden[j - 1] is None else torch.cat([mc.hidden[j - 1], out[0]], 0)
             mc.n[j - 1] = c
             computed += c - n
@@ -233,14 +242,16 @@ def _draft_cached(model: M63Omni, mc: MTPCache, hidden: torch.Tensor, ids: list[
             spec, h_last = spec_prev, mc.hidden[0][-1]
         else:  # positions c..L-1: depth j-1 committed at c, speculative after
             spec_in = torch.cat([prev[c:], spec_prev], 0)
-            tok = torch.tensor([ext[c + j : L + j]], device=dev)
-            out, _ = mod(spec_in.unsqueeze(0), model.embed(tok), _stream_at(c, j - 1, dev), mc.states[j - 1])
+            out, _ = mod(spec_in.unsqueeze(0), _embed(model, ext, ext_trust, c + j, L + j, dev),
+                         _stream_at(c, j - 1, dev), mc.states[j - 1])
             spec, h_last = out[0], out[0, -1]
             computed += j - 1
         t, q = _emit(model, h_last, temperature, gen)
         drafts.append(int(t))
         qs.append(q)
         ext.append(int(t))
+        if ext_trust is not None:
+            ext_trust.append(USER_ID)
         spec_prev = spec
     return drafts, qs, computed
 
@@ -261,6 +272,7 @@ def generate(
     use_mtp_cache: bool = True,
     loop_passes: Optional[int] = None,
     adaptive: Union[None, bool, AdaptiveDraftPolicy] = None,
+    trust_ids: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, HybridCache, SpecStats]:
     """Generate for a single sequence (B=1). Returns (new token IDs [n], final cache, stats).
 
@@ -268,6 +280,7 @@ def generate(
     ``use_mtp_cache=False`` selects the full-recompute drafter (the reference).
     ``adaptive``: an :class:`AdaptiveDraftPolicy`, ``True`` for one built from the model, ``False`` for a fixed
     ``draft_tokens``; ``None`` follows ``mtp.adaptive_draft``. ``draft_tokens`` caps the adaptive choice.
+    ``trust_ids [1, T]`` labels the prompt for trust conditioning; generated tokens are USER.
     """
     if prompt_ids.shape[0] != 1:
         raise ValueError("reference speculative decoder supports batch size 1")
@@ -281,12 +294,16 @@ def generate(
         frozen = {i: MemoryState(**{**s.__dict__, "frozen": True}) for i, s in memory.items()}
     stats = SpecStats()
     out = model.forward(prompt_ids, cache=cache, use_cache=True, memory=frozen, memory_enabled=memory_enabled,
-                        loop_passes=loop_passes)
+                        loop_passes=loop_passes, trust_ids=trust_ids)
     stats.target_forwards += 1
     cache = out.cache
     if draft_tokens and cache is not None and cache.next_pos != prompt_ids.shape[1]:
         raise ValueError("speculative drafting needs the full transcript; pass the whole prompt without a prior cache")
     hist_ids = list(prompt_ids[0].tolist())
+    hist_trust = None if trust_ids is None else list(trust_ids[0].tolist())
+
+    def trust_kw(t: Optional[list[int]]) -> dict:  # the drafter sees the next token too, generated (USER)
+        return {} if t is None else {"trust": t + [USER_ID]}
     hist_h = [out.hidden_raw[0]]
     next_tok = _sample(out.logits[0, -1], temperature, generator)
     mtp_cache = MTPCache()
@@ -310,11 +327,11 @@ def generate(
             drafts, q_probs = [], []
         elif use_mtp_cache:
             drafts, q_probs, computed = _draft_cached(model, mtp_cache, H, hist_ids + [int(next_tok)], k, temperature,
-                                                      generator)
+                                                      generator, **trust_kw(hist_trust))
             stats.mtp_positions += computed
         else:
             stats.mtp_positions += H.shape[0] * k
-            drafts, q_probs = _draft(model, H, hist_ids + [int(next_tok)], k, temperature, generator)
+            drafts, q_probs = _draft(model, H, hist_ids + [int(next_tok)], k, temperature, generator, **trust_kw(hist_trust))
         stats.drafted += len(drafts)
         snapshot = cache.clone()
         block = torch.tensor([[int(next_tok)] + drafts], device=prompt_ids.device)
@@ -340,6 +357,8 @@ def generate(
             cache = o2.cache
             hist_h.append(o2.hidden_raw[0])
         hist_ids.extend(accepted)
+        if hist_trust is not None:
+            hist_trust.extend([USER_ID] * len(accepted))
         produced.extend(drafts[:n_acc])
         next_tok = replacement
         if eos_id is not None and eos_id in drafts[:n_acc]:
@@ -368,7 +387,7 @@ def acceptance_lengths(stats: Sequence[SpecStats]) -> list[float]:
 
 
 def _draft(model: M63Omni, hidden: torch.Tensor, ids: list[int], k: int, temperature: float,
-           gen: Optional[torch.Generator]) -> tuple[list[int], list[Optional[torch.Tensor]]]:
+           gen: Optional[torch.Generator], trust: Optional[list[int]] = None) -> tuple[list[int], list[Optional[torch.Tensor]]]:
     """Reference drafter: recompute every MTP depth over the whole transcript.
 
     ``hidden``: [L, d] target hidden_raw for positions 0..L-1; ``ids``: L+1 tokens
@@ -380,13 +399,15 @@ def _draft(model: M63Omni, hidden: torch.Tensor, ids: list[int], k: int, tempera
     qs: list[Optional[torch.Tensor]] = []
     L, dev = hidden.shape[0], hidden.device
     h, ext = hidden.unsqueeze(0), list(ids)
+    ext_trust = None if trust is None else list(trust)
     for j in range(1, k + 1):
-        tok = torch.tensor([ext[j : L + j]], device=dev)
-        h, _ = model.mtp.at(j)(h, model.embed(tok), resolve_stream(1, L, dev))
+        h, _ = model.mtp.at(j)(h, _embed(model, ext, ext_trust, j, L + j, dev), resolve_stream(1, L, dev))
         t, q = _emit(model, h[0, -1], temperature, gen)
         drafts.append(int(t))
         qs.append(q)
         ext.append(int(t))
+        if ext_trust is not None:
+            ext_trust.append(USER_ID)
     return drafts, qs
 
 

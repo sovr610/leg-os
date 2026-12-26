@@ -1,0 +1,7 @@
+# MoE geometry (§5): 1.5x total parameters at the same active parameters, the proxy analogue of 192 x 768 top-4 +
+# 2 shared (~90B total; +30% compute-equivalent by Ling's law, activation ratio 4.6% -> 3.1%). Costs serving memory.
+# Written as ratios of the base (scale:): moe_fine_128x192_top4 with 1.5x its experts. On proxy_faithful:
+# 192 x 192, top-4, 2 x 192 shared. Decision-grade on --base configs/proxy_faithful.yaml.
+extends: ../proxy_faithful.yaml
+scale: {moe: {routed_experts: 3, expert_hidden: 0.5, top_k: 2, shared_experts: 2, experts_per_node: 3}}
+moe: {routed_scaling_factor: 2.5}

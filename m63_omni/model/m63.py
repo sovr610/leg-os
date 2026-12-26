@@ -14,6 +14,14 @@ layer's attention context. Per block::
 
 This module is the *naive reference implementation*: optimised kernels may
 replace pieces only after matching it (§11).
+
+December 2026 research options (docs/RESEARCH_2026-12.md §4-§5, §9; all off by default):
+``model.residual`` replaces the pre-norm residual with Block AttnRes, Gated Residual or mHC
+(``model/residual.py``); ``moe.first_dense_layers`` gives the first layers a dense FFN; ``moe.latent_ratio``
+runs the routed experts in a latent (LatentMoE); ``ngram`` adds a hashed n-gram embedding at one layer
+(``model/ngram.py``); ``loop.mode: always`` makes the loop an always-on SMELT-style loop with scaled looped
+residuals; ``model.trust_conditioning`` applies a per-token trust signal (``trust_ids``) to the input vectors
+(``model/trust.py``).
 """
 
 from __future__ import annotations
@@ -33,11 +41,14 @@ from .cache import HybridCache, StreamIndex, resolve_stream
 from .encoders import MultimodalFrontEnd
 from .gdn import GatedDeltaNet
 from .kda import KimiDeltaAttention
-from .layers import RMSNorm
+from .layers import RMSNorm, SwiGLU
 from .memory import MemoryState, NeuralMemoryAnchor
 from .moe import MoELayer, RouterStats
 from .mtp import MTPStack
 from .sparse_attention import clear_indexer_losses, pop_indexer_loss
+from .ngram import NgramEmbedding
+from .residual import GatedRMSNorm, ResidualStream, make_sublayer
+from .trust import NUM_TRUST_LEVELS, USER_ID, rotate_untrusted
 
 IGNORE_INDEX = -100
 
@@ -51,33 +62,59 @@ class HybridBlock(nn.Module):
         super().__init__()
         d, eps = cfg.model.hidden_size, cfg.model.norm_eps
         self.layer_idx, self.kind = layer_idx, kind
-        self.mixer_norm = RMSNorm(d, eps)
+        gated_norm = cfg.model.norm == "rmsnorm_gated"  # GatedNorm on the sublayer pre-norms (model/residual.py)
+        self.mixer_norm = GatedRMSNorm(d, cfg.model.gated_norm_rank, eps) if gated_norm else RMSNorm(d, eps)
         if kind == GDN:
             self.mixer = GatedDeltaNet(d, cfg.gdn, eps)
         elif kind == KDA:
             self.mixer = KimiDeltaAttention(d, cfg.gdn, eps)
         else:
             self.mixer = GatedGQA(d, cfg.attention, eps)
-        self.moe_norm = RMSNorm(d, eps)
-        self.moe = MoELayer(d, cfg.moe)
+        self.moe_norm = GatedRMSNorm(d, cfg.model.gated_norm_rank, eps) if gated_norm else RMSNorm(d, eps)
+        if layer_idx < cfg.moe.first_dense_layers:  # dense first layer(s): matched active parameters by default
+            self.moe = None
+            self.ffn = SwiGLU(d, cfg.dense_ffn_hidden(), clamp=cfg.moe.ffn_clamp)
+        else:
+            self.moe = MoELayer(d, cfg.moe)
+        # Residual read/write modules per sublayer (None: the pre-norm reference, see model/residual.py).
+        self.res_mixer = make_sublayer(cfg)
+        self.res_moe = make_sublayer(cfg)
+
+    def _mix(self, u, idx, state, extra_kv, gdn_mode):
+        if self.kind in RECURRENT_KINDS:
+            return self.mixer(self.mixer_norm(u), state, idx.reset, gdn_mode)
+        return self.mixer(self.mixer_norm(u), idx, state, extra_kv)
+
+    def _ffn(self, u, modality_ids, valid):
+        if self.moe is None:
+            return self.ffn(self.moe_norm(u)), None
+        return self.moe(self.moe_norm(u), modality_ids, valid)
 
     def forward(
         self,
-        x: torch.Tensor,
+        x,
         idx: StreamIndex,
         state,
         extra_kv: Optional[torch.Tensor],
         modality_ids: Optional[torch.Tensor],
         valid: Optional[torch.Tensor],
         gdn_mode: str,
+        scale: float = 1.0,
     ):
-        if self.kind in RECURRENT_KINDS:
-            m, new_state = self.mixer(self.mixer_norm(x), state, idx.reset, gdn_mode)
-        else:
-            m, new_state = self.mixer(self.mixer_norm(x), idx, state, extra_kv)
-        h = x + m
-        moe_out, stats = self.moe(self.moe_norm(h), modality_ids, valid)
-        return h + moe_out, new_state, stats
+        """``x`` is the residual state (a tensor for pre-norm); ``scale`` multiplies both sublayer updates
+        (the always-on loop's looped residual scale). Returns ``(state, layer cache state, router stats or None)``."""
+        if self.res_mixer is None:
+            m, new_state = self._mix(x, idx, state, extra_kv, gdn_mode)
+            h = x + m if scale == 1.0 else x + scale * m
+            moe_out, stats = self._ffn(h, modality_ids, valid)
+            return (h + moe_out if scale == 1.0 else h + scale * moe_out), new_state, stats
+        u, aux = self.res_mixer.read(x)
+        m, new_state = self._mix(u, idx, state, extra_kv, gdn_mode)
+        x = self.res_mixer.write(x, m if scale == 1.0 else scale * m, aux)
+        u, aux = self.res_moe.read(x)
+        f, stats = self._ffn(u, modality_ids, valid)
+        x = self.res_moe.write(x, f if scale == 1.0 else scale * f, aux)
+        return x, new_state, stats
 
 
 @dataclass
@@ -120,6 +157,9 @@ class M63Omni(nn.Module):
         self.memory = nn.ModuleDict({str(i): NeuralMemoryAnchor(d, cfg.memory, m.norm_eps) for i in cfg.memory_anchor_indices()})
         self.mtp = MTPStack(cfg) if cfg.mtp.enabled else None
         self.multimodal = MultimodalFrontEnd(cfg.multimodal, d) if cfg.multimodal.enabled else None
+        self.residual_out = None if m.residual == "prenorm" else ResidualStream(cfg)
+        self.ngram = NgramEmbedding(cfg) if cfg.ngram.enabled else None
+        self.trust_embed = nn.Embedding(NUM_TRUST_LEVELS, d) if m.trust_conditioning == "additive" else None
         self.reset_parameters()
 
     # ------------------------------------------------------------------ init
@@ -134,8 +174,9 @@ class M63Omni(nn.Module):
                 if isinstance(mod, nn.Linear):
                     s = out_std if name == "o_proj" else std
                     nn.init.trunc_normal_(mod.weight, std=s, a=-3 * s, b=3 * s)
-            block.moe.reset_parameters(std, out_std)
-            for sh in block.moe.shared:
+            if block.moe is not None:
+                block.moe.reset_parameters(std, out_std)
+            for sh in (block.moe.shared if block.moe is not None else [block.ffn]):
                 nn.init.trunc_normal_(sh.gate.weight, std=std, a=-3 * std, b=3 * std)
                 nn.init.trunc_normal_(sh.up.weight, std=std, a=-3 * std, b=3 * std)
                 nn.init.trunc_normal_(sh.down.weight, std=out_std, a=-3 * out_std, b=3 * out_std)
@@ -148,6 +189,20 @@ class M63Omni(nn.Module):
                     nn.init.trunc_normal_(mod.weight, std=s, a=-3 * s, b=3 * s)
         if self.multimodal is not None:
             self.multimodal.reset_parameters(std)
+        # December 2026 research options (absent by default, so the reference init sequence is unchanged)
+        for block in self.blocks:
+            for res in (block.res_mixer, block.res_moe):
+                if res is not None:
+                    res.reset_parameters(std)
+            for norm in (block.mixer_norm, block.moe_norm):
+                if isinstance(norm, GatedRMSNorm):
+                    norm.reset_parameters(std)
+        if self.residual_out is not None:
+            self.residual_out.reset_parameters()
+        if self.ngram is not None:
+            self.ngram.reset_parameters(std)
+        if self.trust_embed is not None:
+            nn.init.zeros_(self.trust_embed.weight)  # no offset until trained
 
     # ----------------------------------------------------------------- utils
     @property
@@ -159,6 +214,25 @@ class M63Omni(nn.Module):
 
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
         return hidden @ self.head_weight().t()
+
+    def condition_trust(self, x: torch.Tensor, trust_ids: Optional[torch.Tensor]) -> torch.Tensor:
+        """Apply ``model.trust_conditioning`` to input vectors ``x [B, T, d]`` (``trust_ids=None``: all USER)."""
+        mode = self.cfg.model.trust_conditioning
+        if mode == "aside_rotate":
+            return rotate_untrusted(x, trust_ids)
+        if mode == "additive":
+            if trust_ids is None:
+                return x + self.trust_embed.weight[USER_ID].to(x.dtype)
+            return x + self.trust_embed(trust_ids).to(x.dtype)
+        return x
+
+    def embed_tokens(self, ids: torch.Tensor, trust_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Token embeddings with the trust signal applied (the input path; the tied head is unaffected)."""
+        return self.condition_trust(self.embed(ids), trust_ids)
+
+    @property
+    def moe_blocks(self) -> list[HybridBlock]:
+        return [b for b in self.blocks if b.moe is not None]
 
     def init_memory(self, batch: int, dtype: torch.dtype = torch.float32) -> dict[int, MemoryState]:
         return {i: self.memory[str(i)].init_state(batch, self.embed.weight.device, dtype) for i in self.anchor_indices}
@@ -179,7 +253,7 @@ class M63Omni(nn.Module):
         attn = attention_backend or (None if reference_attention is None else ("reference" if reference_attention else "sdpa"))
         mtp_attn = [m.attn for m in self.mtp.depths] if self.mtp is not None else []
         for b in self.blocks:
-            if moe_impl is not None:
+            if moe_impl is not None and b.moe is not None:
                 b.moe.impl = moe_impl
             if attn is not None and b.kind == GATED_GQA:
                 b.mixer.backend = attn
@@ -191,21 +265,20 @@ class M63Omni(nn.Module):
 
     def resolve_loop_passes(self, loop_passes: Optional[int], cache: Optional[HybridCache]) -> int:
         """Pass count for a forward call: fixed by an existing cache, else ``loop_passes`` or the default."""
-        lp = self.cfg.loop
         if cache is not None:
             if loop_passes is not None and loop_passes != cache.loop_passes:
                 raise ValueError(f"this cache was built with {cache.loop_passes} loop pass(es); re-read the context "
                                  f"(re-prefill) to run {loop_passes}")
             passes = cache.loop_passes
         else:
-            passes = loop_passes if loop_passes is not None else (lp.default_passes if lp.enabled else 1)
+            passes = loop_passes if loop_passes is not None else self.cfg.default_loop_passes()
         self.cfg.loop_schedule(passes)  # validates the count
         return passes
 
     @torch.no_grad()
     def update_router_biases(self, stats: list[RouterStats]) -> None:
-        """Apply the auxiliary-loss-free bias update from (globally reduced) per-layer loads."""
-        for block, s in zip(self.blocks, stats):
+        """Apply the auxiliary-loss-free bias update from (globally reduced) per-MoE-layer loads."""
+        for block, s in zip(self.moe_blocks, stats):
             block.moe.router.update_bias(s.counts)
 
     # --------------------------------------------------------------- forward
@@ -227,6 +300,8 @@ class M63Omni(nn.Module):
         compute_logits: bool = True,
         compute_mtp: bool = False,
         loop_passes: Optional[int] = None,
+        trust_ids: Optional[torch.Tensor] = None,
+        ngram_ids: Optional[torch.Tensor] = None,
     ) -> ModelOutput:
         """Run the backbone.
 
@@ -236,11 +311,17 @@ class M63Omni(nn.Module):
         learned initial state ``M0``. ``memory_enabled=False`` is the memory-off
         fallback path (no memory tokens at all). ``loop_passes`` selects how often
         the looped block runs (fixed by ``cache`` once a session has started).
+        ``trust_ids [B, T]`` carries each position's trust rank (``model/trust.py``;
+        None = all USER); it only matters with ``model.trust_conditioning``.
+        ``ngram_ids [B, T]`` gives the n-gram embedding its token IDs when the input
+        is ``inputs_embeds`` (media placeholders included); it defaults to ``input_ids``.
         """
         if (input_ids is None) == (inputs_embeds is None):
             raise ValueError("pass exactly one of input_ids / inputs_embeds")
         x = self.embed(input_ids) if inputs_embeds is None else inputs_embeds
+        x = self.condition_trust(x, trust_ids)
         B, T, _ = x.shape
+        dtype = x.dtype
         end = (cache.next_pos if cache is not None else 0) + T
         max_ctx = max(self.cfg.model.context_targets)
         if end > max_ctx:
@@ -262,23 +343,44 @@ class M63Omni(nn.Module):
             clear_indexer_losses(self)
         if cache is not None and len(cache.layers) != len(schedule):
             raise ValueError(f"cache has {len(cache.layers)} state slots; {passes} loop pass(es) need {len(schedule)}")
+        ng_ids = ngram_ids if ngram_ids is not None else input_ids
+        if self.ngram is not None and ng_ids is None:
+            raise ValueError("the n-gram embedding needs token IDs: pass ngram_ids with inputs_embeds")
+        ng_layer = self.cfg.ngram.layer - 1 if self.ngram is not None else -1
+        ng_state = None
+        lp = self.cfg.loop
+        looped = range(lp.first_layer - 1, lp.last_layer) if self.cfg.loop_always else range(0)
+        res = self.residual_out  # None: the pre-norm reference, x is the residual stream itself
+        if res is not None:
+            x = res.begin(x)
         new_layers: list = []
         by_layer: list[list[RouterStats]] = [[] for _ in self.blocks]
         anchor_hidden: dict[int, torch.Tensor] = {}
+        prev = None
         for slot, i in enumerate(schedule):
             block = self.blocks[i]
+            if res is not None:
+                x = res.before_layer(x, i, prev)
+            if i == ng_layer and ng_state is None:  # injected once, on the first execution of the layer
+                y, ng_state = self.ngram(x if res is None else res.view(x), ng_ids, idx.reset,
+                                         cache.ngram if cache is not None else None)
+                x = x + y if res is None else res.add(x, y)
             extra = None
             if use_memory and i in mem_states:
-                extra = self.memory[str(i)].read(mem_states[i]).to(x.dtype)
+                extra = self.memory[str(i)].read(mem_states[i]).to(dtype)
             state = cache.layers[slot] if cache is not None else None
-            x, new_state, st = block(x, idx, state, extra, modality_ids, valid, gdn_mode)
+            scale = lp.residual_scale if i in looped else 1.0
+            x, new_state, st = block(x, idx, state, extra, modality_ids, valid, gdn_mode, scale)
             new_layers.append(new_state)
-            by_layer[i].append(st)
+            if st is not None:
+                by_layer[i].append(st)
             if use_memory and i in mem_states:
-                anchor_hidden[i] = x
-        stats = [s[0] if len(s) == 1 else _merge_stats(s) for s in by_layer]  # per layer, passes combined
-        hidden_raw = x
-        hidden = self.final_norm(x)
+                anchor_hidden[i] = x if res is None else res.view(x)
+            prev = i
+        # per MoE layer (dense layers have no router), passes combined
+        stats = [s[0] if len(s) == 1 else _merge_stats(s) for s in by_layer if s]
+        hidden_raw = x if res is None else res.output(x)
+        hidden = self.final_norm(hidden_raw)
         out = ModelOutput(logits=None, hidden=hidden, hidden_raw=hidden_raw, router_stats=stats,
                           anchor_hidden=anchor_hidden, stream=idx, memory_states=mem_states, loop_passes=passes)
         if use_cache or cache is not None:
@@ -286,7 +388,8 @@ class M63Omni(nn.Module):
             out.cache = HybridCache(layers=new_layers, next_pos=(cache.next_pos if cache else 0) + T,
                                     last_seg=idx.seg[:, -1].clone(), next_rope=last_rope,
                                     mtp=cache.mtp if cache is not None else None,
-                                    meta=dict(cache.meta) if cache is not None else {}, loop_passes=passes)
+                                    meta=dict(cache.meta) if cache is not None else {}, loop_passes=passes,
+                                    ngram=ng_state)
         if compute_logits or labels is not None:
             out.logits = self.logits(hidden)
         if labels is not None:
@@ -303,7 +406,9 @@ class M63Omni(nn.Module):
             valid = None if labels is None else labels != IGNORE_INDEX
             for j in range(1, self.mtp.depth + 1):
                 nxt = torch.cat([input_ids[:, j:], input_ids[:, -1:].expand(-1, min(j, T))], dim=1)[:, :T]
-                h, _ = self.mtp.at(j)(h, self.embed(nxt), idx)
+                nxt_trust = None if trust_ids is None else \
+                    torch.cat([trust_ids[:, j:], trust_ids[:, -1:].expand(-1, min(j, T))], dim=1)[:, :T]
+                h, _ = self.mtp.at(j)(h, self.embed_tokens(nxt, nxt_trust), idx)
                 logits_j = self.logits(h)
                 if j == 1:
                     out.mtp_logits = logits_j
@@ -336,6 +441,7 @@ class M63Omni(nn.Module):
         rng: Optional[random.Random] = None,
         compute_mtp: bool = False,
         loop_passes: Optional[int] = None,
+        trust_ids: Optional[torch.Tensor] = None,
     ) -> ModelOutput:
         """Process an *unpacked* session sequence segment by segment (Stage D, §6, §8).
 
@@ -346,7 +452,8 @@ class M63Omni(nn.Module):
         teach forgetting as well as retention.
         """
         if not (self.cfg.memory.enabled and len(self.memory)):
-            return self.forward(input_ids, labels=labels, compute_mtp=compute_mtp, loop_passes=loop_passes)
+            return self.forward(input_ids, labels=labels, compute_mtp=compute_mtp, loop_passes=loop_passes,
+                                trust_ids=trust_ids)
         passes = self.resolve_loop_passes(loop_passes, None)
         B, T = input_ids.shape
         S = segment_len or self.cfg.memory.update_segment_tokens
@@ -361,12 +468,14 @@ class M63Omni(nn.Module):
         for j, s in enumerate(range(0, T, S)):
             ids = input_ids[:, s : s + S]
             lab = None if labels is None else labels[:, s : s + S]
+            seg_trust = None if trust_ids is None else trust_ids[:, s : s + S]
             if j and bptt_segments and j % bptt_segments == 0:
                 mem = {i: st.detach() for i, st in mem.items()}
                 cache = cache.detach_()
             if j and reset_prob and rng.random() < reset_prob:
                 mem = {i: self.memory[str(i)].initial_state_differentiable(B) for i in self.anchor_indices}
-            out = self.forward(ids, labels=lab, cache=cache, use_cache=True, memory=mem, compute_mtp=compute_mtp)
+            out = self.forward(ids, labels=lab, cache=cache, use_cache=True, memory=mem, compute_mtp=compute_mtp,
+                               trust_ids=seg_trust)
             cache = out.cache
             logits.append(out.logits)
             hidden.append(out.hidden)
@@ -389,7 +498,7 @@ class M63Omni(nn.Module):
                     new_mem[i], info = self.memory[str(i)].update(st, h)
                     infos.append({"segment": j, "anchor": i, **{k: v.detach() for k, v in info.items()}})
                 mem = new_mem
-        merged_stats = [_merge_stats([s[l] for s in stats_all]) for l in range(len(self.blocks))]
+        merged_stats = [_merge_stats([s[l] for s in stats_all]) for l in range(len(stats_all[0]))]
         out = ModelOutput(
             logits=torch.cat(logits, dim=1), hidden=torch.cat(hidden, 1), hidden_raw=torch.cat(raw, 1),
             router_stats=merged_stats, cache=cache, memory_states=mem, memory_info=infos, loop_passes=passes,

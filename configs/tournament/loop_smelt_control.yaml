@@ -1,0 +1,6 @@
+# Control for loop_smelt (§4.5): the same moe / attention / memory overrides (2x experts at half width, half the KV
+# heads, one memory anchor at layer 16) without the loop, so loop_smelt vs this arm isolates the always-on loop.
+extends: ../proxy_1b3.yaml
+memory: {anchors: [16]}
+loop: {enabled: false}
+scale: {moe: {routed_experts: 2, expert_hidden: 0.5, experts_per_node: 2}, attention: {kv_heads: 0.5}}

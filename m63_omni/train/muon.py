@@ -82,18 +82,20 @@ class Route:
 
 
 #: Parameters that stay on AdamW whatever their shape (matched against the full name).
-_ADAMW_PREFIXES = ("embed.", "lm_head.", "memory.")
+_ADAMW_PREFIXES = ("embed.", "lm_head.", "memory.", "ngram.table.", "trust_embed.")
 _ADAMW_SUFFIXES = ("conv_weight", "router.weight", "a_proj.weight", "b_proj.weight", "row_pos", "col_pos", "queries",
                    "modality_embed.weight", "ctc_head.weight")
 _NO_DECAY_SUFFIXES = ("A_log", "dt_bias", "W1_0", "W2_0", "slots")
+_NO_DECAY_PREFIXES = ("embed", "ngram.table", "trust_embed")
 _EXPERT_STACK = re.compile(r"\.moe\.w_(gate|up|down)$")
 _BLOCK_QKV = re.compile(r"^blocks\.(\d+)\.mixer\.([qkv])_proj\.weight$")
 _MTP_QKV = re.compile(r"^mtp\.depths\.\d+\.attn\.([qkv])_proj\.weight$")
 
 
 def no_weight_decay(name: str, p: torch.Tensor) -> bool:
-    """The AdamW path's rule: no decay on norms, biases, embeddings, decay parameters, memory initial state."""
-    return p.dim() < 2 or name.startswith("embed") or name.endswith(_NO_DECAY_SUFFIXES)
+    """The AdamW path's rule: no decay on norms, biases, embeddings (token, n-gram tables, additive trust offsets),
+    decay parameters, memory initial state."""
+    return p.dim() < 2 or name.startswith(_NO_DECAY_PREFIXES) or name.endswith(_NO_DECAY_SUFFIXES)
 
 
 def _head_rows(name: str, cfg: M63Config) -> Optional[int]:

@@ -50,8 +50,10 @@ from ..model.cache import HybridCache
 from ..model.interleave import AVPart, ImagePart, Part, TextPart, build_sequence
 from ..model.m63 import M63Omni
 from ..model.memory import MemoryState
+from ..model.trust import trust_ids_from_labels
 from .compaction import CompactionError, active_compaction, compaction_point, compaction_status
 from .event_log import COMPACTION_KIND, MAIN_BRANCH, Event, EventLog, TenantIsolationError
+from .prefix_cache import PrefixKey, trust_digest
 
 
 class IncompatibleSnapshotError(RuntimeError):
@@ -184,19 +186,25 @@ class Session:
     # ---------------------------------------------------------------- forward
     @torch.no_grad()
     def _forward(self, ids: Optional[list[int]] = None, embeds: Optional[torch.Tensor] = None,
-                 modality_ids: Optional[torch.Tensor] = None, memory=None):
+                 modality_ids: Optional[torch.Tensor] = None, memory=None, trust: Optional[Sequence[str]] = None,
+                 ngram_ids: Optional[torch.Tensor] = None):
+        """``trust``: one label per position (None = model output, read as USER), passed to the model as
+        ``trust_ids`` so trust conditioning sees the same labels on first ingest, replay and forks."""
         dev = self.model.embed.weight.device
         x = None if ids is None else torch.tensor([ids], dtype=torch.long, device=dev)
+        trust_ids = None if trust is None else trust_ids_from_labels(trust, dev)
         out = self.model(x, inputs_embeds=embeds, modality_ids=modality_ids, cache=self.cache, use_cache=True,
-                         memory=memory, memory_enabled=self.memory_enabled, loop_passes=self.loop_passes)
+                         memory=memory, memory_enabled=self.memory_enabled, loop_passes=self.loop_passes,
+                         trust_ids=trust_ids, ngram_ids=ngram_ids)
         self.cache = out.cache
         self._last_logits = out.logits[:, -1]
         return out
 
     @torch.no_grad()
     def _process(self, trust: Sequence[str], allow_memory_write: bool, *, ids: Optional[list[int]] = None,
-                 embeds: Optional[torch.Tensor] = None, modality_ids: Optional[torch.Tensor] = None) -> list[_MemoryUpdate]:
-        out = self._forward(ids, embeds, modality_ids, memory=self.memory)
+                 embeds: Optional[torch.Tensor] = None, modality_ids: Optional[torch.Tensor] = None,
+                 ngram_ids: Optional[torch.Tensor] = None) -> list[_MemoryUpdate]:
+        out = self._forward(ids, embeds, modality_ids, memory=self.memory, trust=trust, ngram_ids=ngram_ids)
         updates: list[_MemoryUpdate] = []
         if not self.memory_enabled:
             return updates
@@ -271,7 +279,8 @@ class Session:
             raise ValueError("model was built without the multimodal front end")
         specs = [self._store_part(p) for p in parts]
         seq = build_sequence(self.model, parts, text_encoder=self.text_encoder)
-        updates = self._process(seq.trust, allow_memory_write, embeds=seq.inputs_embeds, modality_ids=seq.modality_ids)
+        updates = self._process(seq.trust, allow_memory_write, embeds=seq.inputs_embeds, modality_ids=seq.modality_ids,
+                                ngram_ids=seq.input_ids)
         mm = self.model.cfg.multimodal
         ev = self.log.append_ingest(
             segment_hash=seq.content_hash, asset_refs=[h for s in specs for h in _spec_blobs(s)],
@@ -543,7 +552,7 @@ class Session:
             seq = build_sequence(self.model, [self._load_part(s) for s in ev.payload["multimodal"]],
                                  text_encoder=self.text_encoder)
             self._process(seq.trust, memory_write and ev.payload.get("allow_memory_write", True),
-                          embeds=seq.inputs_embeds, modality_ids=seq.modality_ids)
+                          embeds=seq.inputs_embeds, modality_ids=seq.modality_ids, ngram_ids=seq.input_ids)
         elif ev.kind == "ingest" and "tokens" in ev.payload:
             ids = ev.payload["tokens"]
             self._process([ev.trust] * len(ids), memory_write and ev.payload.get("allow_memory_write", True), ids=ids)
@@ -555,6 +564,30 @@ class Session:
     def replay(self) -> None:
         """Rebuild working context and memory from this branch's event lineage alone (no checkpoints)."""
         self._rebuild(self.branch_id, use_checkpoints=False)
+
+    def prefix_key(self, trust_policy: str = "default") -> PrefixKey:
+        """Prefix-cache key for the state at this branch's head (a committed-event checkpoint boundary).
+
+        The prefix hash covers every model-input event in the lineage (its content hash and, for media, each
+        part's trust); ``trust_digest`` covers the per-event trust labels the model was given as ``trust_ids``.
+        With ``model.trust_conditioning`` the same tokens under other trust labels give different state, so the
+        two must never share a cache entry; the key also carries the loop pass count.
+        """
+        if self._pending_assistant:
+            raise ValueError("prefix keys are taken at committed events: call commit_assistant() first")
+        content, labels = [], []
+        for e in self.log.replay(self.branch_id, tenant_id=self.tenant_id):
+            if e.kind == "ingest":
+                parts = [s.get("trust") for s in e.payload.get("multimodal", [])]
+                content.append(["ingest", e.payload.get("segment_hash"), e.payload.get("tokens"), parts])
+                labels.append([e.trust, parts])
+            elif e.kind == "note" and e.payload.get("role") == "assistant":
+                content.append(["assistant", e.payload.get("tokens")])
+                labels.append("model_output")
+            elif e.kind == "note" and (e.payload.get("memory_reset") or "loop_passes" in e.payload):
+                content.append(["note", {k: e.payload.get(k) for k in ("memory_reset", "loop_passes")}])
+        return PrefixKey(self.tenant_id, self.model_version, self.tokenizer_version, trust_policy, content_hash(content),
+                         self.tokens, self.loop_passes, trust_digest(labels))
 
     def attach_branch(self, branch_id: str) -> None:
         """Adopt an existing branch (e.g. one the control plane created for undo/repair)."""
@@ -665,6 +698,7 @@ class Session:
             "recurrent": 0 if self.cache is None else self.cache.recurrent_bytes(),
             "memory": mem,
             "indexer": 0 if self.cache is None else self.cache.indexer_bytes(),  # QSA indexer keys (0 when dense)
+            "ngram": 0 if self.cache is None else self.cache.ngram_bytes(),  # token + conv history (n-gram embedding)
         }
 
 

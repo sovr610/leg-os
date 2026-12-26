@@ -1,9 +1,12 @@
 """Multimodal prefix cache keyed for safety, not just speed (blueprint §14).
 
 A prefix key covers the model version, tokenizer version, tenant, trust policy,
-and the content hash of the multimodal prefix (asset hashes, preprocessing
-configuration, timestamps). Reuse is allowed only on an *exact* key match at a
-*verified recurrent-state checkpoint boundary*: a matching attention-KV prefix
+the content hash of the multimodal prefix (asset hashes, preprocessing
+configuration, timestamps) and a digest of the per-position trust labels
+(:func:`trust_digest`): with trust conditioning (``model.trust_conditioning``)
+identical tokens under different trust labels produce different state. Reuse
+is allowed only on an *exact* key match at a *verified recurrent-state
+checkpoint boundary*: a matching attention-KV prefix
 alone is not enough, because GDN state at an arbitrary token is not
 recoverable from KV (§14). A match never crosses tenants or assets.
 """
@@ -27,10 +30,19 @@ class PrefixKey:
     prefix_hash: str  # hash over token IDs + asset hashes + preprocessing + timestamps
     boundary_tokens: int  # checkpointed boundary length
     loop_passes: int = 1  # a 1-pass prefix state cannot serve a 2-pass request
+    trust_digest: str = ""  # digest of the per-position trust labels (trust_digest()); "" = not recorded
 
     def digest(self) -> str:
-        return content_hash([self.tenant_id, self.model_version, self.tokenizer_version, self.trust_policy,
-                             self.prefix_hash, self.boundary_tokens, self.loop_passes])
+        parts = [self.tenant_id, self.model_version, self.tokenizer_version, self.trust_policy,
+                 self.prefix_hash, self.boundary_tokens, self.loop_passes]
+        return content_hash(parts + [self.trust_digest] if self.trust_digest else parts)
+
+
+def trust_digest(labels: Any) -> str:
+    """Digest of a prefix's per-position trust labels (or trust ids), for :attr:`PrefixKey.trust_digest`."""
+    if hasattr(labels, "tolist"):
+        labels = labels.tolist()
+    return content_hash(["trust", labels])
 
 
 class PrefixCache:

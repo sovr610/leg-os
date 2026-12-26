@@ -1,0 +1,4 @@
+# First layer dense (§5, Track B §1.5; Kimi Linear / K3, Ling-flash): layer 1 sees raw modality embeddings and uses a
+# dense SwiGLU FFN as wide as top_k + shared experts, so active parameters match (only its router disappears).
+extends: ../proxy_1b3.yaml
+moe: {first_dense_layers: 1}

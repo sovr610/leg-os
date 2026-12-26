@@ -1,0 +1,8 @@
+# MoE geometry (§5): LatentMoE with compression 2 (Kimi K3's alpha): latent hidden/2, 2x the experts and top-k at the
+# same routed parameters and active FLOPs. As Track B §4.2 specifies, no latent RMSNorm (moe_latent_a4 has it), so
+# a2 vs a4 also compares the norm; add `latent_norm: rmsnorm` to isolate alpha. Top-4 takes routed_scaling_factor
+# 2.5. Written as ratios of the base (scale:); on proxy_faithful: latent 512, 128 experts x 384, top-4.
+# Decision-grade on --base configs/proxy_faithful.yaml.
+extends: ../proxy_faithful.yaml
+scale: {moe: {routed_experts: 2, top_k: 2, experts_per_node: 2}}
+moe: {latent_ratio: 2, routed_scaling_factor: 2.5}

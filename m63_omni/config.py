@@ -22,6 +22,11 @@ KDA = "kda"  # Kimi Delta Attention: channel-wise-gated GDN (tournament alternat
 GATED_GQA = "gated_gqa"
 MIXER_KINDS = (GDN, KDA, GATED_GQA)
 RECURRENT_KINDS = (GDN, KDA)  # constant-size state; share the ``gdn`` shape section
+# Residual-stream kinds (docs/RESEARCH_2026-12.md §4.2; implemented in ``model/residual.py``).
+PRENORM, BLOCK_ATTNRES, GATED_RESIDUAL, MHC = "prenorm", "block_attnres", "gated", "mhc"
+RESIDUAL_KINDS = (PRENORM, BLOCK_ATTNRES, GATED_RESIDUAL, MHC)
+TRUST_CONDITIONING = ("none", "aside_rotate", "additive")  # §9 per-token trust signal (``model/trust.py``)
+LOOP_MODES = ("optional", "always")
 
 
 class ConfigError(ValueError):
@@ -41,6 +46,22 @@ class BackboneConfig:
     norm_eps: float = 1e-6
     context_targets: tuple[int, ...] = (131072, 262144)
     init_std: float = 0.02
+    # Residual stream (docs/RESEARCH_2026-12.md §4.2, ``model/residual.py``): "prenorm" (reference),
+    # "block_attnres" (Kimi K3 Block Attention Residuals: softmax over block outputs, ~0 parameters),
+    # "gated" (Qwen4-style Gated Residual: parallel branches with low-rank read/write gates) or
+    # "mhc" (DeepSeek-V4 / GLM-5.3 manifold-constrained hyper-connections: Sinkhorn doubly-stochastic stream mixing).
+    residual: str = PRENORM
+    residual_blocks: int = 8  # block_attnres: the layers are split into this many equal blocks (Kimi K3: N = 8)
+    residual_branches: int = 4  # gated / mhc: number of parallel residual streams
+    residual_rank: int = 256  # gated: rank of the low-rank read/write gates (Qwen4: 256)
+    residual_sinkhorn_iters: int = 20  # mhc: Sinkhorn-Knopp iterations projecting stream mixing onto doubly-stochastic
+    # Per-token trust signal (§9, ASIDE; ``model/trust.py``): "none", "aside_rotate" (fixed 90-degree rotation
+    # (x1, x2) -> (-x2, x1) of every UNTRUSTED input position, text embeddings and projected media alike;
+    # parameter-free and exact in FP8) or "additive" (a learned offset per trust level, the ISE-style control).
+    trust_conditioning: str = "none"
+    # GatedNorm (Qwen, §4.2 sub-arm) with ``norm: rmsnorm_gated`` (``norm`` is rmsnorm_pre | rmsnorm_gated): an
+    # elementwise low-rank sigmoid gate after each sublayer pre-norm, ``y * 2 sigmoid(up(down(y)))``, identity at init.
+    gated_norm_rank: int = 16  # rank of that gate
 
 
 @dataclass(frozen=True)
@@ -119,6 +140,17 @@ class MoEConfig:
     z_loss_coef: float = 0.0  # enabled if router logits drift
     routed_scaling_factor: float = 1.0  # multiplies the normalised routed weights (DeepSeek/Ling use ~2.5 at top-k >= 4)
     ffn_clamp: float = 0.0  # > 0: SwiGLU gate capped at +c and linear branch clamped to [-c, c] (DeepSeek-V4 uses 10)
+    # LatentMoE (NVIDIA; Nemotron 3 Super alpha = 4, Kimi K3 alpha = 2): routed experts run in a latent of width
+    # hidden_size / latent_ratio behind shared down/up projections; the router and shared experts stay at hidden_size.
+    # 0 = off. A ratio (not a width) so a tournament variant keeps its compression on every base shape.
+    latent_ratio: int = 0
+    # "rmsnorm": Kimi K3's Stable LatentMoE norm on the latent aggregate before the up-projection. The norm is
+    # scale-invariant, so routed_scaling_factor then only acts while eps dominates the aggregate (e.g. at init).
+    latent_norm: str = "none"
+    first_dense_layers: int = 0  # the first N layers use a dense SwiGLU FFN instead of MoE (Kimi Linear / K3, Ling)
+    # Dense FFN width; 0 = matched to an MoE layer's active FFN parameters (router excluded): (top_k + shared_experts)
+    # * expert_hidden, or with LatentMoE the latent routed experts + full-width shared experts + latent projections.
+    dense_ffn_hidden: int = 0
 
 
 @dataclass(frozen=True)
@@ -177,6 +209,31 @@ class LoopConfig:
     max_passes: int = 2
     train_pass_probabilities: tuple[float, ...] = (0.5, 0.5)  # P(1 pass), P(2 passes), ...
     default_passes: int = 1
+    # "optional": the reference "think harder" loop above. "always": SMELT-style always-on loop (§4.5): every forward,
+    # training and serving, runs max_passes; train_pass_probabilities and default_passes are not used.
+    mode: str = "optional"
+    residual_scale: float = 1.0  # always mode: scale on every looped sublayer's residual update (SMELT: 1 / passes)
+
+
+@dataclass(frozen=True)
+class NgramConfig:
+    """Hashed n-gram embedding (Engram / Qwen4 "n-gram embedding", §4.4; ``model/ngram.py``), off by default.
+
+    The suffix n-grams of the token IDs (one table group per order, ``heads_per_order`` hash heads each) are
+    multiplicative-XOR hashed into prime-sized tables, concatenated, gated by the hidden state (sigmoid of a
+    normalised dot product), passed through a short dilated causal convolution and added to the residual stream at
+    the input of ``layer``. Extra-parameter mode: the tables add resident parameters, the lookups no compute.
+    """
+
+    enabled: bool = False
+    layer: int = 2  # 1-indexed: added to the residual stream before this layer (Qwen4 / Engram: layer 2)
+    orders: tuple[int, ...] = (2, 3)
+    heads_per_order: int = 8
+    head_dim: int = 128  # width of one table row
+    rows_per_head: int = 0  # > 0: rows per hash head (rounded up to a prime); 0 = vocab_multiple * vocab_size
+    vocab_multiple: float = 20.0
+    conv_kernel: int = 4  # depthwise causal conv taps (dilation = max order); 0 = no conv
+    offload: str = "none"  # "host": served from host DRAM (indices are known before the forward); not GPU-resident
 
 
 @dataclass(frozen=True)
@@ -311,6 +368,7 @@ class M63Config:
     multimodal: MultimodalConfig = field(default_factory=MultimodalConfig)
     training: TrainingConfig = field(default_factory=TrainingConfig)
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
+    ngram: NgramConfig = field(default_factory=NgramConfig)
 
     def __post_init__(self) -> None:
         validate(self)
@@ -320,9 +378,28 @@ class M63Config:
         p = self.model.hybrid_pattern
         return [p[i % len(p)] for i in range(self.model.layers)]
 
+    @property
+    def loop_always(self) -> bool:
+        """True for the SMELT-style always-on loop (every forward runs ``max_passes``)."""
+        return self.loop.enabled and self.loop.mode == "always"
+
+    def default_loop_passes(self) -> int:
+        """Pass count a forward call or session uses when none is given."""
+        if self.loop_always:
+            return self.loop.max_passes
+        return self.loop.default_passes if self.loop.enabled else 1
+
+    def loop_pass_counts(self) -> list[int]:
+        """Every pass count this model can run (only ``max_passes`` for the always-on loop)."""
+        if self.loop_always:
+            return [self.loop.max_passes]
+        return list(range(1, (self.loop.max_passes if self.loop.enabled else 1) + 1))
+
     def loop_schedule(self, passes: int = 1) -> list[int]:
         """0-indexed layer executed at each step of one forward pass (a looped block repeats)."""
         L, lp = self.model.layers, self.loop
+        if self.loop_always and passes != lp.max_passes:
+            raise ConfigError(f"loop passes must be {lp.max_passes} for the always-on loop (loop.mode: always), got {passes}")
         if passes < 1 or passes > (lp.max_passes if lp.enabled else 1):
             raise ConfigError(f"loop passes must be in 1..{lp.max_passes if lp.enabled else 1}, got {passes}")
         if passes == 1:
@@ -337,7 +414,35 @@ class M63Config:
     def expected_train_passes(self) -> float:
         if not self.loop.enabled:
             return 1.0
+        if self.loop_always:
+            return float(self.loop.max_passes)
         return sum((k + 1) * p for k, p in enumerate(self.loop.train_pass_probabilities))
+
+    def moe_layer_indices(self) -> list[int]:
+        """0-indexed layers with an MoE FFN (the first ``moe.first_dense_layers`` are dense)."""
+        return list(range(self.moe.first_dense_layers, self.model.layers))
+
+    def moe_latent_dim(self) -> int:
+        """Width the routed experts run in: hidden_size / moe.latent_ratio (LatentMoE), 0 when off."""
+        return self.model.hidden_size // self.moe.latent_ratio if self.moe.latent_ratio else 0
+
+    def dense_ffn_hidden(self) -> int:
+        """Width of the dense FFN in the first ``moe.first_dense_layers`` layers.
+
+        Default (``moe.dense_ffn_hidden: 0``): the SwiGLU width ``3 d H`` whose parameters equal an MoE layer's
+        active FFN parameters (router excluded): ``top_k`` routed experts at their input width (the latent with
+        LatentMoE), the full-width shared experts and the latent down/up projections (+ norm), rounded to the
+        nearest integer. Without LatentMoE that is exactly ``(top_k + shared_experts) * expert_hidden``.
+        """
+        moe = self.moe
+        if moe.dense_ffn_hidden:
+            return moe.dense_ffn_hidden
+        d, h, latent = self.model.hidden_size, moe.expert_hidden, self.moe_latent_dim()
+        if not latent:
+            return (moe.top_k + moe.shared_experts) * h
+        active = (3 * moe.top_k * latent * h + 3 * moe.shared_experts * d * h + 2 * d * latent
+                  + (latent if moe.latent_norm == "rmsnorm" else 0))
+        return max(1, round(active / (3 * d)))
 
     def memory_anchor_indices(self) -> list[int]:
         """0-indexed layer indices that host a neural-memory anchor."""
@@ -419,8 +524,10 @@ def from_dict(data: Mapping[str, Any]) -> M63Config:
 def load_config(path: str | Path) -> M63Config:
     """Load a YAML/JSON config as a strict override of the reference defaults.
 
-    A top-level ``extends: other.yaml`` key (relative to the file) is applied first. A top-level ``tournament:``
-    mapping holds proxy-tournament directives (``train/tournament.py``, e.g. ``match_active``) and is ignored here.
+    A top-level ``extends: other.yaml`` key (relative to the file) is applied first. A top-level ``scale:``
+    section multiplies values of that parent (:func:`apply_scale`) before the file's explicit keys are merged.
+    A top-level ``tournament:`` mapping holds proxy-tournament directives (``train/tournament.py``, e.g.
+    ``match_active``) and is ignored here.
     """
     path = Path(path)
     data = _read(path)
@@ -429,7 +536,58 @@ def load_config(path: str | Path) -> M63Config:
     parent = data.pop("extends", None)
     if parent is not None:
         base = load_config(path.parent / parent).to_dict()
+    if "scale" in data:
+        return from_dict(merge_overrides(base or from_dict({}).to_dict(), data, where=f"{path.name}: scale"))
     return from_dict(_deep_merge(base, data))
+
+
+def apply_scale(base: dict, scale: Any, where: str = "scale") -> dict:
+    """Multiply numeric keys of the config dict ``base`` by ``scale`` (``{section: {key: factor}}``).
+
+    A config file's ``scale:`` section makes values relative to the config it extends (or to the reference
+    defaults), so a tournament variant keeps its intended ratios on whatever base it is applied to: e.g.
+    ``scale: {moe: {routed_experts: 2, expert_hidden: 0.5}}`` doubles the experts and halves their width.
+    Integer keys must stay integers (``33 x 0.5`` is an error, never rounded).
+    """
+    if not isinstance(scale, Mapping):
+        raise ConfigError(f"{where}: expected a mapping of sections to {{key: factor}}")
+    out = {k: dict(v) if isinstance(v, dict) else v for k, v in base.items()}
+    for sec, keys in scale.items():
+        if not isinstance(out.get(sec), dict) or not isinstance(keys, Mapping):
+            raise ConfigError(f"{where}.{sec}: not a config section with {{key: factor}} entries")
+        for key, f in keys.items():
+            if key not in out[sec]:
+                raise ConfigError(f"{where}.{sec}.{key}: unknown key")
+            v = out[sec][key]
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise ConfigError(f"{where}.{sec}.{key}: only numeric keys can be scaled")
+            if isinstance(f, bool) or not isinstance(f, (int, float)) or not 0 < f < float("inf"):
+                raise ConfigError(f"{where}.{sec}.{key}: the factor must be a positive number, got {f!r}")
+            new = v * f
+            if isinstance(v, int):
+                if abs(new - round(new)) > 1e-9 * max(1.0, abs(new)):
+                    raise ConfigError(f"{where}.{sec}.{key}: {v} x {f} = {new:g} is not an integer")
+                new = int(round(new))
+            out[sec][key] = new
+    return out
+
+
+def merge_overrides(base: dict, data: Mapping[str, Any], where: str = "scale") -> dict:
+    """Apply a config file's body (``extends`` already removed) to the config dict ``base``.
+
+    Its ``scale:`` section multiplies ``base``'s values first (:func:`apply_scale`), then the explicit keys are
+    merged on top. A key may be scaled or set explicitly, not both.
+    """
+    body = dict(data)
+    scale = body.pop("scale", None)
+    if scale is None:
+        return _deep_merge(base, body)
+    if isinstance(scale, Mapping):
+        both = sorted(f"{sec}.{k}" for sec, keys in scale.items() if isinstance(keys, Mapping)
+                      for k in keys if isinstance(body.get(sec), Mapping) and k in body[sec])
+        if both:
+            raise ConfigError(f"{where}: {', '.join(both)} both scaled and set explicitly; use one")
+    return _deep_merge(apply_scale(base, scale, where), body)
 
 
 def _read(path: Path) -> dict[str, Any]:
@@ -484,6 +642,50 @@ def validate(cfg: M63Config) -> None:
         errs.append("moe.ffn_clamp must be >= 0 (0 = off)")
     if moe.token_dropping or cfg.training.token_dropping:
         errs.append("token dropping is forbidden in training and inference (§4, §7)")
+    if moe.latent_ratio < 0 or (moe.latent_ratio and m.hidden_size % moe.latent_ratio):
+        errs.append("moe.latent_ratio must be 0 (off) or divide hidden_size (latent width = hidden_size / latent_ratio)")
+    if moe.latent_norm not in ("none", "rmsnorm"):
+        errs.append("moe.latent_norm must be 'none' or 'rmsnorm'")
+    elif moe.latent_norm != "none" and moe.latent_ratio == 0:
+        errs.append("moe.latent_norm needs moe.latent_ratio > 0 (it normalises the latent expert aggregate)")
+    if not 0 <= moe.first_dense_layers < m.layers:
+        errs.append(f"moe.first_dense_layers must be in [0, {m.layers - 1}] (at least one MoE layer must remain)")
+    if moe.dense_ffn_hidden < 0:
+        errs.append("moe.dense_ffn_hidden must be >= 0 (0 = (top_k + shared_experts) * expert_hidden)")
+    if m.residual not in RESIDUAL_KINDS:
+        errs.append(f"model.residual must be one of {RESIDUAL_KINDS}")
+    elif m.residual == BLOCK_ATTNRES and not (1 <= m.residual_blocks <= m.layers and m.layers % m.residual_blocks == 0):
+        errs.append(f"model.residual_blocks must divide the {m.layers} layers into equal blocks (block_attnres)")
+    elif m.residual in (GATED_RESIDUAL, MHC):
+        if m.residual_branches < 2:
+            errs.append("model.residual_branches must be >= 2 for gated / mhc residual streams")
+        if m.residual == GATED_RESIDUAL and m.residual_rank < 1:
+            errs.append("model.residual_rank must be >= 1 (gated residual gate rank)")
+        if m.residual == MHC and m.residual_sinkhorn_iters < 1:
+            errs.append("model.residual_sinkhorn_iters must be >= 1 (mhc)")
+    if m.norm not in ("rmsnorm_pre", "rmsnorm_gated"):
+        errs.append("model.norm must be 'rmsnorm_pre' or 'rmsnorm_gated' (GatedNorm)")
+    elif m.norm == "rmsnorm_gated" and m.gated_norm_rank < 1:
+        errs.append("model.gated_norm_rank must be >= 1")
+    if m.trust_conditioning not in TRUST_CONDITIONING:
+        errs.append(f"model.trust_conditioning must be one of {TRUST_CONDITIONING}")
+    elif m.trust_conditioning == "aside_rotate" and m.hidden_size % 2:
+        errs.append("model.trust_conditioning: aside_rotate rotates channel pairs, so hidden_size must be even")
+    ng = cfg.ngram
+    if ng.enabled:
+        if not 1 <= ng.layer <= m.layers:
+            errs.append(f"ngram.layer must be in 1..{m.layers}")
+        if (not ng.orders or any(isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= 8 for n in ng.orders)
+                or len(set(ng.orders)) != len(ng.orders)):
+            errs.append("ngram.orders must be distinct integer n-gram orders in 1..8")
+        if ng.heads_per_order < 1 or ng.head_dim < 1:
+            errs.append("ngram.heads_per_order and ngram.head_dim must be >= 1")
+        if ng.rows_per_head < 0 or (ng.rows_per_head == 0 and not ng.vocab_multiple > 0):
+            errs.append("ngram table size: set rows_per_head > 0, or rows_per_head: 0 with vocab_multiple > 0")
+        if ng.conv_kernel < 0:
+            errs.append("ngram.conv_kernel must be >= 0 (0 = no convolution)")
+    if ng.offload not in ("none", "host"):
+        errs.append("ngram.offload must be 'none' or 'host'")
     if mem.enabled:
         kinds = [m.hybrid_pattern[i % len(m.hybrid_pattern)] for i in range(m.layers)]
         for anchor in mem.anchors:
@@ -535,6 +737,15 @@ def validate(cfg: M63Config) -> None:
     elif rt.reasoning_budget_tokens > max_ctx // 2:
         errs.append(f"runtime.reasoning_budget_tokens must be <= half the largest context target ({max_ctx // 2})")
     lp = cfg.loop
+    if lp.mode not in LOOP_MODES:
+        errs.append(f"loop.mode must be one of {LOOP_MODES}")
+    elif lp.mode == "always" and not lp.enabled:
+        errs.append("loop.mode: always needs loop.enabled: true")
+    if not lp.residual_scale > 0:
+        errs.append("loop.residual_scale must be > 0")
+    elif lp.residual_scale != 1.0 and not (lp.enabled and lp.mode == "always"):
+        errs.append("loop.residual_scale only applies to the always-on loop (loop.mode: always); "
+                    "an optional loop must run its single pass unscaled")
     if lp.enabled:
         P = len(m.hybrid_pattern)
         if not 1 <= lp.first_layer <= lp.last_layer <= m.layers:
@@ -544,7 +755,9 @@ def validate(cfg: M63Config) -> None:
         if lp.max_passes < 2:
             errs.append("loop.max_passes must be >= 2 when the loop is enabled")
         probs = lp.train_pass_probabilities
-        if len(probs) != lp.max_passes or any(p < 0 for p in probs) or abs(sum(probs) - 1.0) > 1e-6:
+        if lp.mode == "always":
+            pass  # every step trains max_passes; the sampling probabilities do not apply
+        elif len(probs) != lp.max_passes or any(p < 0 for p in probs) or abs(sum(probs) - 1.0) > 1e-6:
             errs.append("loop.train_pass_probabilities needs one non-negative probability per pass count, summing to 1")
         elif probs[0] <= 0 or probs[-1] <= 0:
             errs.append("train with both 1 pass and max_passes, or the unused count is never learned")

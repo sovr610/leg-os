@@ -105,7 +105,7 @@ def check_token_drops(cfg: M63Config) -> list[Check]:
     with torch.no_grad():
         natural = model(batch.input_ids, segment_ids=batch.segment_ids, position_ids=batch.position_ids)
         out.append(Check("natural routing dispatches tokens x top_k slots per layer", dispatched_ok(natural)))
-        for b in model.blocks:
+        for b in model.moe_blocks:
             b.moe.router.bias.fill_(0.0)
             b.moe.router.bias[0] = 1e4  # every token wants expert 0
         skewed = {}

@@ -1,0 +1,5 @@
+# Residual stream (§4.2, Track A §1.2 prior "GR at branches 4, rank 256"): Qwen4-style Gated Residual at the
+# affordable rank. Rank 64 is d/16 on proxy_1b3 (d = 1024), the proxy analogue of rank 256 at d = 4096; about +8%
+# active parameters here. residual_gated_r128 is the same at Qwen's d/8.
+extends: ../proxy_1b3.yaml
+model: {residual: gated, residual_branches: 4, residual_rank: 64}

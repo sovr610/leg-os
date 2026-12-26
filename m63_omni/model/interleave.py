@@ -26,7 +26,9 @@ uploaded footage, subtitles, speech and images routinely carry third-party text,
 so they must not inherit the user's authority unless the caller grants it
 explicitly (pass ``trust=Trust.USER`` for media the user vouches for, e.g. a brief).
 Text parts default to ``Trust.USER`` (the typed request); label transcripts,
-OCR and tool output explicitly.
+OCR and tool output explicitly. :attr:`MultimodalSequence.trust_ids` carries the
+labels per position, beside ``modality_ids``, for ``model.trust_conditioning``
+(ASIDE rotation of untrusted text embeddings and projected media features).
 
 December 2026 timestamp options (``docs/RESEARCH_2026-12.md`` §6, Track E F8), text mode only:
 
@@ -59,6 +61,7 @@ from ..data.media import timestamp_text
 from ..data.tokenizer import TRUST_TOKENS, UNTRUSTED_CLOSE_TOKEN
 from .encoders import audio_high_fidelity
 from .m63 import M63Omni
+from .trust import trust_ids_from_labels
 
 NO_TIME = -1
 
@@ -107,6 +110,12 @@ class MultimodalSequence:
     @property
     def length(self) -> int:
         return self.input_ids.shape[1]
+
+    @property
+    def trust_ids(self) -> torch.Tensor:
+        """``[1, T]`` per-position trust ranks for ``model(..., trust_ids=)`` (``model/trust.py``): every position
+        of an untrusted part, its markers and projected media features included, is UNTRUSTED."""
+        return trust_ids_from_labels(self.trust, self.input_ids.device)
 
     def text_labels(self) -> torch.Tensor:
         """Next-token labels that only supervise text/tool positions (media targets are ignored)."""

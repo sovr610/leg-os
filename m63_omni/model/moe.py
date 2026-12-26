@@ -8,6 +8,11 @@ expert outputs, then multiplied by ``routed_scaling_factor`` (1.0 by default).
 Node-limited routing restricts each token to experts on at most
 ``max_nodes_per_token`` expert-parallel nodes. Computation is dropless.
 
+With ``moe.latent_ratio > 0`` (LatentMoE) the routed experts run in a latent of width
+``d_model / latent_ratio`` behind a shared
+down-projection and up-projection (``kernels.moe.latent_moe``, optionally with Kimi K3's RMSNorm on the latent
+aggregate); routing, gating and the shared experts stay at full width.
+
 Selection breaks ties toward the lower expert index (:func:`stable_topk_indices`)
 instead of relying on ``torch.topk``, whose tie order is unspecified and can
 differ between devices and kernels: a rollout engine and the trainer must route
@@ -26,7 +31,7 @@ import torch.nn as nn
 from ..common import Modality
 from ..config import MoEConfig
 from ..kernels.precision import acc
-from ..kernels.moe import IMPLEMENTATIONS, TokenDropError, expert_counts
+from ..kernels.moe import IMPLEMENTATIONS, TokenDropError, expert_counts, latent_moe
 from .layers import SwiGLU
 
 NUM_MODALITIES = len(Modality)
@@ -110,16 +115,29 @@ class MoELayer(nn.Module):
         super().__init__()
         self.cfg = cfg
         E, h = cfg.routed_experts, cfg.expert_hidden
+        self.latent_dim = d_model // cfg.latent_ratio if cfg.latent_ratio else 0
+        de = self.latent_dim or d_model  # width the routed experts read and write
         self.router = Router(d_model, cfg)
-        self.w_gate = nn.Parameter(torch.empty(E, d_model, h))
-        self.w_up = nn.Parameter(torch.empty(E, d_model, h))
-        self.w_down = nn.Parameter(torch.empty(E, h, d_model))
+        self.w_gate = nn.Parameter(torch.empty(E, de, h))
+        self.w_up = nn.Parameter(torch.empty(E, de, h))
+        self.w_down = nn.Parameter(torch.empty(E, h, de))
         self.shared = nn.ModuleList([SwiGLU(d_model, h, clamp=cfg.ffn_clamp) for _ in range(cfg.shared_experts)])
         self.impl = "grouped"
+        if self.latent_dim:
+            self.latent_down = nn.Linear(d_model, self.latent_dim, bias=False)
+            self.latent_up = nn.Linear(self.latent_dim, d_model, bias=False)
+            self.latent_norm = nn.Parameter(torch.ones(self.latent_dim)) if cfg.latent_norm == "rmsnorm" else None
+            self.latent_eps = 1e-6
 
     def reset_parameters(self, std: float, out_std: float) -> None:
         for p, s in ((self.w_gate, std), (self.w_up, std), (self.w_down, out_std), (self.router.weight, std)):
             nn.init.trunc_normal_(p, std=s, a=-3 * s, b=3 * s)
+        if self.latent_dim:
+            # the experts' own down-projections already carry the depth-scaled std
+            for lin in (self.latent_down, self.latent_up):
+                nn.init.trunc_normal_(lin.weight, std=std, a=-3 * std, b=3 * std)
+            if self.latent_norm is not None:
+                nn.init.ones_(self.latent_norm)
 
     def forward(
         self, x: torch.Tensor, modality_ids: Optional[torch.Tensor] = None, valid: Optional[torch.Tensor] = None
@@ -131,7 +149,12 @@ class MoELayer(nn.Module):
         # ``clamp`` is passed only when on, so a registered kernel without clamp support keeps working
         # unclamped and fails loudly (TypeError) rather than silently ignoring a requested clamp.
         kw = {"clamp": self.cfg.ffn_clamp} if self.cfg.ffn_clamp > 0 else {}
-        out = IMPLEMENTATIONS[self.impl](flat, idx, w, self.w_gate, self.w_up, self.w_down, **kw)
+        if self.latent_dim:
+            out = latent_moe(IMPLEMENTATIONS[self.impl], flat, idx, w, self.w_gate, self.w_up, self.w_down,
+                             latent_in=self.latent_down.weight, latent_out=self.latent_up.weight,
+                             norm_weight=self.latent_norm, eps=self.latent_eps, **kw)
+        else:
+            out = IMPLEMENTATIONS[self.impl](flat, idx, w, self.w_gate, self.w_up, self.w_down, **kw)
         for sh in self.shared:
             out = out + sh(flat)
         # ---- statistics and balancing losses (valid tokens only)

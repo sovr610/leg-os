@@ -1,0 +1,5 @@
+# N-gram embedding (§4.4, Track A §1.5; Engram / Qwen4) in extra-parameter mode: 2- and 3-gram suffixes, 8 hash heads
+# per order, 64-dim rows, added at layer 2 (a recurrent layer). 15x vocabulary rows per head: about 2B table
+# parameters at the proxy's 131K vocabulary (resident, not active). Score downstream and JSON/BFCL validity, not loss.
+extends: ../proxy_1b3.yaml
+ngram: {enabled: true, layer: 2, orders: [2, 3], heads_per_order: 8, head_dim: 64, vocab_multiple: 15.0}

@@ -14,6 +14,12 @@ hybrid pattern. A variant with ``tournament: {match_active: <variant>}`` has its
 expert width re-solved on the chosen base so its active parameters match that
 variant's (iso-active arms stay iso-active on any base), and a candidate whose
 re-fitted config is identical to an earlier one is skipped as a duplicate.
+A variant's ``scale:`` section is applied to that base too, so shape changes
+written as ratios (``moe.routed_experts: 2``) keep their meaning on every base.
+Absolute values do not: when a variant changes backbone or active parameters, KV
+bytes or recurrent state by a clearly different amount on the run base than on
+the base it ``extends`` (:func:`candidate_calibration`), the report notes it,
+because the same overrides are then a different experiment.
 
 The runner trains on text batches with the multimodal front end disabled, so a
 variant that only changes ``multimodal`` settings (timestamp mode, AV window)
@@ -21,6 +27,12 @@ cannot differ from its base here: it is reported as *skipped* with the reason,
 never ranked as a tie. Mixed variants run, with a note that their multimodal
 overrides were not exercised; score those on media data. Likewise, memory
 overrides other than ``enabled`` only act in ``--segmented-memory`` mode.
+Trust-conditioning arms (``model.trust_conditioning``) see the per-document
+trust labels of the synthetic batches (15% untrusted), so they measure
+capability parity on rotated spans; a custom ``batch_fn`` must return
+``trust_ids`` for them to differ from their base. An always-on loop
+(``loop.mode: always``) is scored at its single pass count, and its FLOPs budget
+charges every pass.
 
 Noise and decision grade: with ``seeds > 1`` every candidate is trained once per
 seed (training seed and data order change, the held-out batches do not), and
@@ -89,13 +101,14 @@ from typing import Any, Callable, Optional, Sequence
 import numpy as np
 import torch
 
-from ..config import GATED_GQA, M63Config, _deep_merge, _read, from_dict, load_config
+from ..config import GATED_GQA, ConfigError, M63Config, _deep_merge, _read, from_dict, load_config, merge_overrides
 from ..eval.bpb import BPBScores, BPBSuite, score_suite
 from ..eval.efficiency import measure
 from ..eval.harness import bootstrap_ci
 from ..eval.termination import required_post_sft_gates
 from ..model.m63 import M63Omni
 from ..model.manifest import build_manifest
+from ..runtime.capacity import gdn_state_bytes, kv_bytes_per_token
 from .merge import MERGE_METHODS, merge_state_dicts, merge_weights
 from .trainer import Trainer, as_batch, synthetic_batch
 
@@ -109,6 +122,9 @@ class Candidate:
     overrides: dict
     scales: dict = field(default_factory=dict)  # scale-relative training overrides: key -> ratio applied to the base
     fits: list[str] = field(default_factory=list)  # settings re-fitted to the base (e.g. iso-active expert width)
+    extends: Optional[str] = None  # the base the variant file was written for (its resolved ``extends``)
+    base: Optional[M63Config] = None  # the base it was applied to (build_candidates)
+    matched: Optional[str] = None  # the ``match_active`` reference whose active parameters this candidate was fitted to
 
     @property
     def batch_scale(self) -> float:
@@ -282,7 +298,7 @@ class TournamentReport:
             lines += ["", "Re-fitted to this base:"]
             lines += [f"- {name}: {'; '.join(n)}" for name, n in sorted(self.fits.items())]
         if self.notes:
-            lines += ["", "Not exercised (or not matched) by this run:"]
+            lines += ["", "Not exercised as intended (or not matched) by this run:"]
             lines += [f"- {name}: {'; '.join(n)}" for name, n in sorted(self.notes.items())]
         scaled = [r for r in self.results if r.scales]
         if scaled:
@@ -457,9 +473,84 @@ def fit_isoactive(cfg_dict: dict, target_active: float, align: int = 8) -> tuple
     return _deep_merge(cfg_dict, {"moe": {"expert_hidden": h}}), resid
 
 
-def _fit(base: M63Config, overrides: dict) -> dict:
-    merged = fit_mtp_rotary(_deep_merge(base.to_dict(), overrides), base, overrides)
+def _fit(base: M63Config, overrides: dict, where: str = "scale") -> dict:
+    """Apply a variant body (its ``scale:`` section first, then explicit keys) to ``base`` and re-fit it."""
+    merged = fit_mtp_rotary(merge_overrides(base.to_dict(), overrides, where=where), base, overrides)
     return fit_recurrent_width(fit_loop(fit_anchors(merged)))
+
+
+#: A variant's effect on the footprint (relative change vs its base) may differ by this much, in absolute terms
+#: and relative to the intended effect, between the run base and the base the variant was written for before the
+#: report notes that the same overrides are a different experiment there (:func:`candidate_calibration`).
+CALIBRATION_ABS_TOLERANCE = 0.05
+CALIBRATION_REL_TOLERANCE = 0.5
+
+
+def _footprint(cfg: M63Config, manifest=None) -> dict[str, float]:
+    """Backbone parameters (embedding / head and encoders excluded: vocabulary and front-end shares differ by base),
+    active parameters per token, KV bytes per token and recurrent state."""
+    man = manifest if manifest is not None else build_manifest(cfg)
+    return {"backbone parameters": float(man.total - man.resident["embedding"] - man.resident["multimodal"]),
+            "active parameters per token": man.per_token_active(cfg, include_head=False),
+            "KV bytes per token": kv_bytes_per_token(cfg), "recurrent state bytes": gdn_state_bytes(cfg)}
+
+
+def _change(new: float, old: float) -> float:
+    return new / old - 1.0 if old else (0.0 if new == old else math.inf)
+
+
+def candidate_calibration(c: Candidate, cache: Optional[dict] = None, manifest=None) -> list[str]:
+    """Where candidate ``c`` (a variant applied to the run base) changes the footprint differently from the same
+    variant on the base it ``extends``: one note, or none when the bases are the same config, the variant is
+    expressed as ratios that carry over (``scale:``), or every change agrees within the tolerances. A
+    ``match_active`` arm is compared on KV bytes and recurrent state only (its parameters are re-fitted per base).
+
+    Example: ``residual_gated_r128`` (rank 128, written for d = 1024) on the tiny base (d = 64) adds 454% active
+    parameters instead of 16.5%.
+    """
+    if c.base is None:
+        return []
+    cache = {} if cache is None else cache
+    where = Path(c.extends).name if c.extends else "the reference config"
+    try:
+        intended_base = load_config(c.extends) if c.extends else from_dict({})
+        intended = from_dict(merge_overrides(intended_base.to_dict(), c.overrides, where=f"{c.name}: scale"))
+    except ConfigError as e:
+        return [f"does not validate on {where}, the base it was written for ({e})"]
+    if intended_base.fingerprint() == c.base.fingerprint():
+        return []
+
+    def fp(cfg: M63Config, man=None) -> dict[str, float]:
+        key = cfg.fingerprint()
+        if key not in cache:
+            cache[key] = _footprint(cfg, man)
+        return cache[key]
+
+    want_b, want_v, got_b, got_v = fp(intended_base), fp(intended), fp(c.base), fp(c.cfg, manifest)
+    diff = []
+    # An iso-active arm's expert width is re-solved on every base, so its parameter counts are fitted, not written.
+    axes = [k for k in want_b if not (c.matched and "parameters" in k)]
+    for k in axes:
+        dw, dg = _change(want_v[k], want_b[k]), _change(got_v[k], got_b[k])
+        gap = abs(dg - dw) if math.isfinite(dw) and math.isfinite(dg) else (0.0 if dw == dg else math.inf)
+        if gap > CALIBRATION_ABS_TOLERANCE and gap > CALIBRATION_REL_TOLERANCE * abs(dw):
+            diff.append(f"{k} {100 * dg:+.1f}% here vs {100 * dw:+.1f}% there")
+    if not diff:
+        return []
+    return [f"written for {where}, where its effect differs: " + "; ".join(diff) + ". Its absolute values make a "
+            "different experiment on this base; rank it on its own base (--base)"]
+
+
+def _set_explicit(overrides: dict, section: str, key: str, value: Any) -> dict:
+    """``overrides`` with ``section.key`` set explicitly (and dropped from its ``scale:`` section, if scaled there)."""
+    out = _deep_merge(overrides, {section: {key: value}})
+    scale = out.get("scale")
+    if isinstance(scale, dict) and isinstance(scale.get(section), dict) and key in scale[section]:
+        sec = {k: v for k, v in scale[section].items() if k != key}
+        out["scale"] = {**{k: v for k, v in scale.items() if k != section}, **({section: sec} if sec else {})}
+        if not out["scale"]:
+            del out["scale"]
+    return out
 
 
 def build_candidates(base: M63Config, variants: Sequence[str | Path]) -> list[Candidate]:
@@ -467,8 +558,10 @@ def build_candidates(base: M63Config, variants: Sequence[str | Path]) -> list[Ca
     targets: dict[str, float] = {}  # match_active reference -> its active parameters on this base
     for v in variants:
         ov = variant_overrides(v)
+        parent = _read(Path(v)).get("extends")
+        where = f"{Path(v).name}: scale"
         eff, scales = _relative_training(Path(v), ov, base)
-        merged = _fit(base, eff)
+        merged = _fit(base, eff, where)
         fits: list[str] = []
         asked, g = (ov.get("gdn") or {}).get("value_heads"), merged["gdn"]
         if asked and (g["value_heads"] or g["heads"]) != asked:
@@ -487,13 +580,15 @@ def build_candidates(base: M63Config, variants: Sequence[str | Path]) -> list[Ca
             before = merged["moe"]["expert_hidden"]
             merged, resid = fit_isoactive(merged, target)
             after = merged["moe"]["expert_hidden"]
-            ov = _deep_merge(ov, {"moe": {"expert_hidden": after}})  # report what actually ran
+            ov = _set_explicit(ov, "moe", "expert_hidden", after)  # report what actually ran
             fits.append(f"moe.expert_hidden {before} -> {after} to match {ref_name}'s {target / 1e6:.2f}M active "
                         f"parameters ({resid:+.2%})")
             if abs(resid) > ISOACTIVE_TOLERANCE:
                 fits.append(f"NOT iso-active: {resid:+.1%} from {ref_name} even after re-fitting (the expert width "
                             "cannot absorb the difference on this base)")
-        out.append(Candidate(Path(v).stem, from_dict(merged), ov, scales=scales, fits=fits))
+        out.append(Candidate(Path(v).stem, from_dict(merged), ov, scales=scales, fits=fits,
+                             extends=str((Path(v).parent / parent).resolve()) if parent else None, base=base,
+                             matched=ref_name or None))
     return out
 
 
@@ -510,14 +605,22 @@ DECODE_ONLY = {
 }
 
 
+def _touched(overrides: dict) -> dict[str, set]:
+    """Section -> keys a variant changes, explicitly or through its ``scale:`` section."""
+    out: dict[str, set] = {}
+    for sec, keys in [(k, v) for k, v in overrides.items() if k != "scale"] + list((overrides.get("scale") or {}).items()):
+        out.setdefault(sec, set()).update(keys if isinstance(keys, dict) else ())
+    return out
+
+
 def _decode_only_keys(overrides: dict) -> list[str]:
-    return [f"{sec}.{k}" for sec, keys in DECODE_ONLY.items() if isinstance(overrides.get(sec), dict)
-            for k in sorted(set(overrides[sec]) & keys)]
+    touched = _touched(overrides)
+    return [f"{sec}.{k}" for sec, keys in DECODE_ONLY.items() for k in sorted(touched.get(sec, set()) & keys)]
 
 
 def _only_decode_time(overrides: dict) -> bool:
-    return bool(overrides) and all(isinstance(v, dict) and sec in DECODE_ONLY and set(v) <= DECODE_ONLY[sec]
-                                   for sec, v in overrides.items())
+    touched = _touched(overrides)
+    return bool(touched) and all(sec in DECODE_ONLY and keys <= DECODE_ONLY[sec] for sec, keys in touched.items())
 
 
 #: Training keys the runner never reads: it trains with fixed rows per step (the batch ratio sets them).
@@ -526,20 +629,20 @@ FIXED_ROWS_INERT_TRAINING = ("batch_ramp_start_tokens", "batch_ramp_positions")
 
 def _unexercised(overrides: dict, segmented_memory: bool, cooldown_fraction: float = 0.0,
                  schedule: str = "warmup_stable_decay") -> list[str]:
-    out = [f"{sec} overrides (needs media data)" for sec in sorted(TEXT_INERT_SECTIONS & set(overrides))]
-    mem = overrides.get("memory") or {}
-    if not segmented_memory and isinstance(mem, dict) and PACKED_INERT_MEMORY & set(mem):
-        out.append(f"memory.{', memory.'.join(sorted(PACKED_INERT_MEMORY & set(mem)))} (needs --segmented-memory)")
-    tr = overrides.get("training") or {}
-    if isinstance(tr, dict):
-        if "decay_fraction" in tr and schedule == "cosine":
-            out.append("training.decay_fraction (unused by schedule: cosine)")
-        elif "decay_fraction" in tr and cooldown_fraction > 0:
-            out.append(f"training.decay_fraction (replaced by cooldown_fraction={cooldown_fraction:g}; run without "
-                       "--cooldown-fraction to decay over each candidate's own fraction)")
-        ramp = [k for k in FIXED_ROWS_INERT_TRAINING if k in tr]
-        if ramp:
-            out.append(f"training.{', training.'.join(ramp)} (the runner trains with fixed rows per step)")
+    touched = _touched(overrides)
+    out = [f"{sec} overrides (needs media data)" for sec in sorted(TEXT_INERT_SECTIONS & set(touched))]
+    mem = touched.get("memory", set())
+    if not segmented_memory and PACKED_INERT_MEMORY & mem:
+        out.append(f"memory.{', memory.'.join(sorted(PACKED_INERT_MEMORY & mem))} (needs --segmented-memory)")
+    tr = touched.get("training", set())
+    if "decay_fraction" in tr and schedule == "cosine":
+        out.append("training.decay_fraction (unused by schedule: cosine)")
+    elif "decay_fraction" in tr and cooldown_fraction > 0:
+        out.append(f"training.decay_fraction (replaced by cooldown_fraction={cooldown_fraction:g}; run without "
+                   "--cooldown-fraction to decay over each candidate's own fraction)")
+    ramp = [k for k in FIXED_ROWS_INERT_TRAINING if k in tr]
+    if ramp:
+        out.append(f"training.{', training.'.join(ramp)} (the runner trains with fixed rows per step)")
     decode = _decode_only_keys(overrides)
     if decode:
         out.append(f"{', '.join(decode)} (decode-time: score on the agent/session suites)")
@@ -690,9 +793,9 @@ def run_tournament(
     seen: dict[str, str] = {}  # config fingerprint -> first candidate with it
     twin: dict[str, str] = {}  # skipped duplicate -> the candidate that runs in its place
     for c in candidates:
-        if c.overrides and set(c.overrides) <= TEXT_INERT_SECTIONS:
-            skipped[c.name] = ("only changes " + ", ".join(sorted(c.overrides)) + "; this runner trains text with the "
-                               "front end disabled, so it would tie its base. Score it on media data.")
+        if c.overrides and set(_touched(c.overrides)) <= TEXT_INERT_SECTIONS:
+            skipped[c.name] = ("only changes " + ", ".join(sorted(_touched(c.overrides))) + "; this runner trains text "
+                               "with the front end disabled, so it would tie its base. Score it on media data.")
             continue
         if _only_decode_time(c.overrides):
             skipped[c.name] = ("only changes decode-time settings (" + ", ".join(_decode_only_keys(c.overrides)) + "); "
@@ -737,6 +840,11 @@ def run_tournament(
         if m not in metric_names:
             raise ValueError(f"floor metric {m!r} is not a ranked metric ({metric_names})")
     manifests = {c.name: build_manifest(c.cfg) for c in candidates}
+    footprints: dict = {}
+    for c in candidates:  # variants written for another base whose absolute values change the experiment here
+        calibration = candidate_calibration(c, footprints, manifests[c.name])
+        if calibration:
+            notes[c.name] = notes.get(c.name, []) + calibration
 
     def train_active(c: Candidate) -> float:  # expected active parameters per position, extra loop passes included
         return manifests[c.name].active_excl_head + (c.cfg.expected_train_passes() - 1) * manifests[c.name].loop_extra_active(c.cfg)
@@ -835,10 +943,10 @@ def run_tournament(
                 for j in range(eval_batches):
                     b = as_batch(batch_fn(cfg, 10**7 + j, batch, S, eval_seed))
                     if segmented_memory:
-                        out = model.forward_segmented(b.input_ids, b.labels, loop_passes=passes)
+                        out = model.forward_segmented(b.input_ids, b.labels, loop_passes=passes, trust_ids=b.trust_ids)
                     else:
                         out = model(b.input_ids, labels=b.labels, segment_ids=b.segment_ids, position_ids=b.position_ids,
-                                    reset_mask=b.reset_mask, loop_passes=passes)
+                                    reset_mask=b.reset_mask, loop_passes=passes, trust_ids=b.trust_ids)
                     out_losses.append(float(out.lm_loss))
             return out_losses
 
@@ -884,7 +992,7 @@ def run_tournament(
         seed_losses = [float(np.mean(meas.losses)) for meas in per_seed]
         loop_eval = {}
         if cfg.loop.enabled:
-            loop_eval = {p: float(np.mean(eval_losses(model, p))) for p in range(1, cfg.loop.max_passes + 1)}
+            loop_eval = {p: float(np.mean(eval_losses(model, p))) for p in cfg.loop_pass_counts()}
         mean, lo, hi = bootstrap_ci(losses, seed=seed)
         if seeds > 1:
             mean = float(np.mean(seed_losses))  # each seed weighs the same
@@ -919,7 +1027,8 @@ def run_tournament(
         if not end_of_decay:
             not_end_of_decay.append(c.name)
         r = CandidateResult(
-            name=c.name, overrides=c.overrides, resident_params=man.total, active_params=man.active_excl_head,
+            name=c.name, overrides=c.overrides, resident_params=man.total,
+            active_params=man.per_token_active(c.cfg, include_head=False),
             steps=n_steps, positions=trainer.state.positions, train_flops=6.0 * train_active(c) * trainer.state.positions,
             first_loss=hist[0]["lm"], final_loss=hist[-1]["lm"], eval_loss=mean, eval_ci=(min(lo, mean), max(hi, mean)),
             train_tokens_per_s=trainer.state.positions / max(train_s, 1e-9), prefill_tok_s=eff.prefill_tok_s,

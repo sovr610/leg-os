@@ -14,6 +14,12 @@ an expert computes ``down(silu(x @ w_gate) * (x @ w_up))`` (SwiGLU). With
 ``clamp > 0`` every implementation applies the same activation clamp
 (:func:`swiglu_act`, DeepSeek-V4): the gate pre-activation is capped at
 ``+clamp`` and the linear branch is clamped to ``[-clamp, clamp]``.
+
+LatentMoE (:func:`latent_moe`, ``moe.latent_ratio > 0``): any implementation above runs unchanged on a latent
+input ``z = x W_down^T`` with expert weights of latent width ``l`` (``[E, l, h]`` / ``[E, h, l]``); the weighted
+expert aggregate (optionally RMS-normalised, Kimi K3's Stable LatentMoE) is projected back with ``W_up``.
+Because the up-projection is applied once to the aggregate, every implementation still computes exactly the same
+function, and all-to-all dispatch moves ``l``-wide activations instead of ``d``-wide ones.
 """
 
 from __future__ import annotations
@@ -146,6 +152,25 @@ def moe_grouped_mm(
     out = torch.zeros_like(x)
     out.index_add_(0, order // k, ys * ws)
     return out
+
+
+def latent_moe(
+    impl, x: torch.Tensor, idx: torch.Tensor, weight: torch.Tensor, w_gate: torch.Tensor, w_up: torch.Tensor,
+    w_down: torch.Tensor, *, latent_in: torch.Tensor, latent_out: torch.Tensor, norm_weight: torch.Tensor | None = None,
+    eps: float = 1e-6, **kw,
+) -> torch.Tensor:
+    """LatentMoE around any expert implementation ``impl`` (one of :data:`IMPLEMENTATIONS`).
+
+    ``x [N, d]``; ``latent_in [l, d]`` and ``latent_out [d, l]`` are ``nn.Linear`` weights (the shared down and up
+    projections); the expert weights are latent-width. ``norm_weight [l]`` applies an RMSNorm (FP32 statistics) to
+    the latent aggregate before the up-projection. ``kw`` (e.g. ``clamp``) goes to ``impl``.
+    """
+    z = F.linear(x, latent_in)
+    y = impl(z, idx, weight, w_gate, w_up, w_down, **kw)
+    if norm_weight is not None:
+        yf = y.float() if y.dtype in (torch.float16, torch.bfloat16) else y
+        y = (yf * torch.rsqrt(yf.pow(2).mean(-1, keepdim=True) + eps) * norm_weight.to(yf.dtype)).to(y.dtype)
+    return F.linear(y, latent_out)
 
 
 IMPLEMENTATIONS = {"reference": moe_reference, "grouped": moe_grouped, "padded": moe_padded_bmm}
