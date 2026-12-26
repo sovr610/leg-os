@@ -22,6 +22,7 @@ from ..config import M63Config
 from ..model.m63 import IGNORE_INDEX, M63Omni
 from .checkpoint import CheckpointManager, load_checkpoint
 from .monitor import RouterMonitor, SpikeDetector, check_finite
+from .muon import build_muon, no_weight_decay
 from .objectives import compute_loss
 from .schedule import lr_at
 
@@ -49,14 +50,12 @@ def build_optimizer(model: torch.nn.Module, cfg: M63Config) -> torch.optim.Optim
     matrices (per expert, per Q/K/V head), AdamW with these same decay rules for everything else.
     """
     if cfg.training.optimizer == "muon":
-        from .muon import build_muon
-
         return build_muon(model, cfg)
     decay, no_decay = [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if p.dim() < 2 or name.startswith("embed") or name.endswith(("A_log", "dt_bias", "W1_0", "W2_0", "slots")):
+        if no_weight_decay(name, p):  # one rule for both optimizers (train/muon.py)
             no_decay.append(p)
         else:
             decay.append(p)
@@ -204,7 +203,8 @@ class Trainer:
         left untouched and can keep training in its stable phase (docs/RESEARCH_2026-12.md §3, §5: compare
         candidates only at the end of a decay; decay probes branch off the plateau). ``positions_per_step``
         defaults to the last step's size. Needs ``schedule: warmup_stable_decay``. The branch writes no
-        checkpoints of its own.
+        checkpoints of its own. A branch taken while the warmup is still below the floor holds that learning
+        rate instead of raising it (:func:`~m63_omni.train.schedule.lr_at`), so it does not end at the floor.
         """
         if self.cfg.training.schedule != "warmup_stable_decay":
             raise ValueError("a cooldown branch needs schedule: warmup_stable_decay (cosine decays throughout)")

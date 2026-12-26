@@ -159,7 +159,8 @@ def test_cosine_and_short_cooldowns_end_at_the_floor():
 def test_training_variants_scale_relative_to_their_parent(tmp_path):
     t = tiny().training
     by = {c.name: c for c in _cands("batch_16m_lr3e4", "batch_16m_lr4p5e4", "optimizer_muon", "optimizer_muon_32m",
-                                    "batch_32m_adamw", "schedule_minus_sqrt", "schedule_cosine", "recommended_defaults")}
+                                    "batch_32m_adamw", "schedule_minus_sqrt", "schedule_cosine", "recommended_defaults",
+                                    "optimizer_muon_16m")}
     ctrl = by["batch_32m_adamw"]  # the AdamW control at Muon's batch, LR square-root scaled
     assert ctrl.batch_scale == 4.0 and ctrl.cfg.training.peak_lr == pytest.approx(2 * t.peak_lr)
     assert ctrl.cfg.training.optimizer == "adamw"
@@ -170,6 +171,10 @@ def test_training_variants_scale_relative_to_their_parent(tmp_path):
     assert by["batch_16m_lr4p5e4"].cfg.training.peak_lr == pytest.approx(2.25 * t.peak_lr)
     m32 = by["optimizer_muon_32m"]
     assert m32.cfg.training.optimizer == "muon" and m32.batch_scale == 4.0 and m32.cfg.training.peak_lr == pytest.approx(1.5 * t.peak_lr)
+    m16 = by["optimizer_muon_16m"]  # Muon at 2x batch, paired with the AdamW arm batch_16m_lr3e4 (Track B §4.2-4.3)
+    assert m16.cfg.training.optimizer == "muon" and m16.scales == pytest.approx(b.scales)
+    assert m16.cfg.training.global_batch_tokens == b.cfg.training.global_batch_tokens
+    assert m16.cfg.training.peak_lr == pytest.approx(b.cfg.training.peak_lr)
     assert by["optimizer_muon"].cfg.training.optimizer == "muon" and by["optimizer_muon"].scales == {}
     assert by["optimizer_muon"].cfg.training.peak_lr == t.peak_lr
     assert by["schedule_minus_sqrt"].cfg.training.decay_shape == "minus_sqrt"

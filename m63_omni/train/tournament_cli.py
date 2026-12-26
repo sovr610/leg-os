@@ -15,12 +15,15 @@ def add_protocol_arguments(s: argparse.ArgumentParser) -> None:
     g.add_argument("--bpb-synthetic", type=int, metavar="N", default=0,
                    help="rank on the synthetic BPB fixtures, N items per category (smoke test only)")
     g.add_argument("--checkpoint-window", type=int, default=1, help="evaluate the last K checkpoints (checkpoint noise)")
-    g.add_argument("--checkpoint-every", type=int, default=1, help="steps between evaluated checkpoints")
+    g.add_argument("--checkpoint-every", type=int, default=1,
+                   help="base steps (steps of --batch rows) between evaluated checkpoints; a batch-ratio variant "
+                        "converts this by its ratio so every window covers the same positions")
     g.add_argument("--readout", choices=["final", "merge"], default="final",
                    help="score the final checkpoint or a merge of the evaluated checkpoints")
     g.add_argument("--merge-method", choices=["uniform", "ema", "minus_sqrt"], default="uniform")
     g.add_argument("--cooldown-fraction", type=float, default=0.0,
-                   help="compare WSD candidates after a cooldown branch over this final fraction of their steps")
+                   help="compare WSD candidates after a cooldown branch over this final fraction of their steps "
+                        "(replaces each candidate's training.decay_fraction; 0 keeps the plain schedule)")
     g.add_argument("--post-sft-data", help="JSONL of (context, target) pairs for a short SFT readout before scoring")
     g.add_argument("--post-sft-steps", type=int, default=20)
     g.add_argument("--floor-metrics", nargs="*", default=[],

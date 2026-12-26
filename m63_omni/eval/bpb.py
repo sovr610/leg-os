@@ -160,10 +160,15 @@ def fit_item(item: BPBItem, max_len: int) -> tuple[list[int], int]:
 
 @torch.no_grad()
 def item_nlls(model: torch.nn.Module, items: Sequence[BPBItem], *, batch_size: int = 8, max_len: Optional[int] = None,
-              loop_passes: Optional[int] = None) -> tuple[np.ndarray, np.ndarray]:
+              loop_passes: Optional[int] = None, segmented: bool = False) -> tuple[np.ndarray, np.ndarray]:
     """Summed NLL (nats) of each item's target given its context, and the number of target tokens.
 
     Items are right-padded into batches; the model is causal, so padding never changes a score (tested).
+    ``segmented=True`` scores with :meth:`~m63_omni.model.m63.M63Omni.forward_segmented`, so neural-memory
+    updates happen after every complete ``memory.update_segment_tokens`` segment (the tournament's
+    ``segmented_memory`` mode); the packed forward only ever reads the initial memory. Right padding is still
+    safe there: a memory update after a segment only reaches later positions, and a segment that holds padding
+    is followed by padding only.
     """
     if max_len is None:
         max_len = max(model.cfg.model.context_targets)
@@ -181,7 +186,7 @@ def item_nlls(model: torch.nn.Module, items: Sequence[BPBItem], *, batch_size: i
                 inp[b, : len(ids)] = torch.tensor(ids)
                 # position t predicts token t + 1: targets occupy start .. len(ids) - 1
                 labels[b, start - 1 : len(ids) - 1] = torch.tensor(ids[start:])
-            out = model(inp, loop_passes=loop_passes)
+            out = model.forward_segmented(inp, loop_passes=loop_passes) if segmented else model(inp, loop_passes=loop_passes)
             lp = F.cross_entropy(out.logits.float().transpose(1, 2), labels, ignore_index=-100, reduction="none")
             for b in range(len(chunk)):
                 nll[s + b] = float(lp[b].sum())
@@ -192,8 +197,10 @@ def item_nlls(model: torch.nn.Module, items: Sequence[BPBItem], *, batch_size: i
 
 
 def score_suite(model: torch.nn.Module, suite: BPBSuite, *, batch_size: int = 8, max_len: Optional[int] = None,
-                loop_passes: Optional[int] = None) -> BPBScores:
-    nll, ntok = item_nlls(model, suite.items, batch_size=batch_size, max_len=max_len, loop_passes=loop_passes)
+                loop_passes: Optional[int] = None, segmented: bool = False) -> BPBScores:
+    """Per-category BPB of ``suite``; ``segmented`` as in :func:`item_nlls`."""
+    nll, ntok = item_nlls(model, suite.items, batch_size=batch_size, max_len=max_len, loop_passes=loop_passes,
+                          segmented=segmented)
     nbytes = np.array([it.target_bytes for it in suite.items], dtype=np.int64)
     return BPBScores(suite.by_category(), nll, nbytes, ntok)
 

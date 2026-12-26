@@ -218,6 +218,8 @@ class TrainingConfig:
     lambda_memory: float = 0.01
     # December 2026 research (§5): decay shape of the WSD schedule; "minus_sqrt" is lr = peak + (floor - peak) * sqrt(f)
     # over the decay window (Nemotron 3 Super decays that way over the final 20%). "linear" is the blueprint schedule.
+    # The window is still decay_fraction (default 0.1, unchanged for full.yaml): pair minus_sqrt with
+    # decay_fraction: 0.2 for the research schedule, as configs/recommended.yaml does.
     decay_shape: str = "linear"
     muon: MuonConfig = field(default_factory=MuonConfig)  # used when optimizer == "muon"
 

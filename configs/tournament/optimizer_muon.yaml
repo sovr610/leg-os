@@ -2,6 +2,8 @@
 # per Q/K/V head; hybrid Newton-Schulz 8 + 2, momentum 0.95, update RMS 0.18) and AdamW for embeddings, head,
 # norms, router, conv1d and gate scalars. Update-RMS matching lets it keep the base batch, LR and weight decay.
 # Planning number if it wins: ~1.1x token efficiency at equal batch; its larger gain is batch headroom
-# (optimizer_muon_32m). Compare at the end of a decay (--cooldown-fraction): rankings flip mid-schedule.
+# (optimizer_muon_16m at 2x, optimizer_muon_32m at 4x; AdamW controls batch_16m_* and batch_32m_adamw). The Track B
+# §4.3 gate adopts Muon on >= 3% token-equivalent gain at equal batch (this arm vs the base) or no loss at 2x batch
+# (optimizer_muon_16m vs the base). Compare at the end of a decay (--cooldown-fraction): rankings flip mid-schedule.
 extends: ../proxy_1b3.yaml
 training: {optimizer: muon}
