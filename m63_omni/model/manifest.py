@@ -88,8 +88,10 @@ class ParameterManifest:
     def active_incl_head(self) -> float:
         return self.active_excl_head + self.head
 
-    def to_dict(self) -> dict:
-        return {
+    def to_dict(self, cfg: Optional[M63Config] = None) -> dict:
+        """``active_*`` count one pass; with ``cfg`` and a loop, ``active_per_token_default_passes_*`` add the
+        looped layers at the default pass count (:meth:`per_token_active`)."""
+        out = {
             "config_fingerprint": self.config_fingerprint,
             "resident": self.resident,
             "active_per_text_token": self.active,
@@ -100,9 +102,17 @@ class ParameterManifest:
             "tensor_count": len(self.tensors),
             "manifest_hash": content_hash({k: v for k, v in self.tensors.items()}),
         }
+        if cfg is not None and cfg.loop.enabled:
+            out.update(default_loop_passes=cfg.default_loop_passes(),
+                       active_per_token_default_passes_excl_head=self.per_token_active(cfg, include_head=False),
+                       active_per_token_default_passes_incl_head=self.per_token_active(cfg))
+        return out
 
-    def to_markdown(self) -> str:
-        rows = ["| Component | Resident | Active per text token |", "|---|---:|---:|"]
+    def to_markdown(self, cfg: Optional[M63Config] = None) -> str:
+        """The table counts one pass; with ``cfg`` and a loop that changes the default pass count's active
+        parameters (always-on, or an optional loop starting above 1 pass), a last row gives that count."""
+        looped = cfg is not None and cfg.loop.enabled and self.per_token_active(cfg) != self.active_incl_head
+        rows = [f"| Component | Resident | Active per text token{', one pass' if looped else ''} |", "|---|---:|---:|"]
         for c in CATEGORIES:
             if not self.resident[c] and c not in BLUEPRINT_REFERENCE:
                 continue  # e.g. no KDA layers in the blueprint pattern
@@ -112,6 +122,10 @@ class ParameterManifest:
         rows.append(f"| {label} | — | {self.head / 1e9:.3f}B when included |")
         rows.append(f"| **total** | **{self.total / 1e9:.3f}B** | **{self.active_excl_head / 1e9:.3f}B** "
                     f"(**{self.active_incl_head / 1e9:.3f}B** incl. head) |")
+        if looped:
+            rows.append(f"| at the default pass count ({cfg.default_loop_passes()} passes) | — | "
+                        f"**{self.per_token_active(cfg, include_head=False) / 1e9:.3f}B** "
+                        f"(**{self.per_token_active(cfg) / 1e9:.3f}B** incl. head) |")
         return "\n".join(rows)
 
 

@@ -20,6 +20,7 @@ def model_card(cfg: M63Config, manifest: ParameterManifest | None = None) -> dic
     kinds = cfg.layer_kinds()
     total = m.total
     flops, flops_allow = cap.training_flops(5e9, 4.75e12)
+    q = cap.quantized_weight_bytes(cfg, m)
     return {
         "name": cfg.model.name,
         "config_fingerprint": cfg.fingerprint(),
@@ -38,7 +39,8 @@ def model_card(cfg: M63Config, manifest: ParameterManifest | None = None) -> dic
                 "latent_dim": cfg.moe_latent_dim(), "latent_norm": cfg.moe.latent_norm,
                 "first_dense_layers": cfg.moe.first_dense_layers,
                 "dense_ffn_hidden": cfg.dense_ffn_hidden() if cfg.moe.first_dense_layers else 0},
-        "residual": {"kind": cfg.model.residual, "bytes_per_token_bf16": cap.residual_stream_bytes_per_token(cfg),
+        "residual": {"kind": cfg.model.residual,
+                     "bytes_per_token_bf16": cap.residual_stream_bytes_per_token(cfg, loop_passes=cfg.default_loop_passes()),
                      **({"blocks": cfg.model.residual_blocks} if cfg.model.residual == "block_attnres" else {}),
                      **({"branches": cfg.model.residual_branches} if cfg.model.residual in ("gated", "mhc") else {}),
                      **({"rank": cfg.model.residual_rank} if cfg.model.residual == "gated" else {})},
@@ -50,13 +52,14 @@ def model_card(cfg: M63Config, manifest: ParameterManifest | None = None) -> dic
             "state_bytes_bf16": cap.ngram_state_bytes(cfg)},
         "memory": {"enabled": cfg.memory.enabled, "anchors": list(cfg.memory.anchors),
                    "read_tokens": cfg.memory.read_tokens_per_anchor, "segment_tokens": cfg.memory.update_segment_tokens},
-        "parameters": m.to_dict(),
+        "parameters": m.to_dict(cfg),
         "kv_bytes_per_token_bf16": cap.kv_bytes_per_token(cfg),
         "session_bytes_bf16": {str(t): cap.session_footprint(cfg, t).total for t in (32768, 131072, 262144)},
         "gdn_state_bytes_bf16": cap.gdn_state_bytes(cfg),
         "memory_state_bytes_bf16": cap.memory_state_bytes(cfg),
         "weights_bytes": {d: cap.weight_bytes(total, d) for d in ("bfloat16", "fp8", "int4")},
-        "weights_bytes_nvfp4_routed_experts": cap.quantized_weight_bytes(cfg, m)["total"],
+        "weights_bytes_nvfp4_routed_experts": q["total"],  # GPU bytes; host-DRAM n-gram tables apart
+        "weights_bytes_host_dram": q.get("host_dram", 0.0),
         "training_flops_reference": {"dense_6ND": flops, "with_30pct_allowance": flops_allow},
         "training_compute": cap.training_compute(cfg, manifest=m).to_dict(),
         "mtp": {"depth": cfg.mtp.layers if cfg.mtp.enabled else 0, "draft_tokens": cfg.mtp.draft_tokens,
@@ -72,6 +75,8 @@ def model_card(cfg: M63Config, manifest: ParameterManifest | None = None) -> dic
                                       for p in cfg.loop_pass_counts()},
             "kv_bytes_per_token_bf16": {p: cap.kv_bytes_per_token(cfg, loop_passes=p)
                                         for p in cfg.loop_pass_counts()},
+            "residual_bytes_per_token_bf16": {p: cap.residual_stream_bytes_per_token(cfg, loop_passes=p)
+                                              for p in cfg.loop_pass_counts()},
         },
     }
 
@@ -105,9 +110,12 @@ def _loop_lines(loop: dict | None) -> list[str]:
         return [f"- Always-on loop (SMELT-style): layers {loop['layers'][0]}-{loop['layers'][1]} run {p}x on every "
                 f"token, looped residual updates scaled by {loop['residual_scale']:g}; {a[p] / 1e9:.2f}B active, "
                 f"{kv[p] / 1024:.0f} KiB KV/token"]
+    res = loop.get("residual_bytes_per_token_bf16", {})  # varies with the pass count only under Block AttnRes
+    res_note = {p: f", {res[p] / 1024:.0f} KiB residual state" if len(set(res.values())) > 1 else "" for p in a}
     return [f"- Second-pass loop: layers {loop['layers'][0]}-{loop['layers'][1]} run up to {loop['max_passes']}x "
             f"(sessions start at {loop['default_passes']}); "
-            + "; ".join(f"{p} pass(es): {a[p] / 1e9:.2f}B active, {kv[p] / 1024:.0f} KiB KV/token" for p in sorted(a))]
+            + "; ".join(f"{p} pass(es): {a[p] / 1e9:.2f}B active, {kv[p] / 1024:.0f} KiB KV/token{res_note[p]}"
+                        for p in sorted(a))]
 
 
 def _session_lines(sess: dict) -> list[str]:
@@ -163,7 +171,7 @@ def model_card_markdown(cfg: M63Config) -> str:
         "",
         "## Parameters (code-generated manifest)",
         "",
-        m.to_markdown(),
+        m.to_markdown(cfg),
         "",
         f"Blueprint reference: {BLUEPRINT_REFERENCE['total'] / 1e9:.3f}B resident, "
         f"{BLUEPRINT_REFERENCE['active_excl_head'] / 1e9:.2f}B active excl. head, "
@@ -191,7 +199,9 @@ def model_card_markdown(cfg: M63Config) -> str:
         f"- Neural memory weights + momentum: {c['memory_state_bytes_bf16'] / cap.MiB:.1f} MiB per session",
         "- Raw weights: " + ", ".join(f"{k} {v / 1e9:.2f} GB ({_gib(v)})" for k, v in c["weights_bytes"].items()),
         f"- NVFP4 routed experts by PTQ (router FP32, everything else BF16): "
-        f"{c['weights_bytes_nvfp4_routed_experts'] / 1e9:.2f} GB ({_gib(c['weights_bytes_nvfp4_routed_experts'])})",
+        f"{c['weights_bytes_nvfp4_routed_experts'] / 1e9:.2f} GB ({_gib(c['weights_bytes_nvfp4_routed_experts'])})"
+        + (f" on GPU (+ {c['weights_bytes_host_dram'] / 1e9:.2f} GB BF16 n-gram tables in host DRAM)"
+           if c["weights_bytes_host_dram"] else ""),
         f"- MTP: depth {c['mtp']['depth']}, drafts up to {c['mtp']['draft_tokens']} token(s) per step"
         + (" (adaptive: k chosen per step from acceptance statistics)" if c["mtp"]["adaptive_draft"] else ""),
         *_session_lines(c["session"]),

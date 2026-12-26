@@ -19,7 +19,7 @@ def cmd_manifest(a: argparse.Namespace) -> int:
 
     cfg = _cfg(a.config)
     m = build_manifest(cfg)
-    print(json.dumps(m.to_dict(), indent=2) if a.json else m.to_markdown())
+    print(json.dumps(m.to_dict(cfg), indent=2) if a.json else m.to_markdown(cfg))
     if cfg.loop.enabled and not a.json:
         lp = cfg.loop
         how = f"always run {lp.max_passes}x" if cfg.loop_always else f"run up to {lp.max_passes}x (default {lp.default_passes})"
@@ -72,9 +72,10 @@ def cmd_capacity(a: argparse.Namespace) -> int:
         b = cap.weight_bytes(total, d)
         print(f"weights {d:>8}: {b / 1e9:.2f} GB ({b / cap.GiB:.2f} GiB)"
               + (f"; {cap.weight_bytes(host, d) / 1e9:.2f} GB of n-gram tables in host DRAM" if host else ""))
-    q = cap.quantized_weight_bytes(cfg, manifest)
-    print(f"weights NVFP4 routed experts (router FP32, rest BF16): {q['total'] / 1e9:.2f} GB "
-          f"(saves {q['saving'] / 1e9:.2f} GB vs BF16)")
+    q = cap.quantized_weight_bytes(cfg, manifest)  # GPU bytes: host-DRAM n-gram tables are reported apart
+    host_note = f"on GPU (+ {q['host_dram'] / 1e9:.2f} GB BF16 n-gram tables in host DRAM) " if "host_dram" in q else ""
+    print(f"weights NVFP4 routed experts (router FP32, rest BF16): {q['total'] / 1e9:.2f} GB {host_note}"
+          f"(saves {q['saving'] / 1e9:.2f} GB vs BF16{' on GPU' if host_note else ''})")
     n = cap.sessions_per_deployment(cfg, total, a.gpus, a.gpu_gb * 1e9, a.context)
     print(f"upper bound on concurrent {a.context // 1024}K sessions on {a.gpus}x{a.gpu_gb:.0f}GB (BF16, 20% reserve): {n}")
     base, allow = cap.training_flops(5e9, 4.75e12)
@@ -130,6 +131,7 @@ def cmd_security(a: argparse.Namespace) -> int:
 
 
 def cmd_release(a: argparse.Namespace) -> int:
+    from .config import tiny
     from .eval.cli_agentic import security_from_reports
     from .eval.release import run_release_check, write_report
 
@@ -138,9 +140,9 @@ def cmd_release(a: argparse.Namespace) -> int:
         from .eval.parity import load_report
 
         parity = load_report(a.parity_report)
-    measured, sources = security_from_reports(a.security_report)
-    rep = run_release_check(_cfg(a.config) if a.config else None, parity=parity, security_measured=measured,
-                            security_sources=sources)
+    cfg = _cfg(a.config) if a.config else tiny()
+    measured, sources = security_from_reports(a.security_report, cfg)  # flags reports measured under another config
+    rep = run_release_check(cfg, parity=parity, security_measured=measured, security_sources=sources)
     write_report(rep, a.json, a.md)
     print(rep.to_markdown())
     return 0 if rep.passed else 1

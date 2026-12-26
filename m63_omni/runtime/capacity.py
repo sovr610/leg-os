@@ -151,13 +151,20 @@ def host_offloaded_params(cfg: M63Config) -> int:
     return table_parameters(cfg)
 
 
-def residual_stream_bytes_per_token(cfg: M63Config, dtype_bytes: float = 2) -> float:
+def residual_stream_bytes_per_token(cfg: M63Config, dtype_bytes: float = 2, loop_passes: Optional[int] = None) -> float:
     """Residual-state activations one position carries between sublayers (no cache; decode scratch and
-    per-layer training activations). Pre-norm: one d-vector; Block AttnRes: up to ``residual_blocks + 1``
-    (embedding, completed blocks, partial sum; 64 KB at the reference width with 8 blocks); gated / mhc:
-    ``residual_branches`` streams, which is also the factor on residual memory traffic."""
+    per-layer training activations). Pre-norm: one d-vector; Block AttnRes: up to the embedding, every completed
+    block and the partial sum, counted from the execution schedule: ``residual_blocks + 1`` without a loop (72 KiB
+    at the reference width with 8 blocks), and each restart of the looped block closes another block
+    (``loop_passes`` as in :func:`kv_bytes_per_token`); gated / mhc: ``residual_branches`` streams, which is also
+    the factor on residual memory traffic."""
     m = cfg.model
-    n = {"prenorm": 1, "block_attnres": m.residual_blocks + 1}.get(m.residual, m.residual_branches)
+    if m.residual == "block_attnres":  # ResidualStream.before_layer closes a block at a boundary or a schedule jump
+        per_block = m.layers // m.residual_blocks
+        s = cfg.loop_schedule(_passes(cfg, loop_passes))
+        n = 2 + sum(1 for prev, i in zip(s, s[1:]) if i % per_block == 0 or i != prev + 1)
+    else:
+        n = 1 if m.residual == "prenorm" else m.residual_branches
     return n * m.hidden_size * dtype_bytes
 
 
@@ -352,6 +359,12 @@ class TrainingCompute:
                 "total": self.total, "overhead_vs_6ND": self.overhead_vs_6nd}
 
 
+def _visual_fraction(sp) -> float:
+    """Visual-position fraction of a mixture in percent (keys ``data.mixture.MIXTURE_KEYS``): image + video + half
+    of synchronized-AV positions. Indexed, so a renamed key raises instead of counting 0."""
+    return (sp["image"] + sp["video"] + 0.5 * sp["av_sync"]) / 100.0
+
+
 def _stage_rows(stages: Optional[Sequence]) -> list[tuple[float, float, float]]:
     """(positions, mean packed length, visual-position fraction) per curriculum stage."""
     if stages is None:
@@ -360,8 +373,7 @@ def _stage_rows(stages: Optional[Sequence]) -> list[tuple[float, float, float]]:
         stages = STAGES
     rows = []
     for st in stages:
-        sp = st.effective_percent  # includes any text-only warm-up
-        visual = (sp.get("image", 0.0) + sp.get("video", 0.0) + 0.5 * sp.get("av_sync", 0.0)) / 100.0
+        visual = _visual_fraction(st.effective_percent)  # includes any text-only warm-up
         rows.append((float(st.positions), (st.seq_len_start + st.seq_len_end) / 2.0, visual))
     return rows
 
@@ -372,18 +384,14 @@ def _visual_segments(stages: Optional[Sequence]) -> list[tuple[float, float]]:
         from ..data.mixture import STAGES
 
         stages = STAGES
-
-    def visual(sp) -> float:  # the same visual fraction as _stage_rows
-        return (sp.get("image", 0.0) + sp.get("video", 0.0) + 0.5 * sp.get("av_sync", 0.0)) / 100.0
-
     out: list[tuple[float, float]] = []
     for st in stages:
         warm = min(getattr(st, "warmup_positions", 0), st.positions)
         if warm:
-            out.append((float(warm), visual(st.warmup_percent)))
-            out.append((float(st.positions - warm), visual(st.sampling_percent)))
+            out.append((float(warm), _visual_fraction(st.warmup_percent)))
+            out.append((float(st.positions - warm), _visual_fraction(st.sampling_percent)))
         else:
-            out.append((float(st.positions), visual(st.effective_percent)))
+            out.append((float(st.positions), _visual_fraction(st.effective_percent)))
     return out
 
 
