@@ -43,6 +43,7 @@ import torch
 from ..config import GATED_GQA, M63Config, _deep_merge, _read, from_dict
 from ..eval.efficiency import measure
 from ..eval.harness import bootstrap_ci
+from ..eval.termination import required_post_sft_gates
 from ..model.m63 import M63Omni
 from ..model.manifest import build_manifest
 from .trainer import Trainer, as_batch, synthetic_batch
@@ -83,6 +84,7 @@ class CandidateResult:
     loop_eval: dict = field(default_factory=dict)  # eval loss at each loop pass count (looped candidates)
     seed_losses: list = field(default_factory=list)  # mean held-out loss per training seed
     seed_std: float = 0.0  # sample std of seed_losses (0 with one seed)
+    pending_gates: list = field(default_factory=list)  # post-SFT gates loss cannot decide (e.g. NoPE termination)
 
 
 @dataclass
@@ -99,7 +101,8 @@ class TournamentReport:
 
     @property
     def winners(self) -> list[str]:
-        return [r.name for r in self.results if r.pareto and r.systems_pass]
+        """Pareto-optimal candidates that passed the systems gates and have no pending post-SFT gate."""
+        return [r.name for r in self.results if r.pareto and r.systems_pass and not r.pending_gates]
 
     @property
     def not_decision_grade_reasons(self) -> list[str]:
@@ -146,6 +149,10 @@ class TournamentReport:
             lines += ["", "Eval loss by loop pass count (the table uses the default count):"]
             lines += [f"- {r.name}: " + ", ".join(f"{p} pass(es) {v:.4f}" for p, v in sorted(r.loop_eval.items()))
                       for r in looped]
+        pending = [r for r in self.results if r.pending_gates]
+        if pending:
+            lines += ["", "Pending post-SFT gates (never a winner on pre-training loss; see m63_omni.eval.termination):"]
+            lines += [f"- {r.name}: {', '.join(r.pending_gates)}" for r in pending]
         if self.notes:
             lines += ["", "Not exercised by this run:"]
             lines += [f"- {name}: {'; '.join(n)}" for name, n in sorted(self.notes.items())]
@@ -185,11 +192,22 @@ def fit_loop(cfg_dict: dict) -> dict:
     return cfg_dict
 
 
+def fit_recurrent_width(cfg_dict: dict) -> dict:
+    """Set ``gdn.inner_width`` to the merged value heads x ``value_dim`` (a no-op when already consistent).
+
+    Width variants are written for the proxy (128-dim value heads); on a base with other head dims (``tiny``)
+    the head counts are kept and the width follows them, as ``fit_anchors``/``fit_loop`` re-fit their settings.
+    """
+    g = cfg_dict["gdn"]
+    g["inner_width"] = (g.get("value_heads") or g["heads"]) * g["value_dim"]
+    return cfg_dict
+
+
 def build_candidates(base: M63Config, variants: Sequence[str | Path]) -> list[Candidate]:
     out = []
     for v in variants:
         ov = variant_overrides(v)
-        merged = fit_loop(fit_anchors(_deep_merge(base.to_dict(), ov)))
+        merged = fit_recurrent_width(fit_loop(fit_anchors(_deep_merge(base.to_dict(), ov))))
         out.append(Candidate(Path(v).stem, from_dict(merged), ov))
     return out
 
@@ -350,6 +368,7 @@ def run_tournament(
             tpot_ms=eff.tpot_ms, kv_bytes_per_token=eff.kv_bytes_per_token_measured, recurrent_bytes=eff.recurrent_bytes,
             router_max_over_mean=hist[-1]["max_over_mean"], alarms=alarms, loop_eval=loop_eval,
             seed_losses=seed_losses, seed_std=float(np.std(seed_losses, ddof=1)) if seeds > 1 else 0.0,
+            pending_gates=required_post_sft_gates(c.cfg),
         )
         if not math.isfinite(r.eval_loss):
             r.gate_failures.append("non-finite eval loss")

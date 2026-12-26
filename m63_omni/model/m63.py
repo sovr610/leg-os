@@ -37,6 +37,7 @@ from .layers import RMSNorm
 from .memory import MemoryState, NeuralMemoryAnchor
 from .moe import MoELayer, RouterStats
 from .mtp import MTPStack
+from .sparse_attention import clear_indexer_losses, pop_indexer_loss
 
 IGNORE_INDEX = -100
 
@@ -97,6 +98,7 @@ class ModelOutput:
     memory_states: Optional[dict[int, MemoryState]] = None
     memory_info: list = field(default_factory=list)
     loop_passes: int = 1
+    indexer_loss: Optional[torch.Tensor] = None  # QSA indexer KL (training with attention.sparse.kind: qsa)
 
     def router_aux_loss(self) -> torch.Tensor:
         return torch.stack([s.aux_loss for s in self.router_stats]).sum()
@@ -255,6 +257,9 @@ class M63Omni(nn.Module):
             }
         passes = self.resolve_loop_passes(loop_passes, cache)
         schedule = self.cfg.loop_schedule(passes)
+        sparse = self.cfg.attention.sparse.kind == "qsa"
+        if sparse:
+            clear_indexer_losses(self)
         if cache is not None and len(cache.layers) != len(schedule):
             raise ValueError(f"cache has {len(cache.layers)} state slots; {passes} loop pass(es) need {len(schedule)}")
         new_layers: list = []
@@ -314,6 +319,8 @@ class M63Omni(nn.Module):
                                               ignore_index=IGNORE_INDEX, reduction="sum") / max(n, 1))
             if losses:
                 out.mtp_loss = torch.stack(losses).mean()  # L_MTP = (1/D) sum_j L_j
+        if sparse:
+            out.indexer_loss = pop_indexer_loss(self)
         return out
 
     # ------------------------------------------------------ segmented memory
@@ -350,7 +357,7 @@ class M63Omni(nn.Module):
         lm_sum = input_ids.new_zeros((), dtype=torch.float32)
         mtp_sum = input_ids.new_zeros((), dtype=torch.float32)
         lm_tokens = mtp_tokens = 0
-        mem_losses = []
+        mem_losses, idx_losses = [], []
         for j, s in enumerate(range(0, T, S)):
             ids = input_ids[:, s : s + S]
             lab = None if labels is None else labels[:, s : s + S]
@@ -371,6 +378,8 @@ class M63Omni(nn.Module):
             if out.mtp_loss is not None:
                 mtp_sum = mtp_sum + out.mtp_loss * out.mtp_tokens
                 mtp_tokens += out.mtp_tokens
+            if out.indexer_loss is not None:
+                idx_losses.append(out.indexer_loss)
             if ids.shape[1] == S:  # update only at complete segment boundaries
                 new_mem = {}
                 for i, st in mem.items():
@@ -392,6 +401,8 @@ class M63Omni(nn.Module):
             out.mtp_loss = mtp_sum / mtp_tokens
         if mem_losses:
             out.memory_loss = torch.stack(mem_losses).mean()
+        if idx_losses:
+            out.indexer_loss = torch.stack(idx_losses).mean()
         return out
 
     # ---------------------------------------------------------------- decode

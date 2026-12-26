@@ -9,7 +9,8 @@ into a *channel-wise* one. In the transposed state convention of
 
 with ``alpha_t = exp(g_t)``, ``g_t in R^{d_k}``, ``g <= 0``. When every channel
 of ``g_t`` is equal this is exactly GDN (tested). Document resets zero the
-state before token ``t`` is processed, as in GDN.
+state before token ``t`` is processed, as in GDN. Grouped value heads work as in
+GDN (value head ``j`` reads key head ``j // G``; ``g`` is per value head).
 
 Chunk derivation used by :func:`kda_chunked` (local positions ``t`` in a chunk,
 chunk-start state ``S0``, segment-local ``gcum_t[c] = sum_{s<=t} g_s[c]``)::
@@ -34,19 +35,20 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
-from .gdn import _segment_local_cumsum
+from .gdn import _segment_local_cumsum, expand_key_heads
 from .precision import acc_dtype
 
 
 def _check(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor, beta: torch.Tensor) -> None:
+    """Shapes as in GDN, with grouped value heads allowed: v ``[B, T, Hv, Dv]``, g ``[B, T, Hv, Dk]``, beta ``[B, T, Hv]``."""
     if q.shape != k.shape:
         raise ValueError("q and k must have the same shape [B, T, H, Dk]")
-    if v.shape[:3] != q.shape[:3]:
-        raise ValueError("v must be [B, T, H, Dv]")
-    if g.shape != q.shape:
-        raise ValueError("g must be [B, T, H, Dk] (channel-wise decay)")
-    if beta.shape != q.shape[:3]:
-        raise ValueError("beta must be [B, T, H]")
+    if v.shape[:2] != q.shape[:2] or v.dim() != 4 or v.shape[2] % q.shape[2]:
+        raise ValueError("v must be [B, T, Hv, Dv] with Hv a multiple of the key heads H")
+    if g.shape != (*v.shape[:3], q.shape[-1]):
+        raise ValueError("g must be [B, T, Hv, Dk] (channel-wise decay per value head)")
+    if beta.shape != v.shape[:3]:
+        raise ValueError("beta must be [B, T, Hv]")
 
 
 def kda_recurrent_reference(
@@ -60,8 +62,9 @@ def kda_recurrent_reference(
     initial_state: Optional[torch.Tensor] = None,
     reset: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Token-by-token KDA in >= FP32. Returns ``(o [B,T,H,Dv], final_state [B,H,Dk,Dv])``."""
+    """Token-by-token KDA in >= FP32. Returns ``(o [B,T,Hv,Dv], final_state [B,Hv,Dk,Dv])``."""
     _check(q, k, v, g, beta)
+    q, k = expand_key_heads(q, k, v.shape[2])
     B, T, H, Dk = q.shape
     Dv = v.shape[-1]
     scale = Dk**-0.5 if scale is None else scale
@@ -98,6 +101,7 @@ def kda_chunked(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunkwise-parallel KDA. Same signature/semantics as :func:`kda_recurrent_reference`."""
     _check(q, k, v, g, beta)
+    q, k = expand_key_heads(q, k, v.shape[2])
     B, T, H, Dk = q.shape
     Dv = v.shape[-1]
     scale = Dk**-0.5 if scale is None else scale

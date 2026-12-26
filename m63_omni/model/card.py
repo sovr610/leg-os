@@ -47,6 +47,7 @@ def model_card(cfg: M63Config, manifest: ParameterManifest | None = None) -> dic
         "training_compute": cap.training_compute(cfg, manifest=m).to_dict(),
         "mtp": {"depth": cfg.mtp.layers if cfg.mtp.enabled else 0, "draft_tokens": cfg.mtp.draft_tokens,
                 "share_weights": cfg.mtp.share_weights},
+        "sparse_attention": _sparse_card(cfg),
         "loop": None if not cfg.loop.enabled else {
             "layers": [cfg.loop.first_layer, cfg.loop.last_layer], "max_passes": cfg.loop.max_passes,
             "default_passes": cfg.loop.default_passes,
@@ -56,6 +57,26 @@ def model_card(cfg: M63Config, manifest: ParameterManifest | None = None) -> dic
                                         for p in range(1, cfg.loop.max_passes + 1)},
         },
     }
+
+
+def _sparse_card(cfg: M63Config) -> dict | None:
+    sp = cfg.attention.sparse
+    if sp.kind != "qsa":
+        return None
+    ctx = 131072
+    return {"budget_tokens": sp.budget_tokens, "compress_ratio": sp.compress_ratio, "local_window": sp.local_window,
+            "indexer_heads": sp.indexer_heads, "phase": sp.phase,
+            "decode_bytes_read_128k_bf16": cap.decode_kv_bytes_read(cfg, ctx),
+            "dense_decode_bytes_read_128k_bf16": cap.kv_bytes(cfg, ctx)}
+
+
+def _sparse_lines(sp: dict | None) -> list[str]:
+    if sp is None:
+        return []
+    r, d = sp["decode_bytes_read_128k_bf16"], sp["dense_decode_bytes_read_128k_bf16"]
+    return [f"- QSA sparse global attention ({sp['phase']} phase): {sp['budget_tokens']}-token budget in blocks of "
+            f"{sp['compress_ratio']} + {sp['local_window']}-token window, {sp['indexer_heads']}-head indexer; a 128K decode "
+            f"step reads {r / cap.MiB:.0f} MiB of KV and indexer keys vs {d / cap.MiB:.0f} MiB dense ({d / r:.0f}x less)"]
 
 
 def _loop_lines(loop: dict | None) -> list[str]:
@@ -114,6 +135,7 @@ def model_card_markdown(cfg: M63Config) -> str:
         f"- Neural memory weights + momentum: {c['memory_state_bytes_bf16'] / cap.MiB:.1f} MiB per session",
         "- Raw weights: " + ", ".join(f"{k} {v / 1e9:.2f} GB ({_gib(v)})" for k, v in c["weights_bytes"].items()),
         f"- MTP: depth {c['mtp']['depth']}, drafts up to {c['mtp']['draft_tokens']} token(s) per step",
+        *_sparse_lines(c["sparse_attention"]),
         *_loop_lines(c["loop"]),
         "",
         "## Training compute (derived, §8 curriculum)",

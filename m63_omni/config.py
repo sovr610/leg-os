@@ -59,6 +59,34 @@ class GDNConfig:
     # factor stays above exp(lb). 0 keeps the unbounded Kimi Linear form g = -exp(A) * softplus(z).
     kda_decay_lower_bound: float = 0.0
     output_gate_activation: str = "silu"  # GDN output gate: "silu" (reference) or "sigmoid" (bounded, Qwen3.5-style)
+    # Grouped value heads (Qwen3.5 "GVA"): 0 = ``heads``. With value_heads = G * heads, each key head (q/k) is shared by
+    # G value heads, each with its own decay, beta and [key_dim, value_dim] state; inner_width = value_heads * value_dim.
+    value_heads: int = 0
+
+    @property
+    def num_value_heads(self) -> int:
+        return self.value_heads or self.heads
+
+
+@dataclass(frozen=True)
+class SparseAttentionConfig:
+    """QSA-style sparse attention for the global attention layers (``docs/RESEARCH_2026-12.md`` §4.3; off by default).
+
+    Each query attends exactly to (a) the last ``local_window`` tokens, (b) the ``budget_tokens / compress_ratio``
+    complete key blocks with the highest indexer scores (keys average-pooled in blocks of ``compress_ratio``), and
+    (c) visible tokens whose block cannot be scored yet (the incomplete tail block, a document's leading partial
+    block). When every candidate block fits the budget, this is exactly dense attention.
+    """
+
+    kind: str = "dense"  # "dense" (blueprint) | "qsa"
+    budget_tokens: int = 2048  # tokens chosen by the indexer per query (Qwen4 QSA, DSA, MSA all use 2048)
+    compress_ratio: int = 4  # block size of the average-pooled indexer keys
+    local_window: int = 128  # most recent tokens always attended (>= compress_ratio covers the incomplete tail block)
+    indexer_heads: int = 4  # MQA indexer: this many query heads, one shared key head
+    indexer_head_dim: int = 0  # 0 = attention.head_dim (128 at reference shape, as in QSA)
+    indexer_rope_dims: int = -1  # -1 = attention.rotary_dims (so NoPE globals get a NoPE indexer)
+    phase: str = "sparse"  # "warmup": dense output, indexer distilled (Stage C start) | "sparse": joint training
+    indexer_loss_weight: float = 1.0  # weight of the indexer KL term (indexer parameters only; inputs detached)
 
 
 @dataclass(frozen=True)
@@ -66,10 +94,11 @@ class AttentionConfig:
     query_heads: int = 32
     kv_heads: int = 8
     head_dim: int = 128
-    rotary_dims: int = 32  # partial RoPE
+    rotary_dims: int = 32  # partial RoPE; 0 = NoPE (ablate only behind the post-SFT termination gate)
     rope_theta: float = 1_000_000.0
     qk_norm: bool = True
     output_gate: bool = True
+    sparse: SparseAttentionConfig = field(default_factory=SparseAttentionConfig)
 
 
 @dataclass(frozen=True)
@@ -365,10 +394,11 @@ def validate(cfg: M63Config) -> None:
         errs.append("layers must be a multiple of the hybrid pattern length")
     if m.special_tokens >= m.vocab_size:
         errs.append("special_tokens must be smaller than vocab_size")
-    if g.inner_width != g.heads * g.value_dim:
-        errs.append("gdn.inner_width must equal gdn.heads * gdn.value_dim")
-    if g.key_dim != g.value_dim:
-        errs.append("gdn.key_dim must equal gdn.value_dim (shared conv/projection width)")
+    if g.value_heads < 0 or (g.value_heads and g.value_heads % g.heads):
+        errs.append("gdn.value_heads must be 0 (= heads) or a positive multiple of gdn.heads (grouped value heads)")
+    elif g.inner_width != g.num_value_heads * g.value_dim:
+        errs.append("gdn.inner_width must equal gdn.heads * gdn.value_dim" if not g.value_heads else
+                    "gdn.inner_width must equal gdn.value_heads * gdn.value_dim (the recurrent value width)")
     if g.kda_low_rank < 0:
         errs.append("gdn.kda_low_rank must be >= 0 (0 = key_dim)")
     if not g.kda_decay_lower_bound <= 0 or g.kda_decay_lower_bound != g.kda_decay_lower_bound:
@@ -381,6 +411,7 @@ def validate(cfg: M63Config) -> None:
         errs.append("attention.query_heads must be divisible by kv_heads")
     if a.rotary_dims % 2 or a.rotary_dims > a.head_dim:
         errs.append("attention.rotary_dims must be even and <= head_dim")
+    errs += _validate_sparse(a)
     if moe.top_k > moe.routed_experts or moe.top_k < 1:
         errs.append("moe.top_k must be in [1, routed_experts]")
     if moe.routed_experts % moe.experts_per_node != 0:
@@ -455,6 +486,31 @@ def validate(cfg: M63Config) -> None:
                             "chunked audio attention would see later windows; set audio_attention: causal")
     if errs:
         raise ConfigError("; ".join(errs))
+
+
+def _validate_sparse(a: AttentionConfig) -> list[str]:
+    sp, errs = a.sparse, []
+    if sp.kind not in ("dense", "qsa"):
+        errs.append("attention.sparse.kind must be 'dense' or 'qsa'")
+    if sp.phase not in ("warmup", "sparse"):
+        errs.append("attention.sparse.phase must be 'warmup' (dense output, indexer distillation) or 'sparse'")
+    if sp.compress_ratio < 1:
+        errs.append("attention.sparse.compress_ratio must be >= 1")
+    elif sp.budget_tokens < sp.compress_ratio or sp.budget_tokens % sp.compress_ratio:
+        errs.append("attention.sparse.budget_tokens must be a positive multiple of compress_ratio (whole blocks)")
+    if sp.local_window < sp.compress_ratio:
+        errs.append("attention.sparse.local_window must be >= compress_ratio (it covers the incomplete tail block)")
+    if sp.indexer_heads < 1:
+        errs.append("attention.sparse.indexer_heads must be >= 1")
+    if sp.indexer_head_dim < 0:
+        errs.append("attention.sparse.indexer_head_dim must be >= 0 (0 = attention.head_dim)")
+    di = sp.indexer_head_dim or a.head_dim
+    rope = a.rotary_dims if sp.indexer_rope_dims == -1 else sp.indexer_rope_dims
+    if sp.indexer_rope_dims < -1 or rope % 2 or rope > di:
+        errs.append("attention.sparse.indexer_rope_dims must be -1 (= rotary_dims) or even and <= the indexer head dim")
+    if not sp.indexer_loss_weight >= 0:
+        errs.append("attention.sparse.indexer_loss_weight must be >= 0")
+    return errs
 
 
 # ---------------------------------------------------------------------- presets

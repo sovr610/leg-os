@@ -1,0 +1,6 @@
+# Recurrent-width arm 0.5x at matched active parameters: kda_width_half with routed/shared experts widened
+# 1024 -> 1208, which returns the 26.9M active parameters the narrow mixer saves (within 0.3M of `kda` on proxy_1b3).
+extends: ../proxy_1b3.yaml
+model: {hybrid_pattern: [kda, kda, kda, gated_gqa]}
+gdn: {heads: 4, inner_width: 512}
+moe: {expert_hidden: 1208}

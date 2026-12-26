@@ -1,0 +1,7 @@
+# Recurrent-width arm 0.5x (docs/RESEARCH_2026-12.md §4.1, Track A §1.1/§4c): KDA with 4 x 128 = 512 value width at
+# hidden 1024, the full model's ratio (full.yaml: 16 x 128 = 2048 at 4096). Compare with `kda` (1x, the proxy's
+# current width) and `kda_gva2x` (2x). Un-trimmed: 26.9M fewer active parameters than `kda` on proxy_1b3; see
+# kda_width_half_isoactive. Head counts are absolute: on bases with other head dims (tiny) the width follows them.
+extends: ../proxy_1b3.yaml
+model: {hybrid_pattern: [kda, kda, kda, gated_gqa]}
+gdn: {heads: 4, inner_width: 512}

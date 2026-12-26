@@ -1,0 +1,8 @@
+# Recurrent-width arm 2x (docs/RESEARCH_2026-12.md §4.1): grouped value heads, Qwen3.5-style. Key heads stay 8;
+# 16 value heads x 128 = 2048 = 2x hidden (every 2026 peer runs 1.7-2.7x; M63 runs 0.5x). Each key head serves two
+# value heads, each with its own decay, beta and state, so the recurrent state doubles. Un-trimmed: +28.5M active
+# parameters on proxy_1b3 (+12.7%); kda_gva2x_isoactive pays for them. At full scale this is `value_heads: 32`
+# (configs/recommended_value_heads32.yaml).
+extends: ../proxy_1b3.yaml
+model: {hybrid_pattern: [kda, kda, kda, gated_gqa]}
+gdn: {value_heads: 16, inner_width: 2048}

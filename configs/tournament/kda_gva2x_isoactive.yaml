@@ -1,0 +1,7 @@
+# Recurrent-width arm 2x at matched active parameters (the research's primary arm): kda_gva2x with routed and shared
+# experts trimmed 1024 -> 832, within 0.2M active parameters of `kda` on proxy_1b3 (the full-scale analogue trims
+# expert_hidden 1536 -> 1182: configs/recommended_value_heads32_isoactive.yaml).
+extends: ../proxy_1b3.yaml
+model: {hybrid_pattern: [kda, kda, kda, gated_gqa]}
+gdn: {value_heads: 16, inner_width: 2048}
+moe: {expert_hidden: 832}

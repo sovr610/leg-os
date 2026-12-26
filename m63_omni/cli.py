@@ -48,6 +48,10 @@ def cmd_capacity(a: argparse.Namespace) -> int:
     total = manifest.total
     print(f"KV per token (BF16): {cap.kv_bytes_per_token(cfg):,.0f} bytes; full-attention control: "
           f"{cap.full_attention_kv_bytes_per_token(cfg):,.0f} bytes")
+    if cfg.attention.sparse.kind == "qsa":
+        print(f"QSA ({cfg.attention.sparse.phase} phase) decode reads per step (BF16 KV, FP8 indexer keys): " + ", ".join(
+            f"{t // 1024}K {cap.decode_kv_bytes_read(cfg, t) / cap.MiB:.0f} MiB (dense {cap.kv_bytes(cfg, t) / cap.MiB:.0f})"
+            for t in (32768, 131072, 262144)))
     print("per-session lower bound (blueprint §4, BF16 KV + state + memory):")
     for t in (32768, 131072, 262144):
         f = cap.session_footprint(cfg, t)

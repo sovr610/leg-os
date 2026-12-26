@@ -1,0 +1,9 @@
+# Stage C/D QSA conversion (docs/RESEARCH_2026-12.md §4.3, roadmap §14 #13): long_context.yaml with the 12 global
+# attention layers and the MTP layer converted to QSA-style sparse attention (2048-token budget in blocks of 4
+# plus a 128-token local window; 4-head MQA indexer). Convert the dense checkpoint with
+# m63_omni.model.sparse_attention.convert_dense_to_sparse, run ~1-2B tokens with phase: warmup (dense output,
+# indexer-only distillation: freeze_all_but_indexers), then switch to phase: sparse for ~100-150B joint tokens.
+# Adopt only behind the parity gate: RULER and MRCR-8 at 128K/256K within 1.5 points of the dense checkpoint.
+extends: long_context.yaml
+attention:
+  sparse: {kind: qsa, budget_tokens: 2048, compress_ratio: 4, local_window: 128, indexer_heads: 4, phase: warmup}
