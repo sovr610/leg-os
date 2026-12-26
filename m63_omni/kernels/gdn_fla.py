@@ -16,6 +16,11 @@ The conversion is validated on CPU against :func:`m63_omni.kernels.gdn.gdn_chunk
 by passing a reference varlen kernel (:func:`varlen_reference`); the real Triton
 kernel is exercised only when a GPU and ``fla`` are present. Inputs follow this
 repository's convention: q/k already L2-normalised, ``g`` is the log decay (≤ 0).
+
+Grouped value heads (``v``/``g``/``beta`` with ``Hv = G * H`` heads) are expanded
+to ``Hv`` key heads *before* the kernel call, so the adapter only relies on the
+kernel's equal-heads contract (fla releases differ in native GVA support);
+``d_v != d_k`` is passed through (fla's GatedDeltaNet itself uses ``d_v = 2 d_k``).
 """
 
 from __future__ import annotations
@@ -24,7 +29,7 @@ from typing import Callable, Optional
 
 import torch
 
-from .gdn import gdn_chunked
+from .gdn import expand_key_heads, gdn_chunked
 
 VarlenKernel = Callable[..., tuple[torch.Tensor, torch.Tensor]]
 
@@ -88,6 +93,7 @@ def gdn_fla(
     kernel: Optional[VarlenKernel] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Same contract as :func:`gdn_chunked`; runs a varlen chunk kernel (fla by default)."""
+    q, k = expand_key_heads(q, k, v.shape[2])
     B, T, H, Dk = q.shape
     Dv = v.shape[-1]
     scale = Dk**-0.5 if scale is None else scale

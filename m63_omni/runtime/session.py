@@ -664,6 +664,7 @@ class Session:
             "kv": 0 if self.cache is None else self.cache.kv_bytes(),
             "recurrent": 0 if self.cache is None else self.cache.recurrent_bytes(),
             "memory": mem,
+            "indexer": 0 if self.cache is None else self.cache.indexer_bytes(),  # QSA indexer keys (0 when dense)
         }
 
 

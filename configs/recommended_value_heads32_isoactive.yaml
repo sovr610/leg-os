@@ -1,0 +1,5 @@
+# Full-scale recurrent-width arm at matched active parameters: 32 grouped value heads paid for by trimming the
+# routed and shared experts 1536 -> 1182 (the research estimated ~1190), within 1M active parameters of
+# recommended.yaml. Resident parameters fall by 12.9B (every routed expert in 48 layers shrinks).
+extends: recommended_value_heads32.yaml
+moe: {expert_hidden: 1182}

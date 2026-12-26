@@ -20,6 +20,7 @@ import torch
 
 from ..config import M63Config
 from ..model.m63 import IGNORE_INDEX, M63Omni
+from ..model.sparse_attention import indexer_parameters
 from .checkpoint import CheckpointManager, load_checkpoint
 from .encoder_schedule import EncoderSchedule, encoder_lr_multipliers
 from .monitor import RouterMonitor, SpikeDetector, check_finite
@@ -148,6 +149,10 @@ class Trainer:
         self.media_start_positions = media_start_positions
         self.encoder_schedule = (EncoderSchedule(self.cfg, media_start_positions) if EncoderSchedule.active(self.cfg)
                                  else None)
+        # QSA indexers train on their own detached KL, so they are clipped under their own norm: a large indexer
+        # gradient (right after dense -> sparse conversion) must not shrink the LM update, nor the reverse.
+        idx = {id(p) for p in indexer_parameters(model)}
+        self._clip_groups = [[p for p in model.parameters() if id(p) not in idx], [p for p in model.parameters() if id(p) in idx]]
 
     def _ctx(self):
         if not self.autocast:
@@ -185,7 +190,13 @@ class Trainer:
         self.opt.zero_grad(set_to_none=True)
         losses.total.backward()
         grad_norm = check_finite(losses.total, self.model)
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.training.clip_grad_norm)
+        backbone, indexers = self._clip_groups
+        clip_norms = {}
+        if indexers:
+            clip_norms["backbone_grad_norm"] = float(torch.nn.utils.clip_grad_norm_(backbone, self.cfg.training.clip_grad_norm))
+            clip_norms["indexer_grad_norm"] = float(torch.nn.utils.clip_grad_norm_(indexers, self.cfg.training.clip_grad_norm))
+        else:
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.training.clip_grad_norm)
         self.opt.step()
         self.model.update_router_biases(out.router_stats)  # global-batch load (all-reduced in distributed runs)
         alarms = self.monitor.update([s.detach() for s in out.router_stats])
@@ -194,7 +205,7 @@ class Trainer:
         self.state.positions += n_pos
         self.state.cursor += 1
         metrics = {"step": self.state.step, "positions": self.state.positions, "lr": lr, "grad_norm": grad_norm,
-                   "loop_passes": passes,
+                   "loop_passes": passes, **clip_norms,
                    "tokens_per_s": n_pos / max(time.perf_counter() - t0, 1e-9), **losses.terms,
                    **RouterMonitor.load_summary(out.router_stats)}
         if phase is not None:

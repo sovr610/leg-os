@@ -48,17 +48,23 @@ def cmd_capacity(a: argparse.Namespace) -> int:
     total = manifest.total
     print(f"KV per token (BF16): {cap.kv_bytes_per_token(cfg):,.0f} bytes; full-attention control: "
           f"{cap.full_attention_kv_bytes_per_token(cfg):,.0f} bytes")
+    if cfg.attention.sparse.kind == "qsa":
+        print(f"QSA ({cfg.attention.sparse.phase} phase) decode reads per step (BF16 KV, FP8 indexer keys): " + ", ".join(
+            f"{t // 1024}K {cap.decode_kv_bytes_read(cfg, t) / cap.MiB:.0f} MiB (dense {cap.kv_bytes(cfg, t) / cap.MiB:.0f})"
+            for t in (32768, 131072, 262144)))
     print("per-session lower bound (blueprint §4, BF16 KV + state + memory):")
     for t in (32768, 131072, 262144):
         f = cap.session_footprint(cfg, t)
-        print(f"  {t // 1024:>4}K: KV {f.kv / cap.GiB:.2f} GiB + recurrent {f.gdn / cap.MiB:.1f} MiB + memory {f.memory / cap.MiB:.1f} MiB")
+        idx = f" + indexer {f.indexer / cap.MiB:.1f} MiB" if f.indexer else ""
+        print(f"  {t // 1024:>4}K: KV {f.kv / cap.GiB:.2f} GiB + recurrent {f.gdn / cap.MiB:.1f} MiB + memory {f.memory / cap.MiB:.1f} MiB{idx}")
     print("per-session serving view (FP8 KV, FP32 state, MTP KV, state checkpoint every 8K tokens, paged):")
     passes = range(1, (cfg.loop.max_passes if cfg.loop.enabled else 1) + 1)
     for t in (32768, 131072, 262144):
         for p in passes:
             f = cap.serving_footprint(cfg, t, loop_passes=p)
             tag = f" {p}-pass" if cfg.loop.enabled else ""
-            print(f"  {t // 1024:>4}K{tag}: {f.total / 1e9:.2f} GB (KV {f.kv / 1e9:.2f}, MTP KV {f.mtp_kv / 1e9:.2f}, "
+            idx = f", indexer {f.indexer / 1e9:.2f}" if f.indexer else ""
+            print(f"  {t // 1024:>4}K{tag}: {f.total / 1e9:.2f} GB (KV {f.kv / 1e9:.2f}, MTP KV {f.mtp_kv / 1e9:.2f}{idx}, "
                   f"checkpoints {f.checkpoints / 1e9:.2f}, state+memory {(f.gdn + f.memory) / 1e6:.0f} MB)")
     for d in ("bfloat16", "fp8", "int4"):
         b = cap.weight_bytes(total, d)

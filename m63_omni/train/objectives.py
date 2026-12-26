@@ -76,6 +76,9 @@ def compute_loss(
     if out.memory_loss is not None:
         total = total + t.lambda_memory * out.memory_loss
         terms["memory"] = _f(out.memory_loss)
+    if out.indexer_loss is not None:  # QSA indexer KL: trains indexer parameters only
+        total = total + cfg.attention.sparse.indexer_loss_weight * out.indexer_loss
+        terms["indexer"] = _f(out.indexer_loss)
     for name, val, lam in (("ctc", ctc, t.lambda_ctc), ("align", align, t.lambda_align), ("time", time, t.lambda_time)):
         if val is not None:
             total = total + lam * val

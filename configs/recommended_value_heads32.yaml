@@ -1,0 +1,6 @@
+# Full-scale recurrent-width arm (docs/RESEARCH_2026-12.md §4.1): recommended.yaml with 32 grouped value heads
+# (16 key heads x 2), recurrent value width 32 x 128 = 4096 = 1.0x hidden (peers: 1.7-2.7x; M63: 0.5x). Adds
+# +0.63B active parameters (KDA, low-rank gates: 4.65 -> 5.28B excl. head) and doubles the recurrent state
+# (18 -> 36 MiB BF16, 72 MiB FP32). Adopt if the proxy's 1x arm beats 0.5x (configs/tournament/kda_width_*).
+extends: recommended.yaml
+gdn: {value_heads: 32, inner_width: 4096}

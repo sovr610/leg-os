@@ -1,0 +1,9 @@
+# Recurrent-width arm 2x at matched active parameters (the research's primary arm): kda_gva2x with the routed and
+# shared experts resized so active parameters (excl. head) equal `kda`'s on the tournament's base
+# (tournament.match_active). The expert_hidden below is the proxy_1b3 solution (1024 -> 832, within 0.2M of `kda`),
+# used when this file is loaded on its own. On proxy_faithful the same +2x width costs most of the expert width.
+extends: ../proxy_1b3.yaml
+tournament: {match_active: kda}
+model: {hybrid_pattern: [kda, kda, kda, gated_gqa]}
+gdn: {value_heads: 16, inner_width: 2048}
+moe: {expert_hidden: 832}

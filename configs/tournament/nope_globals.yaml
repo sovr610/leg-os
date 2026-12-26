@@ -1,0 +1,11 @@
+# Position-encoding ablation, "NoPE (gated)" (docs/RESEARCH_2026-12.md §4.4, §14 #21): no RoPE in the global
+# attention layers (Kimi K3, GLM-5.3, Nemotron 3 Super; the recurrent layers carry position). Gated: Qwen saw
+# "substantially higher" endless generation after post-training with NoPE globals that pre-training loss did not
+# show, so the tournament marks this arm as pending the post-SFT termination gate (m63_omni.eval.termination) and
+# never lists it as a winner on loss alone (nor lets it knock other arms off the Pareto front). The attention output
+# gate stays on (gated attention, as in K3). The MTP draft layer keeps the base's RoPE: the tournament pins
+# mtp.rotary_dims to the base's value for any variant that changes attention.rotary_dims without naming it, so only
+# the backbone's global layers change. Loaded on its own (outside the tournament) the MTP layer is NoPE too; add
+# mtp: {rotary_dims: 32} for proxy_1b3. With QSA on, the global layers' indexers follow (NoPE indexers).
+extends: ../proxy_1b3.yaml
+attention: {rotary_dims: 0}

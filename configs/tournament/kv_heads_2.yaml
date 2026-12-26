@@ -1,0 +1,6 @@
+# KV ablation: 2 KV heads, now the modal hybrid choice (Qwen3.5/4, Nemotron 3.5, MiniCPM-SALA; Track A §1.7).
+# Pilot-scale arm: on configs/recommended.yaml (32 query heads, 4 KV) it is 16:1 and halves KV to 12 KiB/token
+# BF16; on configs/pilot.yaml (16 query heads) 8:1. proxy_1b3 and tiny already use 2 KV heads, so there it is a
+# duplicate of the base (use kv_heads_half for the proxy analogue): run with --base configs/pilot.yaml.
+extends: ../pilot.yaml
+attention: {kv_heads: 2}

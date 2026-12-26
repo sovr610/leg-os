@@ -46,6 +46,50 @@ def kv_bytes(cfg: M63Config, tokens: int, dtype_bytes: float = 2, loop_passes: i
     return kv_bytes_per_token(cfg, dtype_bytes, loop_passes) * tokens
 
 
+def sparse_kv_tokens_read(cfg: M63Config, context_tokens: int) -> int:
+    """KV tokens one decode step reads per global layer: all of them when dense, else at most
+    ``budget_tokens + local_window`` under QSA (``attention.sparse``; a document starting mid-block adds up to
+    ``compress_ratio - 1`` leading tokens). The warm-up phase still attends densely."""
+    sp = cfg.attention.sparse
+    if sp.kind != "qsa" or sp.phase == "warmup":
+        return context_tokens
+    return min(context_tokens, sp.budget_tokens + sp.local_window)
+
+
+def indexer_key_bytes_per_token(cfg: M63Config, dtype_bytes: float = 1, loop_passes: int = 1,
+                                include_mtp: bool = False) -> float:
+    """QSA indexer cache per token: one pooled ``indexer_head_dim`` key per ``compress_ratio`` tokens per global layer.
+
+    This is the serving layout (one key per complete block; the at most ``r - 1`` per-token keys of the open block
+    are ignored). The reference cache keeps per-token keys and pools on the fly. ``include_mtp`` adds the MTP
+    attention layer(s), which are sparse too. 0 for dense attention.
+    """
+    a = cfg.attention
+    if a.sparse.kind != "qsa":
+        return 0.0
+    n_attn = sum(k == GATED_GQA for k in cfg.execution_kinds(loop_passes))
+    if include_mtp and cfg.mtp.enabled:
+        n_attn += cfg.mtp.layers
+    return n_attn * (a.sparse.indexer_head_dim or a.head_dim) * dtype_bytes / a.sparse.compress_ratio
+
+
+def decode_kv_bytes_read(cfg: M63Config, context_tokens: int, kv_dtype_bytes: float = 2, indexer_dtype_bytes: float = 1,
+                         loop_passes: int = 1) -> float:
+    """Attention bytes one decode step reads per sequence: the attended K/V of every global layer plus, under QSA,
+    every pooled indexer key (``docs/RESEARCH_2026-12.md`` §4.3: 3 GiB dense at 128K with 4 KV heads in BF16).
+
+    The MTP layer(s) and memory read tokens are not included (the MTP layer reads the same budget when drafting).
+    Bandwidth, not capacity: QSA leaves the stored KV unchanged.
+    """
+    a = cfg.attention
+    n_attn = sum(k == GATED_GQA for k in cfg.execution_kinds(loop_passes))
+    kv = n_attn * sparse_kv_tokens_read(cfg, context_tokens) * 2 * a.kv_heads * a.head_dim * kv_dtype_bytes
+    if a.sparse.kind != "qsa":
+        return kv
+    blocks = context_tokens // a.sparse.compress_ratio
+    return kv + n_attn * blocks * (a.sparse.indexer_head_dim or a.head_dim) * indexer_dtype_bytes
+
+
 def full_attention_kv_bytes_per_token(cfg: M63Config, dtype_bytes: float = 2) -> float:
     """Matched control: every layer is GQA with the same shape (4x the hybrid's KV)."""
     a = cfg.attention
@@ -61,10 +105,13 @@ def mtp_kv_bytes_per_token(cfg: M63Config, dtype_bytes: float = 2) -> float:
 
 
 def gdn_state_bytes(cfg: M63Config, dtype_bytes: float = 2, include_conv: bool = False, loop_passes: int = 1) -> float:
-    """Recurrent (GDN and KDA) state per session (18 MiB at BF16 in the reference), per loop pass."""
+    """Recurrent (GDN and KDA) state per session (18 MiB at BF16 in the reference), per loop pass.
+
+    One ``[key_dim, value_dim]`` matrix per *value* head: ``gdn.value_heads: 32`` doubles it (36 MiB at BF16).
+    """
     n_gdn = sum(k in RECURRENT_KINDS for k in cfg.execution_kinds(loop_passes))
     g = cfg.gdn
-    b = n_gdn * g.heads * g.key_dim * g.value_dim * dtype_bytes
+    b = n_gdn * g.num_value_heads * g.key_dim * g.value_dim * dtype_bytes
     if include_conv:
         b += n_gdn * (2 * g.heads * g.key_dim + g.inner_width) * (g.conv_kernel - 1) * dtype_bytes
     return b
@@ -90,10 +137,11 @@ class SessionFootprint:
     memory: float
     mtp_kv: float = 0.0
     checkpoints: float = 0.0  # recurrent-state snapshots for prefix reuse and branches
+    indexer: float = 0.0  # QSA pooled indexer keys, MTP layers included with include_mtp (0 for dense attention)
 
     @property
     def total(self) -> float:
-        return self.kv + self.gdn + self.memory + self.mtp_kv + self.checkpoints
+        return self.kv + self.gdn + self.memory + self.mtp_kv + self.checkpoints + self.indexer
 
 
 def session_footprint(
@@ -134,6 +182,7 @@ def session_footprint(
         memory=memory_state_bytes(cfg, mem_b),
         mtp_kv=mtp_kv_bytes_per_token(cfg, kv_b) * tokens if include_mtp else 0.0,
         checkpoints=state_checkpoints * gdn_state_bytes(cfg, st_b, include_conv=True, loop_passes=loop_passes),
+        indexer=indexer_key_bytes_per_token(cfg, kv_b, loop_passes, include_mtp=include_mtp) * tokens,
     )
 
 
@@ -309,7 +358,8 @@ def training_compute(
     * MTP: each depth runs its module and the tied head on every position (weights may be shared, compute is not);
     * attention: ``6 · n_ctx · d_q`` per GQA layer per position (Kaplan et al.'s causal term, x3 for training),
       with ``n_ctx`` the stage's mean packed length — an upper bound when document masking skips blocks;
-    * recurrent: per GDN/KDA layer ``6 · H · (2·C·d_k + 3·d_k·d_v)`` (intra-chunk scores plus state reads/writes);
+    * recurrent: per GDN/KDA layer ``6 · H_v · (2·C·d_k + 3·d_k·d_v)`` (intra-chunk scores plus state reads/writes,
+      per value head: an upper bound for grouped value heads, whose raw q·k products are shared within a group);
     * encoders: the vision tower over ``patches_per_visual_position`` patches per visual position, where visual
       positions are image + video + half of synchronized-AV positions; forward-only (2x) when frozen, and for the
       first ``multimodal.encoder_freeze_positions`` positions after the curriculum first samples media (a text-only
@@ -332,7 +382,7 @@ def training_compute(
     n_rec = sum(k in RECURRENT_KINDS for k in cfg.layer_kinds()) + extra * sum(k in RECURRENT_KINDS for k in looped)
     qd = a.query_heads * a.head_dim
     attention = sum(6.0 * n_attn * ctx * qd * pos for pos, ctx, _ in rows)
-    recurrent = 6.0 * n_rec * g.heads * (2 * g.train_chunk * g.key_dim + 3 * g.key_dim * g.value_dim) * D
+    recurrent = 6.0 * n_rec * g.num_value_heads * (2 * g.train_chunk * g.key_dim + 3 * g.key_dim * g.value_dim) * D
     encoders = 0.0
     if cfg.multimodal.enabled:
         vision = sum(_numel(shape) for name, shape in m.tensors.items() if name.startswith("multimodal.vision."))

@@ -169,22 +169,24 @@ def analytic_backbone(cfg: M63Config) -> dict[str, int]:
     n_kda = sum(k == KDA for k in kinds)
     n_gqa = L - n_gdn - n_kda
     expert = 3 * d * moe.expert_hidden
+    hv = g.num_value_heads  # grouped value heads: v, decay, beta, gate and state per value head
     gdn = (2 * d * g.heads * g.key_dim + d * g.inner_width  # q, k, v
-           + 2 * d * g.heads  # a, b
+           + 2 * d * hv  # a, b
            + (d * g.inner_width if g.output_gate else 0)  # output gate
            + g.inner_width * d  # o
            + (2 * g.heads * g.key_dim + g.inner_width) * g.conv_kernel  # short convs
-           + 2 * g.heads + g.value_dim)  # A_log, dt_bias, output norm
+           + 2 * hv + g.value_dim)  # A_log, dt_bias, output norm
     rank = g.kda_low_rank or g.key_dim
     kda = (2 * d * g.heads * g.key_dim + d * g.inner_width  # q, k, v
-           + d * rank + rank * g.heads * g.key_dim  # channel-wise forget gate (low rank)
-           + d * g.heads  # beta
+           + d * rank + rank * hv * g.key_dim  # channel-wise forget gate (low rank), per value head
+           + d * hv  # beta
            + ((d + g.inner_width) * rank if g.output_gate else 0)  # low-rank sigmoid output gate
            + g.inner_width * d  # o
            + (2 * g.heads * g.key_dim + g.inner_width) * g.conv_kernel  # short convs
-           + g.heads + g.heads * g.key_dim + g.value_dim)  # A_log, per-channel dt_bias, output norm
+           + hv + hv * g.key_dim + g.value_dim)  # A_log, per-channel dt_bias, output norm
     qd, kvd = a.query_heads * a.head_dim, a.kv_heads * a.head_dim
     gqa = d * qd + 2 * d * kvd + qd * d + (d * qd if a.output_gate else 0) + (2 * a.head_dim if a.qk_norm else 0)
+    gqa += indexer_parameters(cfg)
     return {
         "routed_experts": L * moe.routed_experts * expert,
         "shared_experts": L * moe.shared_experts * expert,
@@ -194,3 +196,14 @@ def analytic_backbone(cfg: M63Config) -> dict[str, int]:
         "embedding": cfg.model.vocab_size * d * (1 if cfg.model.tie_embeddings else 2),
         "routers": L * moe.routed_experts * d,
     }
+
+
+def indexer_parameters(cfg: M63Config) -> int:
+    """Parameters of one QSA indexer (0 for dense attention): MQA queries, the shared key, head weights, QK norms."""
+    a = cfg.attention
+    sp = a.sparse
+    if sp.kind != "qsa":
+        return 0
+    di = sp.indexer_head_dim or a.head_dim
+    d = cfg.model.hidden_size
+    return d * sp.indexer_heads * di + d * di + d * sp.indexer_heads + (2 * di if a.qk_norm else 0)

@@ -32,18 +32,28 @@ class KVLayerState:
     v: torch.Tensor  # [B, Hkv, L, D]
     pos: torch.Tensor  # [B, L] stream positions
     seg: torch.Tensor  # [B, L] segment IDs
+    # QSA sparse attention only: per-token indexer keys [B, L, Di] (post-norm, post-RoPE). The reference pools them
+    # into blocks on the fly; a serving cache keeps one pooled key per complete block (runtime.capacity counts that).
+    ik: Optional[torch.Tensor] = None
 
     def clone(self) -> "KVLayerState":
-        return KVLayerState(self.k.clone(), self.v.clone(), self.pos.clone(), self.seg.clone())
+        return KVLayerState(self.k.clone(), self.v.clone(), self.pos.clone(), self.seg.clone(),
+                            None if self.ik is None else self.ik.clone())
 
-    def append(self, k: torch.Tensor, v: torch.Tensor, pos: torch.Tensor, seg: torch.Tensor) -> "KVLayerState":
+    def append(self, k: torch.Tensor, v: torch.Tensor, pos: torch.Tensor, seg: torch.Tensor,
+               ik: Optional[torch.Tensor] = None) -> "KVLayerState":
         return KVLayerState(
             torch.cat([self.k, k], dim=2), torch.cat([self.v, v], dim=2),
             torch.cat([self.pos, pos], dim=1), torch.cat([self.seg, seg], dim=1),
+            None if self.ik is None else torch.cat([self.ik, ik], dim=1),
         )
 
     def nbytes(self) -> int:
+        """K and V bytes (the indexer keys are reported separately by :meth:`indexer_nbytes`)."""
         return self.k.numel() * self.k.element_size() + self.v.numel() * self.v.element_size()
+
+    def indexer_nbytes(self) -> int:
+        return 0 if self.ik is None else self.ik.numel() * self.ik.element_size()
 
 
 LayerState = Union[GDNLayerState, KVLayerState, None]
@@ -79,11 +89,16 @@ class HybridCache:
             if isinstance(s, GDNLayerState):
                 self.layers[i] = GDNLayerState(s.conv.detach(), s.recurrent.detach())
             elif isinstance(s, KVLayerState):
-                self.layers[i] = KVLayerState(s.k.detach(), s.v.detach(), s.pos, s.seg)
+                self.layers[i] = KVLayerState(s.k.detach(), s.v.detach(), s.pos, s.seg,
+                                              None if s.ik is None else s.ik.detach())
         return self
 
     def kv_bytes(self) -> int:
         return sum(s.nbytes() for s in self.layers if isinstance(s, KVLayerState))
+
+    def indexer_bytes(self) -> int:
+        """QSA per-token indexer keys held by the reference cache (0 for dense attention)."""
+        return sum(s.indexer_nbytes() for s in self.layers if isinstance(s, KVLayerState))
 
     def recurrent_bytes(self) -> int:
         return sum(s.nbytes() for s in self.layers if isinstance(s, GDNLayerState))

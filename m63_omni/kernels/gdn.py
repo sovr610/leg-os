@@ -10,6 +10,12 @@ with ``alpha_t = exp(g_t)``, ``g_t <= 0``. A document reset at position ``t``
 (``reset[b, t] = True``) zeroes the state *before* token ``t`` is processed,
 which is exactly ``alpha_t = 0``.
 
+Grouped value heads (Qwen3.5 "GVA", ``gdn.value_heads``): ``v``, ``g`` and
+``beta`` may carry ``Hv = G * H`` heads while ``q``/``k`` carry ``H``; value head
+``j`` reads key head ``j // G`` (``repeat_interleave``), and every value head
+keeps its own ``[d_k, d_v]`` state. ``d_v`` may differ from ``d_k``. Every
+kernel here accepts both forms (:func:`expand_key_heads`).
+
 * :func:`gdn_recurrent_reference` is the numerical reference (token loop, FP32).
   It is also the decode path.
 * :func:`gdn_chunked` is the chunkwise-parallel training/prefill form. Within a
@@ -39,13 +45,24 @@ import torch.nn.functional as F
 from .precision import acc_dtype
 
 
+def expand_key_heads(q: torch.Tensor, k: torch.Tensor, value_heads: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Grouped value heads: repeat ``q``/``k`` ``[B, T, H, Dk]`` so value head ``j`` reads key head ``j // G``."""
+    H = q.shape[2]
+    if value_heads == H:
+        return q, k
+    if value_heads % H:
+        raise ValueError(f"value heads ({value_heads}) must be a multiple of key heads ({H})")
+    G = value_heads // H
+    return q.repeat_interleave(G, dim=2), k.repeat_interleave(G, dim=2)
+
+
 def _check(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor, beta: torch.Tensor) -> None:
     if q.shape != k.shape:
         raise ValueError("q and k must have the same shape [B, T, H, Dk]")
-    if v.shape[:3] != q.shape[:3]:
-        raise ValueError("v must be [B, T, H, Dv]")
-    if g.shape != q.shape[:3] or beta.shape != q.shape[:3]:
-        raise ValueError("g and beta must be [B, T, H]")
+    if v.shape[:2] != q.shape[:2] or v.dim() != 4 or v.shape[2] % q.shape[2]:
+        raise ValueError("v must be [B, T, Hv, Dv] with Hv a multiple of the key heads H")
+    if g.shape != v.shape[:3] or beta.shape != v.shape[:3]:
+        raise ValueError("g and beta must be [B, T, Hv] (one decay and beta per value head)")
 
 
 def gdn_recurrent_reference(
@@ -59,8 +76,9 @@ def gdn_recurrent_reference(
     initial_state: Optional[torch.Tensor] = None,
     reset: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Token-by-token GDN in FP32. Returns ``(o [B,T,H,Dv], final_state [B,H,Dk,Dv] fp32)``."""
+    """Token-by-token GDN in FP32. Returns ``(o [B,T,Hv,Dv], final_state [B,Hv,Dk,Dv] fp32)``."""
     _check(q, k, v, g, beta)
+    q, k = expand_key_heads(q, k, v.shape[2])
     B, T, H, Dk = q.shape
     Dv = v.shape[-1]
     scale = Dk**-0.5 if scale is None else scale
@@ -114,6 +132,7 @@ def gdn_chunked(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunkwise-parallel GDN. Same signature/semantics as the recurrent reference."""
     _check(q, k, v, g, beta)
+    q, k = expand_key_heads(q, k, v.shape[2])
     B, T, H, Dk = q.shape
     Dv = v.shape[-1]
     scale = Dk**-0.5 if scale is None else scale
