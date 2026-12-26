@@ -23,6 +23,21 @@ multimodal:
   timestamp_mode: text  # "<|av_chunk|> 12": readable by the recurrent layers, which see no RoPE or time embedding
   av_chunk_ms: 2000  # 2-second AV windows
   audio_attention: causal  # 2 s is half a 4-s audio chunk: token-causal attention keeps windows causal
+  # docs/RESEARCH_2026-12.md §6 (Track E F7, F8, F11); separate variants: video_tubelets, frame_group_timestamps,
+  # encoder_freeze. The AuT audio init stays an ablation arm (configs/aut_audio.yaml, tournament aut_audio_init).
+  temporal_patch_size: 2  # Conv3d tubelets of 2 frames: -47% video positions at -0.1 to -0.2 points (Nemotron 3 Nano Omni);
+  # they halve video at >= 1 fps (high detail, media.inspect zooms) but save nothing at 0.5 fps in 2-s windows
+  timestamp_format: decimal_s  # "734.2s": one decimal (TimeLens, Qwen3.5-Omni)
+  timestamp_every: frame_group  # a stamp per frame group, not only per 2-s window
+  audio_timestamp_interval_ms: [10000, 30000]  # audio-only assets: stamps at random 10-30 s gaps (Qwen3.5-Omni)
+  encoder_freeze_positions: 50000000000  # ViT frozen for the first 50B media positions (~1.4% of Stage A) while the
+  # projectors warm up. Counted from the first media position: behind the default 0.35T text-only warm-up that is
+  # 0.35T-0.40T, and from step 0 if the curriculum drops the warm-up (pass Trainer(media_start_positions=...)).
+  # The freeze assumes the PE-L/14 vision weights are loaded; the repository has no PE loader yet.
+  encoder_lr_mult: 0.15  # then 0.1-0.2x the backbone LR
+  encoder_layer_decay: 0.9  # with layer-wise decay (starting point; ablate)
+  encoder_schedule_audio: auto  # audio_init: none trains the audio tower from scratch: no freeze or LR scaling for it
+  audio_encoder_freeze_from_positions: 4250000000000  # audio encoder frozen again in Stages C-D (Nemotron 3 Nano Omni)
 training:
   decay_shape: minus_sqrt  # Nemotron 3 Super: WSD with a minus-sqrt decay over the final 20% (§5); cosine is the control
   decay_fraction: 0.2

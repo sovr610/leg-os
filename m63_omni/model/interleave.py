@@ -27,19 +27,37 @@ so they must not inherit the user's authority unless the caller grants it
 explicitly (pass ``trust=Trust.USER`` for media the user vouches for, e.g. a brief).
 Text parts default to ``Trust.USER`` (the typed request); label transcripts,
 OCR and tool output explicitly.
+
+December 2026 timestamp options (``docs/RESEARCH_2026-12.md`` §6, Track E F8), text mode only:
+
+* ``timestamp_format: decimal_s`` writes one-decimal seconds (``734.2s``, floored so a stamp never
+  names a time after the content it precedes);
+* ``timestamp_every: frame_group`` also stamps every frame group (each frame, or each tubelet with
+  ``temporal_patch_size`` > 1) inside a window, skipping a stamp whose text equals the one just written;
+* ``audio_timestamp_interval_ms: [lo, hi]`` stamps audio-only parts at random gaps of ``lo..hi`` ms
+  (Qwen3.5-Omni) instead of every window; ``<|av_chunk|>`` boundaries stay. The gaps come from an RNG
+  seeded by the asset ID and start, so the sequence is reproducible and a longer recording never moves an
+  earlier stamp (earlier windows stay invariant to later media).
+
+``AVPart.start_ms`` places a part on the asset's own clock (windows start at ``start_ms``): the
+``media.inspect`` zoom tool re-encodes a sub-span at a higher rate and :func:`inspection_part` builds
+that part from the tool's ``encode`` request.
 """
 
 from __future__ import annotations
 
+import hashlib
 import math
+import random
 from dataclasses import dataclass, field
-from typing import Callable, Optional, Sequence, Union
+from typing import Any, Callable, Mapping, Optional, Sequence, Union
 
 import torch
 
 from ..common import Modality, Trust, content_hash
 from ..data.media import timestamp_text
 from ..data.tokenizer import TRUST_TOKENS, UNTRUSTED_CLOSE_TOKEN
+from .encoders import audio_high_fidelity
 from .m63 import M63Omni
 
 NO_TIME = -1
@@ -69,6 +87,7 @@ class AVPart:
     window_ms: Optional[int] = None  # default: multimodal.av_chunk_ms, else the audio encoder's chunk (4 s)
     high_fidelity_audio: bool = False
     trust: Trust = Trust.UNTRUSTED  # media carries third-party content; grant USER explicitly
+    start_ms: int = 0  # the part's first instant on the asset clock; audio starts here, frame times are absolute
 
 
 Part = Union[TextPart, ImagePart, AVPart]
@@ -198,20 +217,38 @@ def build_sequence(model: M63Omni, parts: Sequence[Part], *, text_encoder: Optio
     )
 
 
+def _stamp(b: _Builder, part: AVPart, ms: int, fmt: str) -> str:
+    """Write a text timestamp for ``ms`` (TEXT positions carrying the time) and return its text."""
+    text = timestamp_text(ms, fmt)
+    for t in (b.text_encoder(text) if b.text_encoder is not None else text.encode("ascii")):
+        b.token(int(t), part.trust, asset=part.asset_id, ts=ms)
+    return text
+
+
+def _audio_stamp_rng(part: AVPart) -> random.Random:
+    """Seeded by the asset and its start only (not its length), so more audio never moves an earlier stamp."""
+    seed = int.from_bytes(hashlib.sha256(f"{part.asset_id}:{part.start_ms}".encode()).digest()[:8], "big")
+    return random.Random(seed)
+
+
 def _add_av(b: _Builder, mm, part: AVPart) -> list[torch.Tensor]:
     cfg = mm.cfg
     has_v, has_a = part.frames is not None, part.audio is not None
     if not (has_v or has_a):
         raise ValueError(f"AV asset {part.asset_id} has neither frames nor audio")
+    start = int(part.start_ms)
+    if start < 0:
+        raise ValueError("start_ms must be >= 0")
     a_rate = mm.audio.tokens_per_second(part.high_fidelity_audio)
-    chunk_ms = cfg.audio_chunk_tokens * (2 if part.high_fidelity_audio else 1) / a_rate * 1000.0
+    chunk_ms = cfg.audio_chunk_tokens * (2 if audio_high_fidelity(cfg, part.high_fidelity_audio) else 1) / a_rate * 1000.0
     window = part.window_ms or cfg.av_chunk_ms or int(round(chunk_ms))
     ratio = window / chunk_ms
     if has_a and cfg.audio_attention == "chunk" and (abs(ratio - round(ratio)) > 1e-6 or round(ratio) < 1):
         raise ValueError("AV window must be a multiple of the audio encoder chunk so windows stay causal "
                          "(or set multimodal.audio_attention: causal)")
-    dur = 0.0
-    vfeats = afeats = None
+    end = float(start)
+    vfeats = None
+    group_times: list[float] = []
     ctc: list[torch.Tensor] = []
     if has_v:
         if part.frame_times_ms is None or len(part.frame_times_ms) != len(part.frames):
@@ -219,30 +256,47 @@ def _add_av(b: _Builder, mm, part: AVPart) -> list[torch.Tensor]:
         times = part.frame_times_ms.float()
         if bool((times[1:] < times[:-1]).any()):
             raise ValueError("frame timestamps must be non-decreasing")
-        vfeats = mm.encode_video(part.frames, times, part.tokens_per_frame, window)
-        dur = max(dur, float(times.max()) + 1.0)
+        vfeats, groups = mm.encode_video_groups(part.frames, times, part.tokens_per_frame, window, start)
+        group_times = [float(part.frame_times_ms[g[0]]) for g in groups]
+        end = max(end, float(times.max()) + 1.0)
     if has_a:
         afeats, actc, a_end = mm.encode_audio(part.audio, part.high_fidelity_audio)
         afeats = afeats[0]
+        a_end = a_end + start
         ctc.append(actc[0])
-        dur = max(dur, part.audio.shape[-1] / cfg.audio_sample_rate * 1000.0)
+        end = max(end, start + part.audio.shape[-1] / cfg.audio_sample_rate * 1000.0)
     open_tok, close_tok = ("<|video|>", "<|/video|>") if has_v else ("<|audio|>", "<|/audio|>")
     b.token(open_tok, part.trust, asset=part.asset_id)
-    n_windows = max(1, math.ceil(dur / window))
+    n_windows = max(1, math.ceil((end - start) / window))
+    text_mode, fmt = cfg.timestamp_mode == "text", cfg.timestamp_format
+    per_group = text_mode and cfg.timestamp_every == "frame_group"
+    sparse = text_mode and not has_v and bool(cfg.audio_timestamp_interval_ms)
+    rng = _audio_stamp_rng(part) if sparse else None
+    next_due = start
+    gi = 0
     for w in range(n_windows):
-        lo, hi = w * window, (w + 1) * window
+        lo, hi = start + w * window, start + (w + 1) * window
         b.token("<|av_chunk|>", part.trust, asset=part.asset_id, ts=lo)
-        if cfg.timestamp_mode == "text":
-            text = timestamp_text(lo)
-            for t in (b.text_encoder(text) if b.text_encoder is not None else text.encode("ascii")):
-                b.token(int(t), part.trust, asset=part.asset_id, ts=lo)
+        last_text = None
+        if text_mode:
+            if rng is None or lo >= next_due:
+                last_text = _stamp(b, part, lo, fmt)
+                if rng is not None:
+                    gap_lo, gap_hi = cfg.audio_timestamp_interval_ms
+                    next_due = lo + rng.randint(gap_lo, gap_hi)
         else:
             b.token("<|ts|>", part.trust, asset=part.asset_id, ts=lo,
                     extra=mm.time_embedding(torch.tensor([float(lo)], device=b.model.embed.weight.device))[0])
         if has_v:
-            sel = ((part.frame_times_ms >= lo) & (part.frame_times_ms < hi)).nonzero().squeeze(-1)
-            for f in sel.tolist():
-                b.media(vfeats[f], Modality.VIDEO, part.trust, part.asset_id, int(part.frame_times_ms[f]))
+            while gi < len(group_times) and group_times[gi] < hi:
+                if group_times[gi] >= lo:  # a frame before the part's start is never emitted (as before)
+                    t = int(group_times[gi])
+                    if per_group:
+                        text = timestamp_text(t, fmt)
+                        if text != last_text:
+                            last_text = _stamp(b, part, t, fmt)
+                    b.media(vfeats[gi], Modality.VIDEO, part.trust, part.asset_id, t)
+                gi += 1
         if has_a:  # by end time: a token depends on audio up to its end, never beyond
             sel = ((a_end > lo) & (a_end <= hi)).nonzero().squeeze(-1)
             if sel.numel():
@@ -250,7 +304,47 @@ def _add_av(b: _Builder, mm, part: AVPart) -> list[torch.Tensor]:
     b.token(close_tok, part.trust, asset=part.asset_id)
     meta = {"frames": None if not has_v else part.frame_times_ms.tolist(), "audio_len": None if not has_a else int(part.audio.shape[-1]),
             "tpf": part.tokens_per_frame, "window": window, "hifi": part.high_fidelity_audio}
+    if start:
+        meta["start_ms"] = start
     digest = [content_hash(part.frames.detach().cpu().numpy().tobytes()) if has_v else None,
               content_hash(part.audio.detach().cpu().numpy().tobytes()) if has_a else None]
     b.hash_parts.append(["av", part.asset_id, digest, meta, part.trust.value])
     return ctc
+
+
+def inspection_part(encode: Mapping[str, Any], frames: Optional[torch.Tensor], audio: Optional[torch.Tensor], *,
+                    sample_rate: int, trust: Trust = Trust.UNTRUSTED, window_ms: Optional[int] = None) -> AVPart:
+    """An :class:`AVPart` for a ``media.inspect`` re-encode request (the tool result's ``encode`` object).
+
+    ``frames`` must be the decoded frames at exactly ``encode["frame_times_ms"]`` ([F, 3, H, W]) and ``audio``
+    the samples of ``[t0_ms, t1_ms)`` at ``sample_rate``; either may be ``None`` when the request asks for no
+    frames or the asset has no audio. The part starts at ``t0_ms`` on the asset clock, so its text timestamps
+    and window grid name absolute asset times. Inspected media stays untrusted unless the caller says otherwise.
+    """
+    t0, t1 = int(encode["t0_ms"]), int(encode["t1_ms"])
+    if not 0 <= t0 < t1:
+        raise ValueError("inspection window must satisfy 0 <= t0_ms < t1_ms")
+    times = [int(t) for t in encode.get("frame_times_ms", [])]
+    if any(not t0 <= t < t1 for t in times) or times != sorted(times):
+        raise ValueError("frame_times_ms must be sorted and inside [t0_ms, t1_ms)")
+    if frames is not None:
+        if frames.dim() != 4 or frames.shape[0] != len(times):
+            raise ValueError(f"expected frames [{len(times)}, 3, H, W] for the requested frame times, got {tuple(frames.shape)}")
+    elif times:
+        raise ValueError("the request names frame times but no frames were given")
+    if audio is not None:
+        want = round((t1 - t0) * sample_rate / 1000)
+        if audio.dim() != 1 or abs(int(audio.shape[0]) - want) > 1:
+            raise ValueError(f"expected {want} audio samples for [t0_ms, t1_ms) at {sample_rate} Hz, got {tuple(audio.shape)}")
+    has_v = frames is not None and len(times) > 0
+    return AVPart(
+        str(encode["asset_id"]),
+        frames=frames if has_v else None,
+        frame_times_ms=torch.tensor(times, dtype=torch.long) if has_v else None,
+        audio=audio,
+        tokens_per_frame=int(encode["tokens_per_frame"]),
+        window_ms=window_ms,
+        high_fidelity_audio=bool(encode.get("high_fidelity_audio", False)),
+        trust=trust,
+        start_ms=t0,
+    )

@@ -17,12 +17,31 @@
 
 "Native" means these encoders are trained jointly with the backbone from the
 first full run (§5); it does not mean encoder-free.
+
+December 2026 options (``docs/RESEARCH_2026-12.md`` §6, all off by default):
+
+* ``temporal_patch_size: T > 1`` turns the patch embed into a Conv3d over
+  ``T x p x p`` tubelets (Qwen3-VL / Nemotron 3 Nano Omni use T = 2). Video
+  frames are grouped ``T`` at a time *within* each AV window (a short final
+  group repeats its last frame), so a window still never depends on later
+  frames; an image is repeated ``T`` times. A 2-D patch-embed checkpoint loads
+  into the Conv3d by repeating it over time divided by ``T``
+  (:func:`inflate_patch_embed`), which leaves image features unchanged.
+* ``audio_frontend: conv2d`` replaces the Conv1d stack with the AuT front end of
+  Qwen3-ASR (three stride-2 Conv2d over mel x time, GELU, then a bias-free
+  linear ``conv_out``): 8x downsampling, 12.5 tokens/s. With
+  ``audio_downsample: 16`` a learned causal stride-2 pool gives the default
+  6.25 tokens/s and ``high_fidelity`` skips it (12.5 tokens/s, the AuT rate);
+  with ``audio_downsample: 8`` the native rate already is the AuT rate and
+  ``high_fidelity`` changes nothing (:func:`audio_token_rate`).
+  The time axis is padded on the left only, so tokens stay causal.
+  :mod:`.aut_init` maps an AuT state dict onto this layout.
 """
 
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import Optional, Sequence
 
 import torch
 import torch.nn as nn
@@ -80,20 +99,75 @@ class CrossAttnLayer(nn.Module):
         return x + self.fc2(F.gelu(self.fc1(self.ln2(x))))
 
 
+def inflate_patch_embed(weight: torch.Tensor, temporal_patch_size: int) -> torch.Tensor:
+    """A 2-D patch-embed weight ``[W, 3, p, p]`` as a tubelet weight ``[W, 3, T, p, p]`` (repeat over time / T).
+
+    A tubelet of ``T`` identical frames then embeds exactly like the 2-D patch (Qwen convention), so image
+    features of a pretrained tower are unchanged by the inflation.
+    """
+    if weight.dim() != 4:
+        raise ValueError(f"expected a 2-D patch-embed weight [W, C, p, p], got shape {tuple(weight.shape)}")
+    T = int(temporal_patch_size)
+    return weight.unsqueeze(2).repeat(1, 1, T, 1, 1) / T
+
+
+def tubelet_groups(frame_times_ms: Sequence[float], window_ms: int, temporal_patch_size: int,
+                   start_ms: int = 0) -> list[list[int]]:
+    """Frame indices fused into each tubelet: ``T`` consecutive frames of the same AV window.
+
+    Windows are ``[start_ms + k * window_ms, start_ms + (k + 1) * window_ms)``. A window's last group is
+    padded by repeating its last frame, so a tubelet never mixes frames of two windows (causality), and
+    ``temporal_patch_size == 1`` gives one group per frame.
+    """
+    T = int(temporal_patch_size)
+    groups: list[list[int]] = []
+    current: list[int] = []
+    current_window = None
+    for i, t in enumerate(frame_times_ms):
+        w = math.floor((float(t) - start_ms) / window_ms)
+        if current and (w != current_window or len(current) == T):
+            groups.append(current + [current[-1]] * (T - len(current)))
+            current = []
+        current.append(i)
+        current_window = w
+    if current:
+        groups.append(current + [current[-1]] * (T - len(current)))
+    return groups
+
+
 class VisionEncoder(nn.Module):
     def __init__(self, cfg: MultimodalConfig) -> None:
         super().__init__()
         W, p, G = cfg.vision_width, cfg.patch_size, cfg.max_patch_grid
         self.patch, self.grid = p, G
-        self.patch_embed = nn.Conv2d(3, W, kernel_size=p, stride=p)
+        self.temporal_patch = cfg.temporal_patch_size
+        if self.temporal_patch > 1:  # tubelets: one Conv3d over T frames x p x p pixels
+            self.patch_embed = nn.Conv3d(3, W, kernel_size=(self.temporal_patch, p, p), stride=(self.temporal_patch, p, p))
+        else:
+            self.patch_embed = nn.Conv2d(3, W, kernel_size=p, stride=p)
         self.row_pos = nn.Parameter(torch.zeros(G, W))
         self.col_pos = nn.Parameter(torch.zeros(G, W))
         self.layers = nn.ModuleList([EncoderLayer(W, cfg.vision_heads, cfg.vision_mlp_ratio) for _ in range(cfg.vision_layers)])
         self.ln_post = nn.LayerNorm(W)
 
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):  # type: ignore[override]
+        key = prefix + "patch_embed.weight"
+        if self.temporal_patch > 1 and key in state_dict and state_dict[key].dim() == 4:
+            state_dict[key] = inflate_patch_embed(state_dict[key], self.temporal_patch)  # 2-D checkpoint -> tubelets
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
     def forward(self, images: torch.Tensor) -> torch.Tensor:
-        """images: [N, 3, H, W] with H, W multiples of the patch size -> [N, h*w, width]."""
-        N, _, H, Wd = images.shape
+        """images: [N, 3, H, W] (an image or frame), or [N, T, 3, H, W] tubelets when ``temporal_patch_size`` is T > 1.
+
+        H, W must be multiples of the patch size -> [N, h*w, width]. With tubelets a 4-D input is repeated T times.
+        """
+        if images.dim() == 5:
+            if images.shape[1] != self.temporal_patch or self.temporal_patch == 1:
+                raise ValueError(f"tubelet input needs {self.temporal_patch} frames per group (temporal_patch_size)")
+            images = images.transpose(1, 2)  # [N, 3, T, H, W]
+        elif self.temporal_patch > 1:
+            images = images.unsqueeze(2).expand(-1, -1, self.temporal_patch, -1, -1)
+        H, Wd = images.shape[-2], images.shape[-1]
         if H % self.patch or Wd % self.patch:
             raise ValueError(f"image size {H}x{Wd} not a multiple of patch {self.patch}")
         h, w = H // self.patch, Wd // self.patch
@@ -131,13 +205,13 @@ class TemporalAggregator(nn.Module):
         self.time_proj = nn.Linear(TIME_FEATURES, W, bias=False)
         self.layers = nn.ModuleList([EncoderLayer(W, cfg.vision_heads, cfg.vision_mlp_ratio) for _ in range(cfg.temporal_layers)])
 
-    def forward(self, frame_tokens: torch.Tensor, frame_times_ms: torch.Tensor, window_ms: int) -> torch.Tensor:
-        """frame_tokens: [F, n, W]; frames are grouped into AV windows; attention is
-        frame-causal inside a window and never crosses windows."""
+    def forward(self, frame_tokens: torch.Tensor, frame_times_ms: torch.Tensor, window_ms: int, start_ms: int = 0) -> torch.Tensor:
+        """frame_tokens: [F, n, W]; frames are grouped into AV windows ``[start_ms + k*window_ms, ...)``;
+        attention is frame-causal inside a window and never crosses windows."""
         Fn, n, W = frame_tokens.shape
         x = frame_tokens + self.time_proj(sinusoidal_features(frame_times_ms / 1000.0, TIME_FEATURES)).unsqueeze(1)
         out = torch.empty_like(x)
-        window = torch.div(frame_times_ms, window_ms, rounding_mode="floor").long()
+        window = torch.div(frame_times_ms - start_ms, window_ms, rounding_mode="floor").long()
         for w in torch.unique(window).tolist():
             sel = (window == w).nonzero().squeeze(-1)
             xs = x[sel].reshape(1, -1, W)  # [1, f*n, W]
@@ -191,26 +265,87 @@ def _mel_filterbank(sr: int, n_fft: int, n_mels: int) -> torch.Tensor:
     return fb
 
 
+class AuTFrontend(nn.Module):
+    """Qwen3-ASR AuT front end, causal in time: three stride-2 Conv2d (mel x time, GELU) and ``conv_out``.
+
+    Parameter names and shapes follow the AuT checkpoint (``conv2d1..3``, ``conv_out``); the flattening
+    order (channels outer, mel inner) is AuT's. AuT pads time symmetrically; here time is padded on the left
+    only, so output frame ``i`` sees mel frames ``<= 8 i`` (a re-alignment phase absorbs the shift).
+    """
+
+    STRIDE = 8
+
+    def __init__(self, n_mels: int, channels: int, width: int) -> None:
+        super().__init__()
+        self.conv2d1 = nn.Conv2d(1, channels, kernel_size=3, stride=2)
+        self.conv2d2 = nn.Conv2d(channels, channels, kernel_size=3, stride=2)
+        self.conv2d3 = nn.Conv2d(channels, channels, kernel_size=3, stride=2)
+        f = n_mels
+        for _ in range(3):
+            f = (f + 1) // 2  # kernel 3, stride 2, one bin of padding on each side of the mel axis
+        self.mel_out = f
+        self.conv_out = nn.Linear(channels * f, width, bias=False)
+
+    def forward(self, mel: torch.Tensor) -> torch.Tensor:
+        """mel: [B, n_mels, frames] -> [B, frames // 8, width] (complete tokens only)."""
+        complete = mel.shape[-1] // self.STRIDE
+        x = mel.unsqueeze(1)
+        for conv in (self.conv2d1, self.conv2d2, self.conv2d3):
+            x = F.gelu(conv(F.pad(x, (2, 0, 1, 1))))  # time: left pad 2 (causal); mel: 1 bin each side
+        x = x[..., :complete]  # [B, C, F', L]
+        B, C, Fm, L = x.shape
+        return self.conv_out(x.permute(0, 3, 1, 2).reshape(B, L, C * Fm))
+
+
+def audio_high_fidelity(cfg: MultimodalConfig, high_fidelity: bool) -> bool:
+    """Whether high-fidelity audio doubles the token rate for ``cfg``: the Conv1d stack skips its last stride-2
+    stage and the AuT front end skips its 2x pool; an AuT front end without the pool (``audio_downsample: 8``)
+    already runs at the 12.5 Hz AuT rate, so there high fidelity is a no-op."""
+    return bool(high_fidelity) and not (cfg.audio_frontend == "conv2d" and cfg.audio_downsample == 8)
+
+
+def audio_token_rate(cfg: MultimodalConfig, high_fidelity: bool = False) -> float:
+    """Audio tokens per second the encoder emits for ``cfg`` (no model needed: planners and tools use it)."""
+    rate = 1000.0 / cfg.hop_ms / cfg.audio_downsample
+    return rate * (2 if audio_high_fidelity(cfg, high_fidelity) else 1)
+
+
 class AudioEncoder(nn.Module):
     def __init__(self, cfg: MultimodalConfig) -> None:
         super().__init__()
         W = cfg.audio_width
         self.cfg = cfg
         self.mel = MelFrontend(cfg.audio_sample_rate, cfg.mel_bins, cfg.window_ms, cfg.hop_ms)
-        n_down = int(math.log2(cfg.audio_downsample))
-        self.convs = nn.ModuleList([nn.Conv1d(cfg.mel_bins if i == 0 else W, W, kernel_size=3, stride=2) for i in range(n_down)])
+        if cfg.audio_frontend == "conv2d":  # AuT front end (8x) + an optional learned 2x pool to 6.25 Hz
+            self.frontend = AuTFrontend(cfg.mel_bins, cfg.audio_frontend_channels, W)
+            self.convs = nn.ModuleList()
+            self.pool = nn.Conv1d(W, W, kernel_size=3, stride=2) if cfg.audio_downsample == 16 else None
+        else:
+            n_down = int(math.log2(cfg.audio_downsample))
+            self.convs = nn.ModuleList([nn.Conv1d(cfg.mel_bins if i == 0 else W, W, kernel_size=3, stride=2) for i in range(n_down)])
         self.layers = nn.ModuleList([EncoderLayer(W, cfg.audio_heads, cfg.audio_mlp_ratio) for _ in range(cfg.audio_layers)])
         self.ln_post = nn.LayerNorm(W)
         self.ctc_head = nn.Linear(W, cfg.ctc_vocab)
 
+    def _frontend_2d(self, mel: torch.Tensor, high_fidelity: bool) -> torch.Tensor:
+        x = self.frontend(mel)  # [B, L8, W] at 12.5 Hz
+        if self.pool is None or high_fidelity:  # without the pool the native rate already is the 12.5 Hz AuT rate
+            return x
+        complete = mel.shape[-1] // (2 * AuTFrontend.STRIDE)
+        return F.gelu(self.pool(F.pad(x.transpose(1, 2), (2, 0))))[..., :complete].transpose(1, 2)
+
     def forward(self, wave: torch.Tensor, high_fidelity: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
         """wave: [B, S] at the configured sample rate -> (features [B, L, W], ctc_logits [B, L, V])."""
+        high_fidelity = audio_high_fidelity(self.cfg, high_fidelity)
         x = self.mel(wave)
-        convs = self.convs[:-1] if high_fidelity else self.convs
-        complete = x.shape[-1] // (2 ** len(convs))  # emit only tokens whose full frame span exists
-        for conv in convs:
-            x = F.gelu(conv(F.pad(x, (2, 0))))  # causal: left padding only
-        x = x[..., :complete].transpose(1, 2)
+        if self.cfg.audio_frontend == "conv2d":
+            x = self._frontend_2d(x, high_fidelity)
+        else:
+            convs = self.convs[:-1] if high_fidelity else self.convs
+            complete = x.shape[-1] // (2 ** len(convs))  # emit only tokens whose full frame span exists
+            for conv in convs:
+                x = F.gelu(conv(F.pad(x, (2, 0))))  # causal: left padding only
+            x = x[..., :complete].transpose(1, 2)
         L = x.shape[1]
         x = x + sinusoidal_features(torch.arange(L, device=x.device).float(), x.shape[-1]).to(x.dtype)
         chunk = self.cfg.audio_chunk_tokens * (2 if high_fidelity else 1)
@@ -227,8 +362,7 @@ class AudioEncoder(nn.Module):
         return x, self.ctc_head(x)
 
     def tokens_per_second(self, high_fidelity: bool = False) -> float:
-        rate = 1000.0 / self.cfg.hop_ms / self.cfg.audio_downsample
-        return rate * (2 if high_fidelity else 1)
+        return audio_token_rate(self.cfg, high_fidelity)
 
 
 class MultimodalFrontEnd(nn.Module):
@@ -248,7 +382,7 @@ class MultimodalFrontEnd(nn.Module):
 
     def reset_parameters(self, std: float) -> None:
         for m in self.modules():
-            if isinstance(m, (nn.Linear, nn.Conv1d, nn.Conv2d)):
+            if isinstance(m, (nn.Linear, nn.Conv1d, nn.Conv2d, nn.Conv3d)):
                 nn.init.trunc_normal_(m.weight, std=std, a=-3 * std, b=3 * std)
                 if m.bias is not None:
                     nn.init.zeros_(m.bias)
@@ -264,9 +398,32 @@ class MultimodalFrontEnd(nn.Module):
         return self.vision_proj(self.resampler(self.vision(images), n_tokens))
 
     def encode_video(self, frames: torch.Tensor, frame_times_ms: torch.Tensor, tokens_per_frame: int, window_ms: int) -> torch.Tensor:
-        """[F, 3, H, W] -> [F, tokens_per_frame, d_model] (frame-causal within AV windows)."""
+        """[F, 3, H, W] -> [F, tokens_per_frame, d_model] (frame-causal within AV windows; per-frame patches)."""
+        if self.cfg.temporal_patch_size > 1:
+            raise ValueError("temporal_patch_size > 1 encodes tubelets: use encode_video_groups")
         per_frame = self.resampler(self.vision(frames), tokens_per_frame)
         return self.vision_proj(self.temporal(per_frame, frame_times_ms.to(per_frame.device).float(), window_ms))
+
+    def encode_video_groups(self, frames: torch.Tensor, frame_times_ms: torch.Tensor, tokens_per_frame: int,
+                            window_ms: int, start_ms: int = 0) -> tuple[torch.Tensor, list[list[int]]]:
+        """Encode frame groups: ``(features [G, tokens_per_frame, d_model], groups)``.
+
+        Each group is one frame (``temporal_patch_size`` 1, identical to :meth:`encode_video`) or one tubelet
+        of ``T`` consecutive frames of the same AV window (:func:`tubelet_groups`); a group's time is its first
+        frame's. The temporal aggregator is causal over groups within a window and never crosses windows.
+        """
+        T = self.cfg.temporal_patch_size
+        times = [float(t) for t in frame_times_ms.tolist()]
+        groups = tubelet_groups(times, window_ms, T, start_ms)
+        if T == 1 and start_ms == 0:
+            return self.encode_video(frames, frame_times_ms, tokens_per_frame, window_ms), groups
+        index = torch.tensor([i for g in groups for i in g], dtype=torch.long, device=frames.device)
+        x = frames.index_select(0, index)
+        if T > 1:
+            x = x.view(len(groups), T, *frames.shape[1:])
+        group_times = torch.tensor([times[g[0]] for g in groups], dtype=torch.float32, device=frames.device)
+        per_group = self.resampler(self.vision(x), tokens_per_frame)
+        return self.vision_proj(self.temporal(per_group, group_times.to(per_group.device), window_ms, start_ms)), groups
 
     def encode_audio(self, wave: torch.Tensor, high_fidelity: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """[S] or [B, S] -> (tokens [B, L, d_model], ctc_logits [B, L, V], token_end_ms [L])."""

@@ -211,26 +211,34 @@ class Muon(torch.optim.Optimizer):
         return loss
 
 
-def build_muon(model: torch.nn.Module, cfg: M63Config) -> Muon:
-    """Muon + AdamW parameter groups for ``model`` under ``cfg.training`` (see the module docstring)."""
+def build_muon(model: torch.nn.Module, cfg: M63Config, lr_mult: Optional[dict[str, float]] = None) -> Muon:
+    """Muon + AdamW parameter groups for ``model`` under ``cfg.training`` (see the module docstring).
+
+    ``lr_mult`` (parameter name -> multiplier, e.g. :func:`~m63_omni.train.encoder_schedule.encoder_lr_multipliers`)
+    moves those parameters to extra groups carrying an ``lr_mult``, after the three base groups.
+    """
     t, mu = cfg.training, cfg.training.muon
-    muon_p, muon_r, decay, no_decay = [], [], [], []
+    lr_mult = lr_mult or {}
+    order = {"muon": 0, "adamw": 1, "adamw_no_decay": 2}
+    buckets: dict[tuple[float, str], tuple[list, list]] = {}
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
         r = route_parameter(name, p, cfg)
-        if r.kind == "muon":
-            muon_p.append(p)
-            muon_r.append(r)
-        elif r.kind == "adamw":
-            decay.append(p)
-        else:
-            no_decay.append(p)
-    groups = [g for g in (
-        {"params": muon_p, "use_muon": True, "routes": muon_r, "weight_decay": t.weight_decay},
-        {"params": decay, "use_muon": False, "weight_decay": t.weight_decay},
-        {"params": no_decay, "use_muon": False, "weight_decay": 0.0},
-    ) if g["params"]]
+        kind = r.kind if r.kind in ("muon", "adamw") else "adamw_no_decay"
+        params, routes = buckets.setdefault((lr_mult.get(name), kind), ([], []))
+        params.append(p)
+        routes.append(r)
+    groups = []
+    # Base groups (no multiplier) first, in the original order, so default checkpoints keep their group layout.
+    for (m, kind), (ps, rs) in sorted(buckets.items(), key=lambda kv: (kv[0][0] is not None, -(kv[0][0] or 0.0),
+                                                                        order[kv[0][1]])):
+        g = {"params": ps, "use_muon": kind == "muon", "weight_decay": 0.0 if kind == "adamw_no_decay" else t.weight_decay}
+        if kind == "muon":
+            g["routes"] = rs
+        if m is not None:
+            g["lr_mult"] = m
+        groups.append(g)
     return Muon(groups, lr=t.peak_lr, betas=tuple(t.betas), eps=t.eps, momentum=mu.momentum, nesterov=mu.nesterov,
                 ns_steps=mu.ns_steps, ns_stabilize_steps=mu.ns_stabilize_steps, update_rms=mu.update_rms)
 

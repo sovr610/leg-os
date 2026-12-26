@@ -580,15 +580,21 @@ class AlignmentStage(Stage):
     name = "timestamp_alignment"
 
     def __init__(self, policy: SamplingPolicy = LONG_PROXY, chunk_seconds: float = 4.0, sync_tolerance_s: float = 0.5,
-                 max_positions: int | None = None) -> None:
+                 max_positions: int | None = None, temporal_patch_size: int = 1) -> None:
+        if temporal_patch_size < 1:
+            raise ValueError("temporal_patch_size must be >= 1")
         self.policy = policy
         self.chunk_seconds = chunk_seconds
         self.sync_tolerance_s = sync_tolerance_s
         self.max_positions = max_positions
+        self.temporal_patch_size = temporal_patch_size  # multimodal.temporal_patch_size: video tubelets per window
 
     def params(self) -> dict[str, Any]:
-        return {"policy": self.policy.to_dict(), "chunk_seconds": self.chunk_seconds,
-                "sync_tolerance_s": self.sync_tolerance_s, "max_positions": self.max_positions}
+        out = {"policy": self.policy.to_dict(), "chunk_seconds": self.chunk_seconds,
+               "sync_tolerance_s": self.sync_tolerance_s, "max_positions": self.max_positions}
+        if self.temporal_patch_size != 1:  # recorded only when set, so default fingerprints are unchanged
+            out["temporal_patch_size"] = self.temporal_patch_size
+        return out
 
     def process(self, doc: Document, ctx: PipelineContext) -> Decision:
         if doc.modality in _TEXTUAL:
@@ -614,13 +620,14 @@ class AlignmentStage(Stage):
         if self.max_positions is not None:
             try:
                 select_policy(m.duration_s, self.max_positions, (self.policy,), chunk_seconds=self.chunk_seconds,
-                              text_allowance=0, has_video=m.has_video, has_audio=m.has_audio)
+                              text_allowance=0, has_video=m.has_video, has_audio=m.has_audio,
+                              temporal_patch_size=self.temporal_patch_size)
             except TokenBudgetError as exc:
                 return Decision.drop("exceeds_token_budget", message=str(exc))
         doc.av_chunks = plan_av_chunks(
             doc.doc_id, m.duration_s, self.policy, self.chunk_seconds, m.has_video, m.has_audio,
             source_fps=m.fps if m.frame_times_ms is None else None,
-            frame_times_ms=m.frame_times_ms,
+            frame_times_ms=m.frame_times_ms, temporal_patch_size=self.temporal_patch_size,
         )
         if not doc.av_chunks:
             return Decision.drop("no_media_tokens")
@@ -845,8 +852,14 @@ def build_default_pipeline(
     media_threshold: float = 0.95,
     max_positions: int | None = None,
     batch_size: int = 1,
+    temporal_patch_size: int = 1,
 ) -> Pipeline:
-    """The ten mandatory §8 transformations with reference defaults."""
+    """The ten mandatory §8 transformations with reference defaults.
+
+    ``temporal_patch_size``: the model's ``multimodal.temporal_patch_size``, so packed rows reserve one group of
+    ``tokens_per_frame`` media positions per tubelet (``ceil(frames / T)`` per window), as the model's sequence
+    builder emits them.
+    """
     return Pipeline(
         [
             InventoryStage(),
@@ -856,7 +869,7 @@ def build_default_pipeline(
             SafetyPrivacyStage(safety),
             DecontaminationStage(decontaminator if decontaminator is not None else Decontaminator()),
             MediaIntegrityStage(),
-            AlignmentStage(policy, chunk_seconds, max_positions=max_positions),
+            AlignmentStage(policy, chunk_seconds, max_positions=max_positions, temporal_patch_size=temporal_patch_size),
             TokenizePackStage(tokenizer, seq_len),
             ManifestStage(batch_size=batch_size),
         ],

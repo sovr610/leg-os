@@ -57,7 +57,7 @@ def make_sft_readout(items: Sequence[BPBItem], *, steps: int = 20, batch_size: i
         opt = build_optimizer(m, cfg)
         step_lr = lr if lr is not None else lr_scale * cfg.training.peak_lr
         for g in opt.param_groups:
-            g["lr"] = step_lr
+            g["lr"] = step_lr * g.get("lr_mult", 1.0)
         order = list(range(len(items)))
         rng = random.Random(seed)
         rng.shuffle(order)

@@ -1,0 +1,5 @@
+# Audio-encoder init arm (docs/RESEARCH_2026-12.md §6; replaces the old "Whisper init" ablation): the audio tower takes
+# the full Qwen3-ASR AuT shape (24 x 1024, 16 heads, Conv2d 8x front end; see configs/aut_audio.yaml) so its checkpoint
+# loads with model/aut_init.py. Multimodal-only: the text tournament reports it as skipped; score it on media data.
+extends: ../proxy_1b3.yaml
+multimodal: {audio_layers: 24, audio_width: 1024, audio_heads: 16, audio_frontend: conv2d, audio_init: aut}

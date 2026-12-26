@@ -175,6 +175,19 @@ class MultimodalConfig:
     av_chunk_ms: int = 0  # AV window length; 0 = the audio encoder chunk (4 s). 2000 needs audio_attention: causal
     timestamp_mode: str = "embedding"  # "embedding" (blueprint) | "text": <|av_chunk|> + the window start in seconds as text
     audio_attention: str = "chunk"  # "chunk": block-causal over current + previous chunk | "causal": token-causal, 2-chunk lookback
+    # December 2026 research (docs/RESEARCH_2026-12.md §6; Track E F5, F7, F8, F11). All off by default.
+    temporal_patch_size: int = 1  # video tubelets: frames fused by one Conv3d t x p x p patch embed; 1 = per-frame patches
+    timestamp_format: str = "plain"  # text stamps: "plain" ("12", "2.5") | "decimal_s" (one decimal, floored: "734.2s")
+    timestamp_every: str = "window"  # text stamps: "window" (after <|av_chunk|>) | "frame_group" (also one per frame group)
+    audio_timestamp_interval_ms: tuple[int, ...] = ()  # audio-only parts: () = a stamp per window | [lo, hi]: random gaps
+    audio_frontend: str = "conv1d"  # "conv1d" (stride-2 Conv1d stack) | "conv2d" (AuT: Conv2d 8x, plus a learned 2x pool)
+    audio_frontend_channels: int = 480  # conv2d front-end channels (Qwen3-ASR downsample_hidden_size)
+    audio_init: str = "none"  # "none" | "aut": the audio tower is meant to load a Qwen3-ASR AuT state dict (model/aut_init.py)
+    encoder_freeze_positions: int = 0  # ViT (and a pretrained audio encoder) frozen for the first N media-era positions (projectors train)
+    encoder_lr_mult: float = 1.0  # encoder learning-rate multiplier once unfrozen (research: 0.1-0.2)
+    encoder_layer_decay: float = 1.0  # layer-wise LR decay inside each encoder (top layer x1, each layer below x decay)
+    audio_encoder_freeze_from_positions: int = 0  # 0 = never; the audio encoder is frozen again from this position
+    encoder_schedule_audio: str = "auto"  # audio tower in the freeze/LR warm-up: "auto" = only when audio_init loads weights | "on" | "off"
 
 
 @dataclass(frozen=True)
@@ -516,6 +529,7 @@ def validate(cfg: M63Config) -> None:
             if abs(ratio - round(ratio)) > 1e-6 or round(ratio) < 1:
                 errs.append(f"multimodal.av_chunk_ms={mm.av_chunk_ms} is not a multiple of the {chunk_ms:g} ms audio chunk: "
                             "chunked audio attention would see later windows; set audio_attention: causal")
+        errs.extend(_validate_multimodal_research(mm))
     if errs:
         raise ConfigError("; ".join(errs))
 
@@ -544,6 +558,48 @@ def _validate_training(t: TrainingConfig) -> list[str]:
         errs.append("training.muon.ns_stabilize_steps must be in [0, ns_steps]")
     if not mu.update_rms > 0:
         errs.append("training.muon.update_rms must be > 0 (the RMS each orthogonalised update is scaled to)")
+    return errs
+
+
+def _validate_multimodal_research(mm: MultimodalConfig) -> list[str]:
+    """Rules for the December 2026 encoder and timestamp options (tubelets, stamps, AuT, freezing)."""
+    errs: list[str] = []
+    if not 1 <= mm.temporal_patch_size <= 8:
+        errs.append("multimodal.temporal_patch_size must be in 1..8 (1 = per-frame patches, 2 = tubelets of two frames)")
+    if mm.timestamp_format not in ("plain", "decimal_s"):
+        errs.append("multimodal.timestamp_format must be 'plain' or 'decimal_s'")
+    if mm.timestamp_every not in ("window", "frame_group"):
+        errs.append("multimodal.timestamp_every must be 'window' or 'frame_group'")
+    iv = mm.audio_timestamp_interval_ms
+    if iv and (len(iv) != 2 or any(isinstance(v, bool) or not isinstance(v, int) for v in iv) or not 0 < iv[0] <= iv[1]):
+        errs.append("multimodal.audio_timestamp_interval_ms must be [] or [lo, hi] integers with 0 < lo <= hi")
+    text_only = {"timestamp_format": mm.timestamp_format != "plain", "timestamp_every": mm.timestamp_every != "window",
+                 "audio_timestamp_interval_ms": bool(iv)}
+    for key, used in text_only.items():
+        if used and mm.timestamp_mode != "text":
+            errs.append(f"multimodal.{key} applies to text timestamps only: set timestamp_mode: text")
+    if mm.audio_frontend not in ("conv1d", "conv2d"):
+        errs.append("multimodal.audio_frontend must be 'conv1d' or 'conv2d'")
+    elif mm.audio_frontend == "conv2d" and mm.audio_downsample not in (8, 16):
+        errs.append("multimodal.audio_frontend: conv2d downsamples 8x (12.5 Hz) plus an optional learned 2x pool: "
+                    "audio_downsample must be 8 or 16")
+    if mm.audio_frontend_channels < 1:
+        errs.append("multimodal.audio_frontend_channels must be >= 1")
+    if mm.audio_init not in ("none", "aut"):
+        errs.append("multimodal.audio_init must be 'none' or 'aut'")
+    elif mm.audio_init == "aut" and mm.audio_frontend != "conv2d":
+        errs.append("multimodal.audio_init: aut needs audio_frontend: conv2d (the AuT front end is a Conv2d stack)")
+    if mm.encoder_freeze_positions < 0 or mm.audio_encoder_freeze_from_positions < 0:
+        errs.append("multimodal.encoder_freeze_positions and audio_encoder_freeze_from_positions must be >= 0")
+    elif 0 < mm.audio_encoder_freeze_from_positions <= mm.encoder_freeze_positions:
+        errs.append("multimodal.audio_encoder_freeze_from_positions must come after encoder_freeze_positions")
+    if not mm.encoder_lr_mult > 0:
+        errs.append("multimodal.encoder_lr_mult must be > 0")
+    if not 0 < mm.encoder_layer_decay <= 1:
+        errs.append("multimodal.encoder_layer_decay must be in (0, 1]")
+    if mm.encoder_schedule_audio not in ("auto", "on", "off"):
+        errs.append("multimodal.encoder_schedule_audio must be 'auto' (only a pretrained audio tower, audio_init != none, "
+                    "is frozen and LR-scaled), 'on' or 'off'")
     return errs
 
 

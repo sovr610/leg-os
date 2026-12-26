@@ -21,6 +21,7 @@ import torch
 from ..config import M63Config
 from ..model.m63 import IGNORE_INDEX, M63Omni
 from .checkpoint import CheckpointManager, load_checkpoint
+from .encoder_schedule import EncoderSchedule, encoder_lr_multipliers
 from .monitor import RouterMonitor, SpikeDetector, check_finite
 from .muon import build_muon, no_weight_decay
 from .objectives import compute_loss
@@ -48,22 +49,30 @@ def build_optimizer(model: torch.nn.Module, cfg: M63Config) -> torch.optim.Optim
 
     ``training.optimizer: muon`` returns :class:`~m63_omni.train.muon.Muon` instead: Muon for hidden weight
     matrices (per expert, per Q/K/V head), AdamW with these same decay rules for everything else.
+
+    With an encoder schedule (``multimodal.encoder_lr_mult`` / ``encoder_layer_decay``, see
+    :mod:`.encoder_schedule`) encoder parameters go to extra groups carrying an ``lr_mult``, for either optimizer.
     """
+    mult = encoder_lr_multipliers(model, cfg)
     if cfg.training.optimizer == "muon":
-        return build_muon(model, cfg)
+        return build_muon(model, cfg, lr_mult=mult)
     decay, no_decay = [], []
+    extra: dict[tuple[float, bool], list] = {}
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if no_weight_decay(name, p):  # one rule for both optimizers (train/muon.py)
+        nd = no_weight_decay(name, p)  # one rule for both optimizers (train/muon.py)
+        if name in mult:
+            extra.setdefault((mult[name], nd), []).append(p)
+        elif nd:
             no_decay.append(p)
         else:
             decay.append(p)
     t = cfg.training
-    return torch.optim.AdamW(
-        [{"params": decay, "weight_decay": t.weight_decay}, {"params": no_decay, "weight_decay": 0.0}],
-        lr=t.peak_lr, betas=tuple(t.betas), eps=t.eps,
-    )
+    groups = [{"params": decay, "weight_decay": t.weight_decay}, {"params": no_decay, "weight_decay": 0.0}]
+    for (m, nd), ps in sorted(extra.items(), key=lambda kv: (-kv[0][0], kv[0][1])):
+        groups.append({"params": ps, "weight_decay": 0.0 if nd else t.weight_decay, "lr_mult": m})
+    return torch.optim.AdamW(groups, lr=t.peak_lr, betas=tuple(t.betas), eps=t.eps)
 
 
 def synthetic_batch(cfg: M63Config, cursor: int, batch_size: int, seq_len: int, seed: int = 0) -> Batch:
@@ -115,7 +124,12 @@ class Trainer:
         segmented_memory: bool = False,
         autocast: Optional[bool] = None,
         decay_start_positions: Optional[int] = None,
+        media_start_positions: int = 0,
     ) -> None:
+        """``decay_start_positions`` (WSD only): hold the plateau until here, then cool down to the floor by
+        ``total_positions`` (see :meth:`cooldown_branch`). ``media_start_positions``: where the run's curriculum first
+        samples media (``encoder_schedule.first_media_position``), so ``multimodal.encoder_freeze_positions`` counts
+        positions that carry media."""
         self.model = model
         self.cfg = model.cfg
         self.batch_fn = batch_fn
@@ -131,6 +145,9 @@ class Trainer:
         self.autocast = (device.type == "cuda" and self.cfg.training.precision == "bf16") if autocast is None else autocast
         self.monitor = RouterMonitor(len(model.blocks), self.cfg.moe.routed_experts, window_tokens=10**12)
         self.spikes = SpikeDetector()
+        self.media_start_positions = media_start_positions
+        self.encoder_schedule = (EncoderSchedule(self.cfg, media_start_positions) if EncoderSchedule.active(self.cfg)
+                                 else None)
 
     def _ctx(self):
         if not self.autocast:
@@ -153,7 +170,8 @@ class Trainer:
         passes = self.loop_passes(self.state.step)
         lr = self.lr_at(self.state.positions)
         for group in self.opt.param_groups:
-            group["lr"] = lr
+            group["lr"] = lr * group.get("lr_mult", 1.0)
+        phase = self.encoder_schedule.apply(self.model, self.state.positions) if self.encoder_schedule else None
         t0 = time.perf_counter()
         use_mtp = self.cfg.mtp.enabled
         with self._ctx():
@@ -179,6 +197,8 @@ class Trainer:
                    "loop_passes": passes,
                    "tokens_per_s": n_pos / max(time.perf_counter() - t0, 1e-9), **losses.terms,
                    **RouterMonitor.load_summary(out.router_stats)}
+        if phase is not None:
+            metrics["encoder_phase"] = phase.name
         metrics["loss_spike"] = self.spikes.update(self.state.step, losses.terms["lm"])
         metrics["alarms"] = [a.kind for a in alarms]
         self.state.history.append(metrics)
@@ -216,9 +236,17 @@ class Trainer:
             prev = self.state.history[-2]["positions"] if len(self.state.history) > 1 else 0
             positions_per_step = self.state.history[-1]["positions"] - prev
         start = self.state.positions
-        branch = Trainer(copy.deepcopy(self.model), self.batch_fn, total_positions=start + steps * positions_per_step,
+        model = copy.deepcopy(self.model)
+        # An encoder frozen by the schedule must still get its optimizer slots, or the state dict below cannot load;
+        # the branch's own schedule re-freezes it on its first step.
+        frozen = [p for p in model.parameters() if not p.requires_grad]
+        for p in frozen:
+            p.requires_grad_(True)
+        branch = Trainer(model, self.batch_fn, total_positions=start + steps * positions_per_step,
                          checkpoints=None, segmented_memory=self.segmented_memory, autocast=self.autocast,
-                         decay_start_positions=start)
+                         decay_start_positions=start, media_start_positions=self.media_start_positions)
+        for p in frozen:
+            p.requires_grad_(False)
         branch.opt.load_state_dict(copy.deepcopy(self.opt.state_dict()))  # no aliasing of moment buffers
         branch.state = copy.deepcopy(self.state)
         branch.monitor = copy.deepcopy(self.monitor)

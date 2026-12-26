@@ -1,0 +1,9 @@
+# Text timestamps on every frame group (docs/RESEARCH_2026-12.md §6, Track E F8; Qwen3.5-Omni, TimeLens): one-decimal
+# seconds ("734.2s") after <|av_chunk|> and before each frame group of a window, plus random-gap stamps (10-30 s) for
+# audio-only assets. Compare against text_timestamps (window stamps only). Multimodal-only: skipped by the text runner.
+extends: ../proxy_1b3.yaml
+multimodal:
+  timestamp_mode: text
+  timestamp_format: decimal_s
+  timestamp_every: frame_group
+  audio_timestamp_interval_ms: [10000, 30000]

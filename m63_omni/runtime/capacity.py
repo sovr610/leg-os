@@ -273,6 +273,27 @@ def _stage_rows(stages: Optional[Sequence]) -> list[tuple[float, float, float]]:
     return rows
 
 
+def _visual_segments(stages: Optional[Sequence]) -> list[tuple[float, float]]:
+    """(positions, visual-position fraction) in curriculum order, each stage's warm-up as its own segment."""
+    if stages is None:
+        from ..data.mixture import STAGES
+
+        stages = STAGES
+
+    def visual(sp) -> float:  # the same visual fraction as _stage_rows
+        return (sp.get("image", 0.0) + sp.get("video", 0.0) + 0.5 * sp.get("av", 0.0)) / 100.0
+
+    out: list[tuple[float, float]] = []
+    for st in stages:
+        warm = min(getattr(st, "warmup_positions", 0), st.positions)
+        if warm:
+            out.append((float(warm), visual(st.warmup_percent)))
+            out.append((float(st.positions - warm), visual(st.sampling_percent)))
+        else:
+            out.append((float(st.positions), visual(st.effective_percent)))
+    return out
+
+
 def training_compute(
     cfg: M63Config,
     stages: Optional[Sequence] = None,
@@ -290,7 +311,9 @@ def training_compute(
       with ``n_ctx`` the stage's mean packed length — an upper bound when document masking skips blocks;
     * recurrent: per GDN/KDA layer ``6 · H · (2·C·d_k + 3·d_k·d_v)`` (intra-chunk scores plus state reads/writes);
     * encoders: the vision tower over ``patches_per_visual_position`` patches per visual position, where visual
-      positions are image + video + half of synchronized-AV positions; forward-only (2x) when frozen.
+      positions are image + video + half of synchronized-AV positions; forward-only (2x) when frozen, and for the
+      first ``multimodal.encoder_freeze_positions`` positions after the curriculum first samples media (a text-only
+      warm-up does not count; ``train.encoder_schedule.first_media_position``) when that schedule is set.
     """
     from ..model.manifest import build_manifest
 
@@ -315,6 +338,16 @@ def training_compute(
         vision = sum(_numel(shape) for name, shape in m.tensors.items() if name.startswith("multimodal.vision."))
         visual_positions = sum(pos * vis for pos, _, vis in rows)
         encoders = (6.0 if encoders_trainable else 2.0) * vision * patches_per_visual_position * visual_positions
+        frozen = cfg.multimodal.encoder_freeze_positions  # the ViT runs forward-only (2x) while frozen
+        if encoders_trainable and frozen > 0:
+            from ..train.encoder_schedule import first_media_position
+
+            until = float(first_media_position(stages) + frozen)  # the freeze counts media-era positions only
+            encoders, start = 0.0, 0.0
+            for pos, vis in _visual_segments(stages):  # warm-ups apart: a text-only warm-up has no visual positions
+                f = min(max(until - start, 0.0), pos)
+                encoders += vision * patches_per_visual_position * vis * (2.0 * f + 6.0 * (pos - f))
+                start += pos
     return TrainingCompute(D, backbone, mtp, attention, recurrent, encoders)
 
 

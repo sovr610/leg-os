@@ -1,0 +1,6 @@
+# Encoder freezing schedule (docs/RESEARCH_2026-12.md §6, Track E F11): ViT and audio encoder frozen while the
+# projectors, resampler and temporal aggregator warm up, then trained at 0.15x the backbone LR with 0.9 layer-wise
+# decay. Positions are absolute: 300M is ~1.5% of a 20B-position proxy run (the full run uses 50B, ~1.4% of Stage A,
+# see configs/recommended.yaml); scale it with the run and ablate the length. Multimodal-only: skipped by the text runner.
+extends: ../proxy_1b3.yaml
+multimodal: {encoder_freeze_positions: 300000000, encoder_lr_mult: 0.15, encoder_layer_decay: 0.9}

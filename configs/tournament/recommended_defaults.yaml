@@ -1,7 +1,9 @@
 # Every low-risk default from docs/IMPROVEMENTS.md and docs/RESEARCH_2026-12.md together, at proxy shape (see
 # configs/recommended.yaml): KDA with a lower-bounded decay, untied embeddings, half the KV heads, memory off,
-# the SwiGLU clamp, 2 shared-weight MTP depths drafting one token, text timestamps, 2-second AV windows, and a
-# minus-sqrt WSD decay over the final 20%.
+# the SwiGLU clamp, 2 shared-weight MTP depths drafting one token, text timestamps, 2-second AV windows, 2-frame
+# tubelets, one-decimal frame-group stamps, the encoder freeze schedule (300M positions at proxy scale, as in
+# encoder_freeze.yaml; the full run's Stage C-D audio refreeze has no proxy counterpart) and a minus-sqrt WSD
+# decay over the final 20%.
 extends: ../proxy_1b3.yaml
 model: {hybrid_pattern: [kda, kda, kda, gated_gqa], tie_embeddings: false}
 gdn: {kda_decay_lower_bound: -5.0}
@@ -9,5 +11,7 @@ attention: {kv_heads: 1}
 memory: {enabled: false}
 moe: {ffn_clamp: 10.0}
 mtp: {layers: 2, share_weights: true, draft_tokens: 1}
-multimodal: {timestamp_mode: text, av_chunk_ms: 2000, audio_attention: causal}
+multimodal: {timestamp_mode: text, av_chunk_ms: 2000, audio_attention: causal, temporal_patch_size: 2, timestamp_format: decimal_s,
+             timestamp_every: frame_group, audio_timestamp_interval_ms: [10000, 30000], encoder_freeze_positions: 300000000,
+             encoder_lr_mult: 0.15, encoder_layer_decay: 0.9}
 training: {decay_shape: minus_sqrt, decay_fraction: 0.2}

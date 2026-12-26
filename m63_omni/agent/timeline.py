@@ -21,6 +21,18 @@ clip, or editing a clip the same batch deletes) and any batch whose sequential
 application or final state violates an invariant (:func:`validate_timeline`:
 ``end_ms <= start_ms``, out-of-range trims, transitions after a nonexistent or
 last clip, transitions longer than an adjacent clip, ...).
+
+Anchored edits (``timeline.apply_edit@3``, ``docs/RESEARCH_2026-12.md`` §6)
+----------------------------------------------------------------------------
+Version 3 accepts every version-2 operation plus ``trim_at`` and ``insert_at``, whose ``start`` and ``end``
+are time references (:data:`.anchors.TIME_REF_SCHEMA`): an anchor ID, a typed anchor near a time, a snap to
+the nearest anchor within a tolerance, or a free cut snapped to a frame. The tool reads the session's
+``media_index`` artifact (``media_index_id``), resolves every reference deterministically
+(:func:`resolve_anchored_operations`), applies the resulting plain operations exactly as version 2 would,
+and returns each resolved time and frame (``resolved``) so the model sees the real cut points. The
+``anchor_snap`` verifier re-resolves independently from the same inputs. Version 2 is unchanged.
+A media index is untrusted by default, so a timeline edited through it takes the index's trust
+(§9 rule 3: trust only goes down) unless the user delegates that index version.
 """
 
 from __future__ import annotations
@@ -29,6 +41,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from ..common import Trust, content_hash
+from .anchors import MEDIA_INDEX_KIND, TIME_REF_SCHEMA, ANCHOR_KINDS, AnchorError, AnchorIndex, resolve_time_ref
 from .jsonschema_lite import check_schema, validate
 from .tools import ArtifactOutput, ToolContext, ToolInputError, ToolResult, ToolSpec
 
@@ -51,6 +64,12 @@ __all__ = [
     "schema_probe",
     "render_probe",
     "transition_probe",
+    "ANCHORED_OPERATION_SCHEMAS",
+    "APPLY_EDIT_V3_ARGS_SCHEMA",
+    "resolve_anchored_operations",
+    "validate_anchored_operations",
+    "apply_anchored_operations",
+    "anchored_edit_tool",
 ]
 
 TIMELINE_KIND = "timeline"
@@ -151,7 +170,44 @@ APPLY_EDIT_ARGS_SCHEMA: dict[str, Any] = {
         },
     },
 }
-for _s in (TIMELINE_JSON_SCHEMA, APPLY_EDIT_ARGS_SCHEMA):
+ANCHORED_OPERATION_SCHEMAS: dict[str, dict[str, Any]] = {
+    "trim_at": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["op", "clip_id", "start", "end"],
+        "properties": {"op": {"const": "trim_at"}, "clip_id": _ID, "start": TIME_REF_SCHEMA, "end": TIME_REF_SCHEMA},
+    },
+    "insert_at": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["op", "clip_id", "asset_id", "start", "end", "after_clip_id"],
+        "properties": {
+            "op": {"const": "insert_at"},
+            "clip_id": _ID,
+            "asset_id": _ID,
+            "start": TIME_REF_SCHEMA,
+            "end": TIME_REF_SCHEMA,
+            "after_clip_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 128, "pattern": _ID["pattern"]},
+        },
+    },
+}
+APPLY_EDIT_V3_ARGS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["timeline_id", "operations"],
+    "properties": {
+        "timeline_id": _ID,
+        "media_index_id": _ID,
+        "operations": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": MAX_OPERATIONS,
+            "items": {"oneOf": [OPERATION_SCHEMAS[k] for k in ("trim", "transition", "insert", "delete")]
+                      + [ANCHORED_OPERATION_SCHEMAS[k] for k in ("trim_at", "insert_at")]},
+        },
+    },
+}
+for _s in (TIMELINE_JSON_SCHEMA, APPLY_EDIT_ARGS_SCHEMA, APPLY_EDIT_V3_ARGS_SCHEMA):
     check_schema(_s)
 
 
@@ -693,3 +749,176 @@ def transition_probe(
         if got is None or (got.kind, got.duration_ms) != (op["kind"], op["duration_ms"]):
             problems.append(f"requested transition operations[{i}] after {op['after_clip_id']} is not present as specified")
     return not problems, {"transitions": windows, "problems": problems}
+
+
+# ------------------------------------------------------------ anchored edits
+def resolve_anchored_operations(
+    tl: Timeline, operations: Sequence[Mapping[str, Any]], index: Optional[AnchorIndex]
+) -> tuple[Optional[list[dict[str, Any]]], list[dict[str, Any]], list[str]]:
+    """Resolve a version-3 batch to plain operations: ``(operations or None, resolved, errors)``.
+
+    ``trim_at`` / ``insert_at`` become ``trim`` / ``insert`` with the resolved millisecond times (the clip's
+    asset is the one the timeline, or an earlier insert in the batch, gives it); other operations pass through.
+    ``resolved`` lists ``{"operation", "field", **Resolution}`` for every reference, in order.
+    """
+    errors = validate({"timeline_id": tl.timeline_id, "operations": list(operations)},
+                      {**APPLY_EDIT_V3_ARGS_SCHEMA, "required": ["timeline_id", "operations"]})
+    if errors:
+        return None, [], errors
+    assets = {c.clip_id: c.asset_id for c in tl.clips}
+    concrete: list[dict[str, Any]] = []
+    resolved: list[dict[str, Any]] = []
+    for i, op in enumerate(operations):
+        kind = op["op"]
+        if kind in ("trim_at", "insert_at"):
+            asset = assets.get(op["clip_id"]) if kind == "trim_at" else op["asset_id"]
+            if asset is None:
+                errors.append(f"operations[{i}] ({kind}): clip {op['clip_id']} does not exist")
+                continue
+            times: dict[str, int] = {}
+            for fld in ("start", "end"):
+                try:
+                    r = resolve_time_ref(index, asset, op[fld])
+                except AnchorError as exc:
+                    errors.append(f"operations[{i}] ({kind}).{fld}: {exc}")
+                    continue
+                times[fld] = r.t_ms
+                resolved.append({"operation": i, "field": fld, **r.to_dict()})
+            if len(times) == 2:
+                plain = {"op": kind[:-3], "clip_id": op["clip_id"], "start_ms": times["start"], "end_ms": times["end"]}
+                if kind == "insert_at":
+                    plain = {"op": "insert", "clip_id": op["clip_id"], "asset_id": op["asset_id"],
+                             "start_ms": times["start"], "end_ms": times["end"], "after_clip_id": op["after_clip_id"]}
+                concrete.append(plain)
+        else:
+            concrete.append(dict(op))
+        if kind in ("insert", "insert_at"):
+            assets.setdefault(op["clip_id"], op["asset_id"])
+    if errors:
+        return None, resolved, errors
+    return concrete, resolved, []
+
+
+def _apply_anchored(
+    tl: Timeline, operations: Sequence[Mapping[str, Any]], index: Optional[AnchorIndex]
+) -> tuple[Optional[Timeline], list[dict[str, Any]], list[str]]:
+    concrete, resolved, errors = resolve_anchored_operations(tl, operations, index)
+    if concrete is None:
+        return None, resolved, errors
+    new, errors = _apply(tl, concrete)
+    return new, resolved, errors
+
+
+def validate_anchored_operations(
+    tl: Timeline, operations: Sequence[Mapping[str, Any]], index: Optional[AnchorIndex]
+) -> list[str]:
+    """Static validation of a version-3 batch (resolution plus every version-2 check)."""
+    return _apply_anchored(tl, operations, index)[2]
+
+
+def apply_anchored_operations(
+    tl: Timeline, operations: Sequence[Mapping[str, Any]], index: Optional[AnchorIndex]
+) -> tuple[Timeline, str, list[dict[str, Any]]]:
+    """Pure anchored edit: ``(new_timeline, content_hash, resolved)`` or raise :class:`TimelineError`."""
+    new, resolved, errors = _apply_anchored(tl, operations, index)
+    if new is None:
+        raise TimelineError(errors)
+    return new, new.content_hash, resolved
+
+
+def _read_media_index(args: Mapping[str, Any], ctx: ToolContext) -> Optional[AnchorIndex]:
+    mid = args.get("media_index_id")
+    if mid is None:
+        return None
+    content = ctx.read_artifact(mid)
+    if ctx.artifact_kind(mid) not in (None, MEDIA_INDEX_KIND):
+        raise ToolInputError("media_index_id does not name a media index")
+    try:
+        return AnchorIndex.from_content(content)
+    except ValueError:
+        raise ToolInputError("the media index is invalid") from None
+
+
+def _anchored_precheck(args: dict, ctx: ToolContext) -> list[str]:
+    try:
+        tl = _read_timeline(args, ctx)
+        index = _read_media_index(args, ctx)
+    except (ToolInputError, TimelineError) as exc:
+        return [str(exc)]
+    return validate_anchored_operations(tl, args["operations"], index)
+
+
+def _anchored_handler(args: dict, ctx: ToolContext) -> ToolResult:
+    tl = _read_timeline(args, ctx)
+    new, h, resolved = apply_anchored_operations(tl, args["operations"], _read_media_index(args, ctx))
+    return ToolResult(
+        data={
+            "timeline_id": new.timeline_id,
+            "version": new.version,
+            "hash": h,
+            "duration_ms": new.duration_ms,
+            "clip_count": len(new.clips),
+            "operations_applied": len(args["operations"]),
+            "resolved": resolved,
+        },
+        outputs={new.timeline_id: ArtifactOutput(TIMELINE_KIND, new.to_dict())},
+        metrics={"operations": float(len(args["operations"])), "duration_ms": float(new.duration_ms),
+                 "anchored_references": float(len(resolved))},
+    )
+
+
+_NULLABLE_INT = {"type": ["integer", "null"], "minimum": -MAX_SOURCE_MS, "maximum": MAX_SOURCE_MS}
+RESOLVED_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["operation", "field", "by", "t_ms", "frame", "anchor_id", "anchor_kind", "requested_ms", "delta_ms"],
+    "properties": {
+        "operation": {"type": "integer", "minimum": 0},
+        "field": {"enum": ["start", "end"]},
+        "by": {"enum": ["anchor_id", "anchor", "snap", "frame"]},
+        "t_ms": _MS,
+        "frame": {"type": ["integer", "null"], "minimum": 0},
+        "anchor_id": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 200, "pattern": _ID["pattern"]},
+                                {"type": "null"}]},
+        "anchor_kind": {"anyOf": [{"enum": list(ANCHOR_KINDS)}, {"type": "null"}]},
+        "requested_ms": _NULLABLE_INT,
+        "delta_ms": _NULLABLE_INT,
+    },
+}
+
+
+def anchored_edit_tool(*, cost: float = 1.0) -> ToolSpec:
+    """The ``timeline.apply_edit@3`` tool spec: version 2 plus anchored ``trim_at`` / ``insert_at``."""
+    return ToolSpec(
+        name="timeline.apply_edit",
+        version=3,
+        argument_schema=APPLY_EDIT_V3_ARGS_SCHEMA,
+        handler=_anchored_handler,
+        permissions=frozenset({"timeline:write"}),
+        timeout_class="standard_media_edit",
+        side_effect=True,
+        output_trust=Trust.TOOL_VERIFIED,
+        reads=("timeline_id", "media_index_id"),
+        writes=("timeline_id",),
+        default_verifiers=("timeline_schema", "anchor_snap"),
+        precheck=_anchored_precheck,
+        action_class="reversible_local",
+        output_schema={
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["timeline_id", "version", "hash", "duration_ms", "clip_count", "operations_applied", "resolved"],
+            "properties": {
+                "timeline_id": _ID,
+                "version": {"type": "integer", "minimum": 0},
+                "hash": {"type": "string", "pattern": r"^sha256:[0-9a-f]{64}$"},
+                "duration_ms": {"type": "integer", "minimum": 0},
+                "clip_count": {"type": "integer", "minimum": 0},
+                "operations_applied": {"type": "integer", "minimum": 0},
+                "resolved": {"type": "array", "maxItems": 2 * MAX_OPERATIONS, "items": RESOLVED_SCHEMA},
+            },
+        },
+        cost=cost,
+        description=("Apply trim/transition/insert/delete operations, plus trim_at/insert_at whose start and end are "
+                     "anchored edit points (word, shot, beat, silence or sound anchors resolved against the media "
+                     "index and snapped to frames), producing a new version."),
+    )
