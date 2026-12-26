@@ -145,7 +145,8 @@ authorises, executes, signs, and verifies each call.
   it, and drafting beyond the trained depth is rejected.
 * Checkpoint resume reproduces the uninterrupted run exactly on CPU.
 * Untrusted content and generation never write persistent memory; cross-tenant reads fail;
-  deletion is verifiable (including media blobs); memory snapshots are invalidated by
+  deletion is verifiable (including media blobs, and selected events through `Session.forget`,
+  which re-compacts so no compaction keeps deleted text); memory snapshots are invalidated by
   model/tokenizer upgrades.
 * Optional backends (FlexAttention block masks, `torch._grouped_mm` MoE, the
   flash-linear-attention GDN adapter, MTP drafting with an incremental cache) match the

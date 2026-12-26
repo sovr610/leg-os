@@ -1,6 +1,6 @@
 # Model card config — m63_omni
 
-Config fingerprint: `sha256:f4b15dcf0ba989b378abc9825cdb085015af24d0ecb3851d514edfd0d90aa09d`  
+Config fingerprint: `sha256:e1d72638f4e6aaf14984814fd35cd55ba2de98c4919404bb105e340704cd33d3`  
 Generated from code; do not edit by hand. Values are derived from configuration, not measured.
 
 ## Parameters (code-generated manifest)
@@ -34,13 +34,14 @@ Blueprint reference: 62.481B resident, 4.96B active excl. head, 5.501B incl. hea
 - Recurrent (GDN/KDA) state: 18.0 MiB per session
 - Neural memory weights + momentum: 3.0 MiB per session
 - Raw weights: bfloat16 124.97 GB (116.39 GiB), fp8 62.49 GB (58.19 GiB), int4 31.24 GB (29.10 GiB)
+- NVFP4 routed experts by PTQ (router FP32, everything else BF16): 41.65 GB (38.79 GiB)
 - MTP: depth 1, drafts up to 1 token(s) per step
 
 ## Training compute (derived, §8 curriculum)
 
 - 6·N·D with the tied head: 1.568e+23 FLOPs over 4.75T positions
-- Terms 6·N·D omits: MTP +13.0%, attention +17.9%, recurrent mixers +0.7%, vision encoder +4.0% (assumes 4 patches per visual position)
-- Total 2.125e+23 FLOPs: h100_bf16 ~53 days on 256 GPUs, h100_fp8 ~38 days on 256 GPUs, b200_bf16 ~27 days on 256 GPUs, b200_mxfp8 ~20 days on 256 GPUs
+- Terms 6·N·D omits: MTP +13.0%, attention +17.9%, recurrent mixers +0.7%, vision encoder +4.7% (assumes 4 patches per visual position)
+- Total 2.136e+23 FLOPs: h100_bf16 ~54 days on 256 GPUs, h100_fp8 ~39 days on 256 GPUs, b200_bf16 ~28 days on 256 GPUs, b200_mxfp8 ~20 days on 256 GPUs
 
 ## Limitations (always stated)
 

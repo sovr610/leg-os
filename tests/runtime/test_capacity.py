@@ -68,7 +68,7 @@ def test_training_compute_adds_the_terms_6nd_omits(ref_manifest):
     assert 0 < tc.recurrent / tc.backbone < 0.01
     assert 2.0e23 < tc.total < 2.3e23 and 0.3 < tc.overhead_vs_6nd < 0.45
     assert tc.encoders == pytest.approx(3 * cap.training_compute(c, manifest=m, encoders_trainable=False).encoders)
-    # named hardware: ~53 days on 256 H100 at the typical BF16 profile, ~20 on B200 MXFP8
+    # named hardware: ~54 days on 256 H100 at the typical BF16 profile, ~20 on B200 MXFP8
     assert 50 < tc.days(256, "h100_bf16") < 57 and 18 < tc.days(256, "b200_mxfp8") < 22
     assert tc.days(256, "h100_bf16", 0) > tc.days(256, "h100_bf16") > tc.days(256, "h100_bf16", 2)
 

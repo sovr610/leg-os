@@ -253,7 +253,7 @@ Recurrent value width ÷ hidden size, by model:
 
 | Variant | Evidence | Cost at M63 [D] |
 |---|---|---|
-| **Block AttnRes**, 8 blocks | Shipped in Kimi K3 ("N≈8 recovers most of the benefit") [P]. Qwen's head-to-head at 48 layers: loss 1.711 vs Gated Residual 1.707 [P]. | About 0 parameters; 64 KB of activations per token |
+| **Block AttnRes**, 8 blocks | Shipped in Kimi K3 ("N≈8 recovers most of the benefit") [P]. Qwen's head-to-head at 48 layers: loss 1.711 vs Gated Residual 1.707 [P]. | About 0 parameters; 64 KB of activations per token (as built: 72 KiB, since the embedding and the partial sum are kept too) |
 | **Gated Residual** (Qwen4: 4 branches, rank 256 [✓]) | +3.75 average over pre-norm at 25B-A3B / 560B tokens; no loss spikes at 4× LR [P] | At Qwen's rank d/8: about +1.6B active (+32%), too expensive. At rank 128–256: +8–16%, plus 4× residual memory traffic |
 | **mHC ×4** (DeepSeek-V4, GLM-5.3) | +3.56 average (dynamic) in Qwen's table [P] | Few parameters; 4× residual traffic plus Sinkhorn normalisation |
 

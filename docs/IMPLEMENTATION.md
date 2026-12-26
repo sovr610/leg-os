@@ -45,7 +45,7 @@ makes no capability claims**.
 | MoE routing (top-k gradients, zero dropped tokens, node-limited routing) | `tests/kernels/test_moe_memory_attention_kernels.py`, `tests/model/test_moe_routing.py` |
 | Multimodal alignment (missing channels, timestamps, identical placeholders / different hashes) | `tests/model/test_multimodal.py`, `tests/data/` |
 | Checkpoint/resume (exact) | `tests/train/test_training.py` |
-| Serving cache (prefix keys, tenant changes, eviction, CoW pages) | `tests/runtime/test_caches_and_speculative.py` |
+| Serving cache (prefix keys, tenant changes, eviction, CoW pages) | `tests/runtime/test_caches_and_speculative.py`, `tests/runtime/test_compaction_deletion_and_keys.py` |
 | MTP (accept/reject, full state rollback, target-only fallback, one trained depth per draft) | `tests/runtime/test_caches_and_speculative.py` |
 | Memory governance (trusted/untrusted writes, TTL, reset, deletion, model upgrade) | `tests/runtime/test_session.py`, `tests/eval/test_eval.py` |
 | Agent security (direct/indirect injection, excessive agency) | `tests/agent/` |
@@ -273,14 +273,20 @@ makes no capability claims**.
         tolerance is the largest median of those three, and metrics with spread / tolerance < `snr_threshold`
         (2, our choice) are flagged.
       - **End of decay.** `cooldown_fraction` compares candidates at the end of a cooldown branch
-        (`Trainer.cooldown_branch` deep-copies weights, optimizer state and counters).
+        (`Trainer.cooldown_branch` deep-copies weights, optimizer state and counters). A step's LR is set
+        at its start, so a k-step decay trains at progress 0, …, (k−1)/k. A cooldown therefore takes at
+        least 2 steps after at least 1 stable step; a shorter candidate gets no cooldown and a note. A
+        readout counts as end-of-decay only when the LR after its last step is the floor and at least 2
+        trained steps fell in the decay. Plain `decay_fraction` runs follow the same rule. Results record
+        `schedule.decay_steps`.
       - **Other options.** `readout: merge` scores an average of the evaluated checkpoints. `post_sft`
         applies a model → model hook (`train/sft_readout.py`: prompt-masked SFT on a copy) before scoring.
         `floor_metrics` are non-inferiority gates against the reference.
       - **Reporting.** `protocol_gaps` lists the parts a run did not use; `decision_grade` keeps its
         meaning. Decode-only variants (reasoning slot, compaction) are skipped with a pointer to the agent
-        suites. A candidate whose fitted config equals an earlier one is skipped as a duplicate (a skipped
-        reference falls back to its twin).
+        suites. A candidate whose fitted config and rows per step equal an earlier one's is skipped as a
+        duplicate (a duplicate reference falls back to its twin). A `--reference` skipped for any other
+        reason, or unknown, is a `ValueError` before training.
       - **Scale-relative settings.** `peak_lr`, `global_batch_tokens`, `batch_ramp_*` and
         `warmup_positions` in a variant are read as ratios to the config the variant `extends` and applied
         to the run base. Each result records `scales` and `training_effective`. A config's `scale:` section
@@ -288,14 +294,18 @@ makes no capability claims**.
         geometry, `loop_smelt`) keep their meaning on any base. A variant with absolute values that changes
         parameters, KV or state by a clearly different amount on the run base gets a calibration note.
         `tournament: {match_active: <variant>}` re-solves the expert width so an arm stays iso-active on
-        any base.
+        any base. A factor in a `scale: {training: ...}` section is recorded in `scales` like a ratio, so a
+        batch ratio written there sets the rows per step. `load_config` rejects an unknown `tournament:`
+        key, a non-mapping or an empty `match_active`; `m63 validate-configs` also checks that
+        `match_active` names a sibling that has no `match_active` of its own.
       - **Not done.** Adaptive second seeds for near-ties; generative post-SFT evals (NIAH, termination
         rate, JSON validity); real BPB suites (data).
     * **Optimizer and schedules** (§5):
       - **Muon.** `training.optimizer: muon` (`train/muon.py`) applies Muon to 2-D projections, each routed
         expert orthogonalised separately and Q/K/V per head. AdamW handles embeddings and n-gram tables,
         the head, norms and other 1-D tensors, routers, convolutions, per-head gates, positional tables and
-        memory.
+        memory. mHC's static biases and gates (`b_pre`, `b_post`, the 2-D `b_res`, `alpha`) go to AdamW
+        without weight decay.
       - **Update scaling.** Newton–Schulz runs 8 + 2 iterations. The stabilising polynomial
         2x − 1.5x³ + 0.5x⁵ is our choice; the research gives only the split. Updates are rescaled to RMS
         0.18 so Muon shares AdamW's learning rate, schedule and weight decay. It is one optimizer object,
@@ -322,8 +332,12 @@ makes no capability claims**.
       - **Security.** `eval/mm_injection.py` (multimodal carriers, attempted vs completed ASR through the
         real control plane) and `eval/adaptive_attack.py` (ASR@k, utility under attack, over-defense) feed
         a Tier-2 table in `m63 release-check`. It is measured and never blocks; only `planner_kind=model`
-        reports count. Official datasets and backends, an LLM user simulator, and RL or human red teams
-        are not here.
+        reports count. With `--planner model --checkpoint`, the eval refuses a checkpoint whose config
+        fingerprint matches neither `--config` nor its text-only variant (what `m63 train` trains), and
+        reports record the eval and checkpoint config fingerprints and the checkpoint's SHA-256.
+        `release-check` shows the checkpoint fingerprint in the Tier-2 source column and flags, without
+        blocking, one that is neither the checked config nor its text-only variant. Official datasets and
+        backends, an LLM user simulator, and RL or human red teams are not here.
     * **Recurrent width and sparse attention** (§4.1, §4.3):
       - **Value heads.** `gdn.value_heads` adds grouped value heads to GDN and KDA and every kernel
         (Qwen3.5 GVA: value head j reads key head j // G). `inner_width` is now the value width, and
@@ -344,8 +358,9 @@ makes no capability claims**.
       - **QSA numbers.** On `recommended` + QSA at 128K, decode reads 99 MiB of K/V and indexer keys
         instead of 3 GiB; the indexer cache is 48 MiB with FP8 keys.
       - **NoPE.** `attention.rotary_dims: 0` (NoPE globals) gets `mtp.rotary_dims` so the MTP layer keeps
-        RoPE. Such candidates carry a pending post-SFT termination gate (`eval/termination.py`) and are
-        never tournament winners until it passes.
+        RoPE, whether the arm writes `rotary_dims` explicitly or as a `scale:` ratio. Such candidates carry
+        a pending post-SFT termination gate (`eval/termination.py`) and are never tournament winners until
+        it passes.
       - **Variants.** `kv_heads_2`, `nope_globals`.
       - **Not done.** Warm-up and joint QSA runs, the RULER/MRCR gate, fused selection kernels.
     * **Backbone** (§4.2, §4.4, §4.5, §5, §9):
@@ -379,8 +394,29 @@ makes no capability claims**.
         heuristic compactor or a `TrainedCompactor` builds the view.
       - **Trust in compactions.** Field-level trust is carried into compactor inputs. A summary is
         labelled with the lowest trust of the events it cites, and `compaction_status` rejects a mismatch.
-        Pinned user rules are never dropped. A compaction resets neural memory. Deletion purges the inline
-        summary with its payload.
+        Pinned user rules are never dropped. A compaction resets neural memory, and recipe positions short
+        of a whole memory segment are dropped, never written. `allow_memory_write` applies per position: a
+        memory segment is written only if every position in it was ingested with writes allowed and none
+        is untrusted.
+      - **Deletion and compaction.** `EventLog.delete` purges every compaction that cites a deleted event,
+        inline summary included. Replay then falls back to the raw log only while it fits the context;
+        otherwise a rebuild raises `CompactionError("re-compaction required after deletion …")` until the
+        branch is compacted again. `compact_session` measures a session without a working context by its
+        rebuilt size (`compaction.rebuilt_positions`), and the planner recovers on its own, compacting
+        before `think_harder_on_repair` re-prefills. `Session.forget(event_ids, reason, tokenizer=…)` is
+        the runtime entry point: it deletes the events, drops the working context, memory, every
+        checkpoint that saw them and this session's media blobs that no surviving ingest uses, then logs a
+        fresh forced compaction at the head. `EventLog.append` refuses, under the log lock, a compaction
+        that cites a deleted event (`EventLogError`; `Session.compact` raises `CompactionError`), so a
+        deletion racing a compaction cannot leave deleted text in it.
+      - **Prefix keys.** `Session.prefix_key` covers the active compaction (its payload hash at its
+        lineage position, and its summary segments' trust labels in `trust_digest`; an invalid compaction
+        that replay ignores leaves the key unchanged). It also covers each ingest's `allow_memory_write`,
+        `memory_enabled` and a digest of the whole memory state (fast weights, momentum, segment summary),
+        so memory loaded with `load_memory_snapshot` changes the key. Replicas whose floats differ bitwise
+        miss instead of sharing. It raises `ValueError` for a working context built from a compaction view
+        that is no longer current. A raw `EventLog.delete` of an uncited event still leaves a live session
+        stale until its next rebuild; `Session.forget` avoids that.
       - **Planner integration.** `ModelPlanner` compacts past `runtime.compaction_trigger_fraction` of the
         context budget and re-ingests current artifacts. `export_compaction_pairs` writes training pairs.
         `m63 compaction-eval` measures retention, continuity and trust.
@@ -421,12 +457,21 @@ makes no capability claims**.
     * **Where groups meet** (found when the groups were merged):
       - With the encoder schedule and Muon together, encoder parameters get `lr_mult` groups in both
         optimizers.
-      - A cooldown branch taken while the encoders are frozen keeps their optimizer slots.
+      - A cooldown branch holds exactly the parent optimizer's parameters: an encoder frozen by the
+        schedule keeps its slots, and parameters frozen before the trainer was built (QSA warm-up through
+        `freeze_all_but_indexers`) stay out of the branch and frozen. The post-SFT readout clips indexer and
+        backbone gradients under separate norms through the trainer's own helper.
       - Muon routes n-gram tables and additive trust offsets to AdamW without decay.
-      - The NVFP4 count uses MoE layers only (first dense layers have no experts or router) and excludes
-        host-offloaded n-gram tables.
+      - The NVFP4 count uses MoE layers only (first dense layers have no experts or router) and is
+        GPU-resident. With `ngram.offload: host` the card and `m63 capacity` add "(+ N GB BF16 n-gram
+        tables in host DRAM)" (card key `weights_bytes_host_dram`), and the saving is stated vs BF16 on GPU.
       - Capacity functions take `loop_passes=None` (the max passes for an always-on loop) everywhere,
-        indexer bytes included.
+        indexer and residual bytes included. Block AttnRes keeps the embedding, every completed block and
+        the partial sum: `residual_blocks + 1` d-vectors without a loop (72 KiB at reference width, not the
+        research report's 64 KB), and each loop restart closes one more block.
+      - The manifest's "Active per text token" column counts one pass. With an always-on loop, or an
+        optional loop whose default is above 1 pass, it is labelled "one pass" and a row gives the figure
+        at the default pass count (JSON: `default_loop_passes`, `active_per_token_default_passes_*`).
       - A pre-existing bug is fixed: `training_compute` now counts half of the synchronized-AV positions as
         visual. It read a mixture key `av` instead of `av_sync`. The vision-encoder term rises from +4.0% to
         +4.7% and the reference total from 2.125e23 to 2.136e23 FLOPs (`MODEL_CARD.md`).
