@@ -173,6 +173,24 @@ class MultimodalConfig:
 
 
 @dataclass(frozen=True)
+class MuonConfig:
+    """Muon hyper-parameters (``training.optimizer: muon``; docs/RESEARCH_2026-12.md §5, Track B §1.3).
+
+    Defaults follow DeepSeek-V4 as the research reports it: momentum 0.95 with Nesterov, update RMS 0.18 (the
+    orthogonalised update is rescaled to AdamW's typical update RMS, so Muon shares ``peak_lr`` and
+    ``weight_decay``), and a hybrid Newton-Schulz of 10 iterations whose last 2 are stabilising (train/muon.py).
+    """
+
+    momentum: float = 0.95
+    nesterov: bool = True
+    ns_steps: int = 10  # Newton-Schulz iterations in total
+    ns_stabilize_steps: int = 2  # trailing iterations with p(x) = 2x - 1.5x^3 + 0.5x^5 (singular values -> 1)
+    update_rms: float = 0.18  # target RMS of each orthogonalised update (Moonshot/NVIDIA use 0.2)
+    per_head_qkv: bool = True  # orthogonalise Q/K/V projections head by head (Kimi K3, GLM-5)
+    per_expert: bool = True  # orthogonalise each routed expert's matrix separately
+
+
+@dataclass(frozen=True)
 class TrainingConfig:
     precision: str = "bf16"
     optimizer: str = "adamw"
@@ -198,6 +216,12 @@ class TrainingConfig:
     lambda_balance: float = 1.0  # multiplies the (already small) router aux loss
     lambda_mtp: float = 0.3
     lambda_memory: float = 0.01
+    # December 2026 research (§5): decay shape of the WSD schedule; "minus_sqrt" is lr = peak + (floor - peak) * sqrt(f)
+    # over the decay window (Nemotron 3 Super decays that way over the final 20%). "linear" is the blueprint schedule.
+    # The window is still decay_fraction (default 0.1, unchanged for full.yaml): pair minus_sqrt with
+    # decay_fraction: 0.2 for the research schedule, as configs/recommended.yaml does.
+    decay_shape: str = "linear"
+    muon: MuonConfig = field(default_factory=MuonConfig)  # used when optimizer == "muon"
 
 
 @dataclass(frozen=True)
@@ -433,6 +457,7 @@ def validate(cfg: M63Config) -> None:
             errs.append("memory anchors must lie outside the looped layers (each anchor reads and writes once)")
     elif lp.default_passes != 1:
         errs.append("loop.default_passes must be 1 while the loop is disabled")
+    errs += _validate_training(cfg.training)
     mm = cfg.multimodal
     if mm.enabled:
         frames_per_sec = 1000.0 / mm.hop_ms
@@ -455,6 +480,33 @@ def validate(cfg: M63Config) -> None:
                             "chunked audio attention would see later windows; set audio_attention: causal")
     if errs:
         raise ConfigError("; ".join(errs))
+
+
+OPTIMIZERS = ("adamw", "muon")
+SCHEDULES = ("warmup_stable_decay", "cosine")  # cosine: the control arm of docs/RESEARCH_2026-12.md §5
+DECAY_SHAPES = ("linear", "minus_sqrt")
+
+
+def _validate_training(t: TrainingConfig) -> list[str]:
+    errs = []
+    if t.optimizer not in OPTIMIZERS:
+        errs.append(f"training.optimizer must be one of {OPTIMIZERS}")
+    if t.schedule not in SCHEDULES:
+        errs.append(f"training.schedule must be one of {SCHEDULES}")
+    if t.decay_shape not in DECAY_SHAPES:
+        errs.append(f"training.decay_shape must be one of {DECAY_SHAPES}")
+    if not 0.0 <= t.decay_fraction <= 1.0:
+        errs.append("training.decay_fraction must be in [0, 1]")
+    mu = t.muon
+    if not 0.0 <= mu.momentum < 1.0:
+        errs.append("training.muon.momentum must be in [0, 1)")
+    if mu.ns_steps < 1:
+        errs.append("training.muon.ns_steps must be >= 1")
+    if not 0 <= mu.ns_stabilize_steps <= mu.ns_steps:
+        errs.append("training.muon.ns_stabilize_steps must be in [0, ns_steps]")
+    if not mu.update_rms > 0:
+        errs.append("training.muon.update_rms must be > 0 (the RMS each orthogonalised update is scaled to)")
+    return errs
 
 
 # ---------------------------------------------------------------------- presets

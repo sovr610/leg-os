@@ -1,7 +1,7 @@
 # Recommended defaults (docs/IMPROVEMENTS.md §1, §3, §4, §9; docs/RESEARCH_2026-12.md §4, §5, §11): the
 # low-risk changes, selectable as one config. full.yaml remains the blueprint baseline; each change here is also a
 # separate proxy-tournament variant (configs/tournament/{kda,kv_heads_half,memory_off,text_timestamps,av_chunk_2s,
-# kda_k3_decay,ffn_clamp10,untied_embeddings,recommended_defaults}.yaml) and must win there before it replaces the
+# kda_k3_decay,ffn_clamp10,untied_embeddings,schedule_minus_sqrt,recommended_defaults}.yaml) and must win there before it replaces the
 # baseline.
 extends: full.yaml
 model:
@@ -23,3 +23,6 @@ multimodal:
   timestamp_mode: text  # "<|av_chunk|> 12": readable by the recurrent layers, which see no RoPE or time embedding
   av_chunk_ms: 2000  # 2-second AV windows
   audio_attention: causal  # 2 s is half a 4-s audio chunk: token-causal attention keeps windows causal
+training:
+  decay_shape: minus_sqrt  # Nemotron 3 Super: WSD with a minus-sqrt decay over the final 20% (§5); cosine is the control
+  decay_fraction: 0.2

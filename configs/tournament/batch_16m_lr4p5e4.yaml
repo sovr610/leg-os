@@ -1,0 +1,4 @@
+# Batch/LR prior (docs/RESEARCH_2026-12.md §5): AdamW at 16M tokens and LR 4.5e-4 (Nemotron 3 Super's peak):
+# 2x batch and 2.25x LR relative to the base (see batch_16m_lr3e4.yaml for how ratios are applied).
+extends: ../proxy_1b3.yaml
+training: {global_batch_tokens: 2097152, peak_lr: 0.00135}

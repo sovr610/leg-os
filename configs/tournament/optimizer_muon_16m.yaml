@@ -1,0 +1,7 @@
+# Optimizer + batch prior (docs/RESEARCH_2026-12.md §5; Track B §4.2 "optimizer_muon_2xbatch"): Muon at 16M tokens
+# (2x the 8.4M baseline) and LR 3e-4 (1.5x). Ratios are read relative to proxy_1b3 (2x batch, 1.5x LR) and applied
+# to the tournament base, so the arm runs half the steps at the same positions. It pairs with the AdamW arm
+# batch_16m_lr3e4 (same batch and LR) and serves the "no loss at 2x batch" half of the Track B §4.3 optimizer gate
+# (Muon at 2x batch against AdamW at the base batch); optimizer_muon covers the equal-batch half.
+extends: ../proxy_1b3.yaml
+training: {optimizer: muon, global_batch_tokens: 2097152, peak_lr: 0.0009}
