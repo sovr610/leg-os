@@ -1,0 +1,5 @@
+# Long-session ablation (docs/RESEARCH_2026-12.md §7.3, roadmap #6): the trained-compactor arm. Needs a model-written
+# compactor passed to the planner (runtime.compaction.TrainedCompactor); the planner refuses to run without one.
+# Decode-time only: skipped by the text tournament.
+extends: ../proxy_1b3.yaml
+runtime: {compaction: true, compactor: trained}

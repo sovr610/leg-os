@@ -16,6 +16,22 @@ contract of :class:`m63_omni.agent.orchestrator.Orchestrator`:
    idempotency keys, timeout class, verifier list, budget). Every envelope parses
    and every argument object validates against its tool schema, by construction.
 
+Two optional behaviours, both off by default (``docs/RESEARCH_2026-12.md`` §7.2-§7.3):
+
+* **reasoning slot** (``runtime.reasoning_budget_tokens`` / ``PlannerConfig.reasoning_tokens``): before the
+  envelope the model may write up to that many tokens of free text between ``<|assistant|>`` and
+  ``<|tool_call|>`` (it ends the segment by choosing ``<|tool_call|>``; the budget forces it). Only ordinary
+  tokens are allowed, so reasoning cannot open a role, trust or tool-call span. The segment is logged as its own
+  untrusted assistant note (``"reasoning"`` metadata) and is **never parsed**: actions come only from the
+  schema-guided envelope. It stays in the working context (recurrent state cannot forget it selectively) across
+  tool turns; the next compaction drops reasoning that precedes a newer user message (DeepSeek's retention rule);
+* **compaction** (``runtime.compaction`` / ``PlannerConfig.compaction``): before and after ingesting a bundle,
+  a working context past ``runtime.compaction_trigger_fraction`` of its budget is compacted into a
+  ``context_compaction`` derived view (:mod:`runtime.compaction`), heuristic by default or a supplied
+  ``compactor`` (``runtime.compactor: trained``). After a compaction the current artifact references and
+  summaries (the timeline) are rendered fresh from the bundle right after the compacted context, unless the
+  compaction re-reads them verbatim (Track C F3: system + pinned set + current timeline + summary + tail).
+
 :func:`open_model_session` opens the control-plane session and the runtime
 session on **one** :class:`EventLog`, so intake, plans, receipts, model input,
 and model output are a single authoritative history. When the control plane
@@ -38,6 +54,7 @@ from ..agent.schemas import SCHEMA_VERSION, parse_envelope
 from ..common import Trust, canonical_json
 from ..data.tokenizer import TRUST_TOKENS, UNTRUSTED_CLOSE_TOKEN
 from ..model.m63 import M63Omni
+from .compaction import CompactionPolicy, Compactor, HeuristicCompactor, compact_session
 from .session import Session
 from .structured import SchemaDecoder
 
@@ -70,21 +87,39 @@ class PlannerConfig:
     max_array_items: int = 4
     max_context_tokens_per_item: int = 512
     think_harder_on_repair: bool = False  # run the looped block max_passes times once a repair is needed
+    reasoning_tokens: Optional[int] = None  # reasoning budget before the envelope; None = runtime.reasoning_budget_tokens
+    compaction: Optional[bool] = None  # compact the working context when over budget; None = runtime.compaction
 
 
 class ModelPlanner:
     def __init__(self, session: Session, tokenizer, config: PlannerConfig = PlannerConfig(),
-                 generator: Optional[torch.Generator] = None) -> None:
+                 generator: Optional[torch.Generator] = None, compactor: Optional[Compactor] = None) -> None:
         self.session, self.tok, self.cfg, self.generator = session, tokenizer, config, generator
         self._seen: set[str] = set()
         self._runs: set[str] = set()
         self.envelopes: list[dict] = []
+        rt = session.model.cfg.runtime
+        self.reasoning_budget = rt.reasoning_budget_tokens if config.reasoning_tokens is None else int(config.reasoning_tokens)
+        if self.reasoning_budget < 0:
+            raise ValueError("reasoning_tokens must be >= 0")
+        self.compaction_enabled = rt.compaction if config.compaction is None else bool(config.compaction)
+        self.compaction_policy = CompactionPolicy.from_config(session.model.cfg) if self.compaction_enabled else None
+        if self.compaction_enabled and compactor is None:
+            if rt.compactor == "trained":
+                raise ValueError("runtime.compactor is 'trained': pass compactor=TrainedCompactor(...) to the planner")
+            compactor = HeuristicCompactor(lambda ids: tokenizer.decode(list(ids), skip_special=True))
+        self.compactor = compactor
+        self.compactions: list[str] = []  # context_compaction event IDs this planner logged
+        self.reasoning: list[dict] = []  # decoded reasoning segments, for inspection (the log holds the tokens)
+        self._reason_mask: Optional[torch.Tensor] = None
+        self._compaction_retry: Optional[tuple[str, int]] = None
+        self._ctx_events: dict[str, str] = {}  # artifact reference/summary key -> ingest event ID
 
     # ----------------------------------------------------------- context
     def _special(self, name: str) -> int:
         return self.tok.special_id(name)
 
-    def _ingest_text(self, opener: str, text: str, trust: Trust, closer: Optional[str] = None) -> None:
+    def _ingest_text(self, opener: str, text: str, trust: Trust, closer: Optional[str] = None):
         ids = [self._special(opener)]
         untrusted = trust is Trust.UNTRUSTED
         if untrusted:
@@ -94,7 +129,7 @@ class ModelPlanner:
             ids.append(self._special(UNTRUSTED_CLOSE_TOKEN))
         if closer:
             ids.append(self._special(closer))
-        self.session.ingest(ids, trust=trust)
+        return self.session.ingest(ids, trust=trust)
 
     def _ingest_context(self, b: ContextBundle) -> None:
         if b.run_id not in self._runs:
@@ -124,7 +159,7 @@ class ModelPlanner:
         key = "artifacts:" + arts
         if key not in self._seen:
             self._seen.add(key)
-            self._ingest_text("<|tool_result|>", arts, Trust.TOOL_VERIFIED, "<|/tool_result|>")
+            self._ctx_events[key] = self._ingest_text("<|tool_result|>", arts, Trust.TOOL_VERIFIED, "<|/tool_result|>").event_id
         for a in b.artifacts:
             if "summary" not in a:
                 continue
@@ -133,7 +168,7 @@ class ModelPlanner:
             if k in self._seen:
                 continue
             self._seen.add(k)
-            self._ingest_text("<|tool_result|>", body, summary_trust(a), "<|/tool_result|>")
+            self._ctx_events[k] = self._ingest_text("<|tool_result|>", body, summary_trust(a), "<|/tool_result|>").event_id
         for o in b.observations:
             k = "obs:" + canonical_json(o)
             if k in self._seen:
@@ -150,14 +185,83 @@ class ModelPlanner:
             self.session.attach_branch(bundle.branch_id)
         if self.cfg.think_harder_on_repair and bundle.mode == "repair" and self.session.model.cfg.loop.enabled:
             self.session.think_harder()  # cheaper than escalating to the flagship; logged and replayable
+        self._maybe_compact()
         self._ingest_context(bundle)
+        if self._maybe_compact():
+            self._ingest_context(bundle)  # the current artifacts again, right after the compacted context
         env = self.decode(bundle)
         self.envelopes.append(env)
         return env
 
+    def _maybe_compact(self) -> bool:
+        """Compact when over budget; ``True`` when a compaction was logged."""
+        if not self.compaction_enabled:
+            return False
+        s, pol = self.session, self.compaction_policy
+        retry = self._compaction_retry
+        if retry is not None and retry[0] == s.branch_id and s.tokens < retry[1]:
+            return False  # the last attempt could not shrink this context; wait until it has grown
+        ev = compact_session(s, self.tok, compactor=self.compactor, policy=pol)
+        if ev is None:
+            if s.tokens > pol.trigger_tokens:
+                self._compaction_retry = (s.branch_id, s.tokens + pol.trigger_tokens - pol.target_tokens)
+            return False
+        self.compactions.append(ev.event_id)
+        self._compaction_retry = None
+        # artifact references and summaries the compaction does not re-read verbatim left the working context:
+        # forget them so the next ingest renders the current ones fresh from the bundle
+        reread = {c["event"] for c in ev.payload.get("context") or [] if "event" in c and "span" not in c}
+        for key, eid in list(self._ctx_events.items()):
+            if eid not in reread:
+                self._seen.discard(key)
+                del self._ctx_events[key]
+        return True
+
+    def _reasoning_allowed(self, width: int) -> torch.Tensor:
+        """Ordinary tokens plus the ``<|tool_call|>`` terminator; every other special token is masked."""
+        if self._reason_mask is None or self._reason_mask.numel() != width:
+            mask = torch.zeros(width, dtype=torch.bool)
+            for i in range(min(width, self.tok.vocab_size)):
+                if self.tok.is_special(i):
+                    continue
+                try:
+                    mask[i] = len(self.tok.token_bytes(i)) > 0
+                except Exception:  # noqa: BLE001 - an ID the tokenizer never produces
+                    continue
+            mask[self._special("<|tool_call|>")] = True
+            self._reason_mask = mask
+        return self._reason_mask
+
+    def _reason(self, plan_id: str) -> None:
+        """Decode the bounded reasoning segment (after ``<|assistant|>``) and log it as an untrusted note."""
+        s, end = self.session, self._special("<|tool_call|>")
+        produced: list[int] = []
+        stop = "budget"
+        for _ in range(self.reasoning_budget):
+            logits = s.next_logits()[0].float()
+            allowed = self._reasoning_allowed(logits.shape[-1]).to(logits.device)
+            logits = logits.masked_fill(~allowed, float("-inf"))
+            if self.cfg.temperature > 0:
+                tok = int(torch.multinomial(torch.softmax(logits / self.cfg.temperature, -1), 1, generator=self.generator))
+            else:
+                tok = int(logits.argmax())
+            if tok == end:
+                stop = "end"
+                break
+            s.feed([tok])
+            produced.append(tok)
+        meta = {"plan_id": plan_id, "budget": self.reasoning_budget, "tokens": len(produced), "stop": stop}
+        s.commit_assistant({"reasoning": meta})
+        self.reasoning.append({**meta, "text": self.tok.decode(produced, skip_special=True)})
+
     def decode(self, bundle: ContextBundle) -> dict[str, Any]:
         s, cfg = self.session, self.cfg
-        s.feed([self._special("<|assistant|>"), self._special("<|tool_call|>")])
+        if self.reasoning_budget > 0:
+            s.feed([self._special("<|assistant|>")])
+            self._reason(bundle.plan_id_hint)  # free text, never parsed; ends at <|tool_call|> or the budget
+            s.feed([self._special("<|tool_call|>")])
+        else:
+            s.feed([self._special("<|assistant|>"), self._special("<|tool_call|>")])
         d = SchemaDecoder(s, self.tok, temperature=cfg.temperature, generator=self.generator,
                           max_string_tokens=cfg.max_string_tokens, max_array_items=cfg.max_array_items)
         plan_id = bundle.plan_id_hint
