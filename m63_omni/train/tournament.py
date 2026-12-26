@@ -26,10 +26,40 @@ seed-to-seed standard deviation. A report is *decision-grade* only when it used
 real held-out data (a custom ``batch_fn``) and at least two seeds; synthetic
 batches make it a smoke test (``docs/RESEARCH_2026-12.md`` §3). Proxies should
 also keep the target's MoE sparsity and recurrent width (``configs/proxy_faithful.yaml``).
+
+December 2026 protocol (``docs/RESEARCH_2026-12.md`` §3, Track H §3.C), every part opt-in so default runs and
+their outputs are unchanged:
+
+* **BPB vector** (``bpb_suite``): rank on bits-per-byte of gold targets per held-out category
+  (:mod:`m63_omni.eval.bpb`) instead of one LM loss; ``eval_loss`` is still reported. Bytes do not depend on
+  the tokenizer, so a per-candidate suite (``cfg -> BPBSuite``) lets candidates with different vocabularies
+  compete (the tokenizer tournament of §10.3).
+* **Noise model**: each ranked metric gets a noise band ``max(95% bootstrap half-width over eval items,
+  checkpoint sigma over the last checkpoint_window checkpoints, seed sigma)`` reported as its CI; the
+  dominance tolerance per metric is the median band component across candidates, so a candidate wins only
+  by a margin beyond noise. An SNR per metric (spread across candidates / tolerance) flags metrics below
+  ``snr_threshold`` as not decision-grade.
+* **End of decay** (``cooldown_fraction``): WSD candidates train a stable phase, then a cooldown branch
+  (:meth:`~m63_omni.train.trainer.Trainer.cooldown_branch`) over the final fraction of their steps, and are
+  compared there; cosine candidates decay over the whole run. Readouts can be a checkpoint merge
+  (``readout="merge"``, :mod:`m63_omni.train.merge`) over the evaluated checkpoints.
+* **Post-SFT readout** (``post_sft``): a hook applied to every evaluated model before scoring
+  (:func:`~m63_omni.train.sft_readout.make_sft_readout`).
+* **Non-inferiority floors** (``floor_metrics``): a candidate that loses more than the tolerance to the
+  reference on a floor metric (orchestrator BPB, IFEval-gold BPB) fails its gates.
+* **Training variants**: a variant may override ``training`` (optimizer, schedule, decay shape, Muon
+  settings). Scale-dependent keys (``SCALE_RELATIVE_TRAINING``: peak LR, batch tokens, ramp and warmup
+  lengths) are read relative to the config the variant extends and that ratio is applied to the base, so "2x batch,
+  1.5x LR" means the same on the proxy and on ``tiny``; a batch ratio changes the rows per step at a
+  matched position budget.
+
+``protocol_gaps`` lists which of these a report did not use; ``decision_grade`` keeps its original meaning
+(real data and >= 2 seeds).
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import time
@@ -40,11 +70,13 @@ from typing import Any, Callable, Optional, Sequence
 import numpy as np
 import torch
 
-from ..config import GATED_GQA, M63Config, _deep_merge, _read, from_dict
+from ..config import GATED_GQA, M63Config, _deep_merge, _read, from_dict, load_config
+from ..eval.bpb import BPBScores, BPBSuite, score_suite
 from ..eval.efficiency import measure
 from ..eval.harness import bootstrap_ci
 from ..model.m63 import M63Omni
 from ..model.manifest import build_manifest
+from .merge import MERGE_METHODS, merge_state_dicts, merge_weights
 from .trainer import Trainer, as_batch, synthetic_batch
 
 BatchFn = Callable[[M63Config, int, int, int, int], Any]  # (cfg, cursor, batch, seq_len, seed) -> batch
@@ -55,6 +87,11 @@ class Candidate:
     name: str
     cfg: M63Config
     overrides: dict
+    scales: dict = field(default_factory=dict)  # scale-relative training overrides: key -> ratio applied to the base
+
+    @property
+    def batch_scale(self) -> float:
+        return float(self.scales.get("global_batch_tokens", 1.0))
 
 
 @dataclass
@@ -83,6 +120,15 @@ class CandidateResult:
     loop_eval: dict = field(default_factory=dict)  # eval loss at each loop pass count (looped candidates)
     seed_losses: list = field(default_factory=list)  # mean held-out loss per training seed
     seed_std: float = 0.0  # sample std of seed_losses (0 with one seed)
+    # December 2026 protocol (all empty / neutral unless enabled)
+    metrics: dict = field(default_factory=dict)  # ranked metric -> value (eval_loss, or bpb/<category>)
+    metric_ci: dict = field(default_factory=dict)  # metric -> (value - band, value + band)
+    noise: dict = field(default_factory=dict)  # metric -> {bootstrap_half, checkpoint_std, seed_std, band}
+    metrics_pre_sft: dict = field(default_factory=dict)  # readout metrics before the post-SFT hook
+    checkpoint_steps: list = field(default_factory=list)  # steps whose checkpoints were evaluated (first seed)
+    checkpoint_metrics: list = field(default_factory=list)  # their metrics (first seed)
+    batch_rows: int = 0  # sequences per step (the runner's batch times the variant's batch ratio)
+    schedule: dict = field(default_factory=dict)  # stable/cooldown steps, peak and final LR, end_of_decay
 
 
 @dataclass
@@ -96,6 +142,19 @@ class TournamentReport:
     notes: dict[str, list[str]] = field(default_factory=dict)  # overrides a candidate carried but this run did not exercise
     data: str = "synthetic"  # "synthetic" (the default batch_fn) or "custom" (caller-supplied held-out data)
     seeds: int = 1
+    # December 2026 protocol
+    metric_names: list = field(default_factory=lambda: ["eval_loss"])  # the quality axes of the Pareto front
+    snr: dict = field(default_factory=dict)  # metric -> (max - min across candidates) / tolerance
+    snr_threshold: float = 2.0
+    readout: str = "final"  # "final" checkpoint or "merge:<method>" over the evaluated checkpoints
+    checkpoint_window: int = 1
+    cooldown_fraction: float = 0.0
+    post_sft: str = ""  # description of the post-SFT hook, "" when none
+    bpb_suite: str = ""  # suite name, "" when ranking on eval loss
+    bpb_synthetic: bool = False
+    floor_metrics: list = field(default_factory=list)
+    not_end_of_decay: list = field(default_factory=list)  # candidates whose readout was not at the end of a decay
+    window_outside_decay: list = field(default_factory=list)  # candidates with evaluated checkpoints before the decay
 
     @property
     def winners(self) -> list[str]:
@@ -114,17 +173,50 @@ class TournamentReport:
     def decision_grade(self) -> bool:
         return not self.not_decision_grade_reasons
 
+    @property
+    def low_snr_metrics(self) -> list[str]:
+        """Ranked metrics whose spread across candidates is under ``snr_threshold`` tolerances: not decision-grade."""
+        return [m for m in self.metric_names if self.snr.get(m, 0.0) < self.snr_threshold]
+
+    @property
+    def protocol_gaps(self) -> list[str]:
+        """Parts of the docs/RESEARCH_2026-12.md §3 protocol this report did not use (independent of decision_grade)."""
+        out = []
+        if not self.bpb_suite:
+            out.append("ranked on one held-out LM loss, not a bits-per-byte vector on gold answers (pass bpb_suite)")
+        elif self.bpb_synthetic:
+            out.append("the BPB suite is synthetic fixtures, not real held-out gold answers")
+        if self.checkpoint_window < 2:
+            out.append("no checkpoint noise: only the final checkpoint was evaluated (checkpoint_window >= 2; the "
+                       "research uses the last 5-10 checkpoints of the decay)")
+        if self.not_end_of_decay:
+            out.append("not compared at the end of a learning-rate decay: " + ", ".join(self.not_end_of_decay)
+                       + " (use cooldown_fraction, or more steps than the warmup)")
+        if self.window_outside_decay:
+            out.append("evaluated checkpoints start before the decay: " + ", ".join(self.window_outside_decay))
+        if not self.post_sft:
+            out.append("no post-SFT readout (post_sft): pretraining-only rankings can flip after SFT")
+        return out
+
     def to_dict(self) -> dict:
         return {"base_fingerprint": self.base_fingerprint, "budget": self.budget, "mode": self.mode, "winners": self.winners,
                 "tolerances": self.tolerances, "results": [asdict(r) for r in self.results], "skipped": self.skipped,
                 "notes": self.notes, "data": self.data, "seeds": self.seeds, "decision_grade": self.decision_grade,
-                "not_decision_grade_reasons": self.not_decision_grade_reasons}
+                "not_decision_grade_reasons": self.not_decision_grade_reasons,
+                "metric_names": self.metric_names, "snr_threshold": self.snr_threshold,
+                "snr": {m: (v if math.isfinite(v) else None) for m, v in self.snr.items()},  # None: zero tolerance
+                "low_snr_metrics": self.low_snr_metrics, "readout": self.readout,
+                "checkpoint_window": self.checkpoint_window, "cooldown_fraction": self.cooldown_fraction,
+                "post_sft": self.post_sft, "bpb_suite": self.bpb_suite, "bpb_synthetic": self.bpb_synthetic,
+                "floor_metrics": self.floor_metrics, "protocol_gaps": self.protocol_gaps}
 
     def to_markdown(self) -> str:
         lines = [f"# Proxy tournament ({self.budget}-matched, {self.mode} training)", ""]
         if not self.decision_grade:
             lines += ["**Not decision-grade:** " + "; ".join(self.not_decision_grade_reasons) + ". Treat the ranking as a "
                       "smoke test, not as evidence for or against a variant.", ""]
+        if self.protocol_gaps:
+            lines += ["Protocol gaps (docs/RESEARCH_2026-12.md §3): " + "; ".join(self.protocol_gaps) + ".", ""]
         lines += ["| candidate | resident | active | steps | eval loss (95% CI) | TPOT ms | KV B/token | state B | load max/mean | systems | Pareto |",
                  "|---|---:|---:|---:|---|---:|---:|---:|---:|---|---|"]
         for r in sorted(self.results, key=lambda r: r.eval_loss):
@@ -134,7 +226,9 @@ class TournamentReport:
                 f"{r.recurrent_bytes} | {r.router_max_over_mean:.2f} | {'pass' if r.systems_pass else 'FAIL: ' + '; '.join(r.gate_failures)} | "
                 f"{'★' if r.pareto else ''} |")
         tol = self.tolerances
-        lines += ["", f"Winners (systems gates passed and Pareto-optimal on eval loss, TPOT, KV bytes): "
+        lines += self._metric_table()
+        axes = "eval loss" if self.metric_names == ["eval_loss"] else ", ".join(self.metric_names)
+        lines += ["", f"Winners (systems gates passed and Pareto-optimal on {axes}, TPOT, KV bytes): "
                       f"{', '.join(self.winners) or 'none'}",
                   f"Dominance tolerances: eval loss ±{tol.get('eval_loss', 0):.4f}, TPOT ±{100 * tol.get('tpot_relative', 0):.0f}%"
                   + (f" (seeds: {self.seeds}; median seed std {tol.get('seed_std_median', 0):.4f})." if self.seeds > 1 else ".")]
@@ -151,6 +245,24 @@ class TournamentReport:
             lines += [f"- {name}: {'; '.join(n)}" for name, n in sorted(self.notes.items())]
         lines += ["", "Small-scale results select candidates for the pilot; they are not capability claims."]
         return "\n".join(lines)
+
+    def _metric_table(self) -> list[str]:
+        """The ranked-metric vector with noise bands; empty for a default (eval-loss, final-checkpoint) report."""
+        if self.metric_names == ["eval_loss"] and self.checkpoint_window < 2 and not self.post_sft:
+            return []
+        names = self.metric_names
+        out = ["", f"Ranked metrics ({self.readout} readout" + (f", after {self.post_sft}" if self.post_sft else "")
+               + "; value ± noise band = max(95% bootstrap half-width, checkpoint σ, seed σ); lower is better):", "",
+               "| candidate | " + " | ".join(names) + " |", "|---|" + "---:|" * len(names)]
+        for r in self.results:
+            cells = [f"{r.metrics[m]:.4f} ± {r.noise[m]['band']:.4f}" for m in names]
+            out.append(f"| {r.name} | " + " | ".join(cells) + " |")
+        out.append("| *tolerance* | " + " | ".join(f"{self.tolerances.get(m, 0.0):.4f}" for m in names) + " |")
+        out.append("| *SNR* | " + " | ".join(f"{self.snr.get(m, 0.0):.2f}" for m in names) + " |")
+        if self.low_snr_metrics:
+            out += ["", f"Not decision-grade metrics (SNR < {self.snr_threshold:g}): " + ", ".join(self.low_snr_metrics)
+                    + ". Their differences are within noise at this scale."]
+        return out
 
 
 # ----------------------------------------------------------------- candidates
@@ -185,12 +297,38 @@ def fit_loop(cfg_dict: dict) -> dict:
     return cfg_dict
 
 
+#: Training keys whose absolute value only makes sense at one scale. A variant's value is read relative to the
+#: config it ``extends`` (its ratio to the parent's value) and that ratio is applied to the tournament base.
+SCALE_RELATIVE_TRAINING = ("peak_lr", "global_batch_tokens", "batch_ramp_start_tokens", "batch_ramp_positions",
+                           "warmup_positions")
+
+
+def _relative_training(path: Path, overrides: dict, base: M63Config) -> tuple[dict, dict]:
+    """Rewrite scale-relative training overrides onto ``base``; returns (effective overrides, key -> ratio)."""
+    tr = overrides.get("training")
+    keys = [k for k in SCALE_RELATIVE_TRAINING if isinstance(tr, dict) and k in tr]
+    if not keys:
+        return overrides, {}
+    parent = _read(path).get("extends")
+    ref = load_config(path.parent / parent).training if parent is not None else base.training
+    new_tr, scales = dict(tr), {}
+    for k in keys:
+        if not isinstance(tr[k], (int, float)) or isinstance(tr[k], bool) or not tr[k] > 0:
+            raise ValueError(f"{path.name}: training.{k} must be a positive number")
+        ratio = float(tr[k]) / float(getattr(ref, k))
+        value = getattr(base.training, k) * ratio
+        new_tr[k] = int(round(value)) if isinstance(getattr(base.training, k), int) else value
+        scales[k] = ratio
+    return {**overrides, "training": new_tr}, scales
+
+
 def build_candidates(base: M63Config, variants: Sequence[str | Path]) -> list[Candidate]:
     out = []
     for v in variants:
         ov = variant_overrides(v)
-        merged = fit_loop(fit_anchors(_deep_merge(base.to_dict(), ov)))
-        out.append(Candidate(Path(v).stem, from_dict(merged), ov))
+        eff, scales = _relative_training(Path(v), ov, base)
+        merged = fit_loop(fit_anchors(_deep_merge(base.to_dict(), eff)))
+        out.append(Candidate(Path(v).stem, from_dict(merged), ov, scales))
     return out
 
 
@@ -213,16 +351,26 @@ def _default_batch(cfg: M63Config, cursor: int, batch: int, seq_len: int, seed: 
 
 
 # -------------------------------------------------------------------- running
-def _pareto(rows: list[CandidateResult], loss_tol: float, tpot_rel_tol: float) -> None:
-    """Noise-aware Pareto front on (eval loss, TPOT, KV bytes/token).
+def _pareto(rows: list[CandidateResult], loss_tol: float, tpot_rel_tol: float,
+            metric_tols: Optional[dict[str, float]] = None) -> None:
+    """Noise-aware Pareto front on (quality metrics, TPOT, KV bytes/token).
 
-    ``j`` dominates ``i`` only if it is no worse on every metric (within tolerance) and better than
-    ``i`` by more than the tolerance on at least one — so measurement noise cannot pick a winner.
+    Quality is ``eval_loss`` with tolerance ``loss_tol``, or, when ``metric_tols`` is given, each named entry of
+    ``r.metrics`` with its own tolerance (all lower-is-better). ``j`` dominates ``i`` only if it is no worse on
+    every metric (within tolerance) and better than ``i`` by more than the tolerance on at least one — so
+    measurement noise cannot pick a winner.
     """
-    def tols(r: CandidateResult) -> tuple[float, float, float]:
-        return (loss_tol, tpot_rel_tol * r.tpot_ms, 0.0)
+    names = list(metric_tols) if metric_tols is not None else None
 
-    pts = [(r.eval_loss, r.tpot_ms, r.kv_bytes_per_token) for r in rows]
+    def point(r: CandidateResult) -> tuple:
+        q = (r.eval_loss,) if names is None else tuple(r.metrics[m] for m in names)
+        return q + (r.tpot_ms, r.kv_bytes_per_token)
+
+    def tols(r: CandidateResult) -> tuple:
+        q = (loss_tol,) if names is None else tuple(metric_tols[m] for m in names)
+        return q + (tpot_rel_tol * r.tpot_ms, 0.0)
+
+    pts = [point(r) for r in rows]
     for i, r in enumerate(rows):
         t = tols(r)
         r.pareto = r.systems_pass and not any(
@@ -230,6 +378,40 @@ def _pareto(rows: list[CandidateResult], loss_tol: float, tpot_rel_tol: float) -
             and all(a <= b + tk for a, b, tk in zip(pts[j], pts[i], t))
             and any(a < b - tk for a, b, tk in zip(pts[j], pts[i], t))
             for j in range(len(rows)) if j != i)
+
+
+def _apply_floors(rows: list[CandidateResult], reference: str, floor_metrics: Sequence[str], tol: dict[str, float]) -> None:
+    """Non-inferiority floors: fail any candidate worse than ``reference`` by more than the tolerance on a floor metric."""
+    if not floor_metrics:
+        return
+    ref_row = next(r for r in rows if r.name == reference)
+    for r in rows:
+        for m in floor_metrics:
+            delta = r.metrics[m] - ref_row.metrics[m]
+            if r is not ref_row and delta > tol[m]:
+                r.gate_failures.append(f"non-inferiority: {m} {delta:+.4f} vs {reference} beyond noise {tol[m]:.4f}")
+                r.systems_pass = False
+
+
+def _median(xs: Sequence[float]) -> float:
+    xs = sorted(xs)
+    return xs[len(xs) // 2] if xs else 0.0
+
+
+def _std(xs: Sequence[float]) -> float:
+    return float(np.std(xs, ddof=1)) if len(xs) > 1 else 0.0
+
+
+@dataclass
+class _Measurement:
+    losses: list  # mean LM loss per held-out batch
+    bpb: Optional[BPBScores]
+
+    def metrics(self) -> dict[str, float]:
+        out = {"eval_loss": float(np.mean(self.losses))}
+        if self.bpb is not None:
+            out.update({f"bpb/{c}": v for c, v in self.bpb.bpb.items()})
+        return out
 
 
 def run_tournament(
@@ -251,6 +433,16 @@ def run_tournament(
     timing_repeats: int = 3,
     seeds: int = 1,
     log: Optional[Callable[[str], None]] = None,
+    bpb_suite: Optional[BPBSuite | Callable[[M63Config], BPBSuite]] = None,
+    checkpoint_window: int = 1,
+    checkpoint_every: int = 1,
+    readout: str = "final",
+    merge_method: str = "uniform",
+    cooldown_fraction: float = 0.0,
+    post_sft: Optional[Callable[[M63Omni], M63Omni]] = None,
+    floor_metrics: Sequence[str] = (),
+    snr_threshold: float = 2.0,
+    bootstrap_samples: int = 1000,
 ) -> TournamentReport:
     """Run the tournament.
 
@@ -261,11 +453,30 @@ def run_tournament(
     seed-to-seed standard deviation when ``seeds > 1`` and that is larger) and a relative TPOT
     tolerance, with TPOT the median of ``timing_repeats`` measurements. ``seeds`` trains each
     candidate with seeds ``seed .. seed + seeds - 1`` on the same held-out batches.
+
+    Research protocol options (module docstring; all off by default): ``bpb_suite`` ranks on its per-category
+    BPB vector (a callable ``cfg -> BPBSuite`` tokenizes the same gold texts per candidate, which lifts the
+    shared-vocabulary requirement for a tokenizer tournament; ``eval_loss`` is then per token of different
+    vocabularies and only reported); ``checkpoint_window`` evaluates the last k checkpoints, ``checkpoint_every`` steps apart, for
+    checkpoint noise; ``readout="merge"`` scores a ``merge_method`` average of those checkpoints;
+    ``cooldown_fraction`` compares WSD candidates after a cooldown branch over that final fraction of their
+    steps; ``post_sft`` is applied to every evaluated model first; ``floor_metrics`` are non-inferiority gates
+    against ``reference``; metrics with SNR below ``snr_threshold`` are flagged.
     """
     if budget not in ("positions", "flops"):
         raise ValueError("budget must be 'positions' or 'flops'")
     if seeds < 1:
         raise ValueError("seeds must be >= 1")
+    if checkpoint_window < 1 or checkpoint_every < 1:
+        raise ValueError("checkpoint_window and checkpoint_every must be >= 1")
+    if readout not in ("final", "merge"):
+        raise ValueError("readout must be 'final' or 'merge'")
+    if readout == "merge" and checkpoint_window < 2:
+        raise ValueError("a merge readout needs checkpoint_window >= 2")
+    if merge_method not in MERGE_METHODS:
+        raise ValueError(f"merge_method must be one of {MERGE_METHODS}")
+    if not 0.0 <= cooldown_fraction < 1.0:
+        raise ValueError("cooldown_fraction must be in [0, 1)")
     skipped: dict[str, str] = {}
     notes: dict[str, list[str]] = {}
     runnable = []
@@ -281,9 +492,29 @@ def run_tournament(
     candidates = runnable
     if not candidates:
         raise ValueError("no candidates" + (f" this runner can distinguish (skipped: {sorted(skipped)})" if skipped else ""))
+    per_candidate_suite = callable(bpb_suite)  # cfg -> BPBSuite: each candidate tokenizes the same gold texts
     vocab = {c.cfg.model.vocab_size for c in candidates}
-    if len(vocab) != 1:
-        raise ValueError("candidates must share a vocabulary (matched tokenizer)")
+    if len(vocab) != 1 and not per_candidate_suite:
+        raise ValueError("candidates must share a vocabulary (matched tokenizer); a tokenizer tournament needs a "
+                         "per-candidate bpb_suite (callable cfg -> BPBSuite) so it ranks on bits per byte")
+    suites: dict[str, BPBSuite] = {}
+    if bpb_suite is not None:
+        for c in candidates:
+            suites[c.name] = bpb_suite(c.cfg) if per_candidate_suite else bpb_suite
+            suites[c.name].check(c.cfg.model.vocab_size)
+
+        def signature(st: BPBSuite) -> list:
+            return [(it.category, it.target_bytes, it.target_digest) for it in st.items]
+
+        sig = signature(suites[candidates[0].name])
+        if any(signature(st) != sig for st in suites.values()):
+            raise ValueError("per-candidate BPB suites must score the same gold targets (same categories and target "
+                             "bytes, in the same order)")
+    first_suite = suites.get(candidates[0].name)
+    metric_names = ["eval_loss"] if first_suite is None else [f"bpb/{c}" for c in first_suite.categories()]
+    for m in floor_metrics:
+        if m not in metric_names:
+            raise ValueError(f"floor metric {m!r} is not a ranked metric ({metric_names})")
     manifests = {c.name: build_manifest(c.cfg) for c in candidates}
 
     def train_active(c: Candidate) -> float:  # expected active parameters per position, extra loop passes included
@@ -292,22 +523,67 @@ def run_tournament(
     ref = reference or candidates[0].name
     ref_active = train_active(next(c for c in candidates if c.name == ref))
     results: list[CandidateResult] = []
+    not_end_of_decay: list[str] = []
+    window_outside_decay: list[str] = []
     eval_seed = seed + 1  # held-out batches are identical for every candidate and every training seed
     for c in candidates:
         man = manifests[c.name]
         S = seq_len or c.cfg.training.seq_len
-        n_steps = steps if budget == "positions" else max(1, round(steps * ref_active / train_active(c)))
+        rows = max(1, round(batch * c.batch_scale))
+        base_steps = steps if budget == "positions" else steps * ref_active / train_active(c)
+        # a batch ratio keeps the position budget: rows x steps stays batch x base_steps
+        n_steps = steps if (budget == "positions" and rows == batch) else max(1, round(base_steps * batch / rows))
         cfg = c.cfg.replace(multimodal={"enabled": False})
+        suite = suites.get(c.name)
+        tcfg = cfg.training
+        cosine = tcfg.schedule == "cosine"
+        n_cool = 0
+        if cooldown_fraction > 0 and not cosine:
+            n_cool = min(n_steps, max(1, round(cooldown_fraction * n_steps)))
+        n_stable = n_steps - n_cool
+        snap_steps = sorted({n_steps - j * checkpoint_every for j in range(checkpoint_window)})
+        if snap_steps[0] < 1:
+            raise ValueError(f"{c.name}: checkpoint_window x checkpoint_every exceeds its {n_steps} steps")
+        pps = rows * S
+        if n_cool:
+            decay_from = n_stable
+        elif cosine:
+            decay_from = min(n_steps, math.ceil(tcfg.warmup_positions / pps))
+        else:
+            decay_from = math.ceil(n_steps * (1.0 - tcfg.decay_fraction))
+        if checkpoint_window > 1 and snap_steps[0] <= decay_from:
+            window_outside_decay.append(c.name)
 
-        def train_one(train_seed: int, cfg=cfg, S=S, n_steps=n_steps):
+        def train_one(train_seed: int, cfg=cfg, S=S, n_steps=n_steps, rows=rows, n_cool=n_cool, n_stable=n_stable,
+                      snap_steps=snap_steps):
             torch.manual_seed(train_seed)
             model = M63Omni(cfg)
-            trainer = Trainer(model, lambda cur: batch_fn(cfg, cur, batch, S, train_seed), total_positions=n_steps * batch * S,
-                              segmented_memory=segmented_memory)
+            bf = lambda cur: batch_fn(cfg, cur, rows, S, train_seed)  # noqa: E731
+            pos = rows * S
+            snaps: list[dict] = []
+            hist: list[dict] = []
+            want = set(snap_steps) if (checkpoint_window > 1) else set()
+
+            def run(tr: Trainer, k: int) -> None:
+                for _ in range(k):
+                    hist.append(tr.train_step())
+                    if len(hist) in want:
+                        snaps.append(tr.snapshot())
+
             t0 = time.perf_counter()
-            hist = trainer.fit(n_steps)
-            model.eval()
-            return model, trainer, hist, time.perf_counter() - t0
+            if n_cool:  # stable phase, then a cooldown branch from its last state
+                trainer = Trainer(model, bf, total_positions=n_stable * pos, decay_start_positions=n_stable * pos,
+                                  segmented_memory=segmented_memory)
+                run(trainer, n_stable)
+                trainer = (trainer.cooldown_branch(n_cool, pos) if n_stable else
+                           Trainer(model, bf, total_positions=n_cool * pos, decay_start_positions=0,
+                                   segmented_memory=segmented_memory))
+                run(trainer, n_cool)
+            else:
+                trainer = Trainer(model, bf, total_positions=n_steps * pos, segmented_memory=segmented_memory)
+                run(trainer, n_steps)
+            trainer.model.eval()
+            return trainer.model, trainer, hist, time.perf_counter() - t0, snaps
 
         def eval_losses(model, passes: Optional[int] = None, cfg=cfg, S=S) -> list[float]:
             out_losses = []
@@ -322,26 +598,80 @@ def run_tournament(
                     out_losses.append(float(out.lm_loss))
             return out_losses
 
-        model, trainer, hist, train_s = train_one(seed)
-        losses = eval_losses(model)
-        seed_losses = [float(np.mean(losses))]
-        alarm_set = {a for h in hist for a in h["alarms"]}
-        for extra in range(1, seeds):
-            m2, _, h2, _ = train_one(seed + extra)
-            more = eval_losses(m2)
-            losses += more
-            seed_losses.append(float(np.mean(more)))
-            alarm_set |= {a for h in h2 for a in h["alarms"]}
+        def measure_model(model, sft: bool = True, suite=suite) -> _Measurement:
+            m = post_sft(copy.deepcopy(model)).eval() if (sft and post_sft is not None) else model
+            return _Measurement(eval_losses(m), score_suite(m, suite) if suite is not None else None)
+
+        def evaluate_seed(model, snaps: list[dict]):
+            """(readout measurement, per-checkpoint metrics, pre-SFT readout metrics)."""
+            scratch = copy.deepcopy(model) if snaps else None
+            readout_model = model
+            if readout == "merge":
+                scratch.load_state_dict(merge_state_dicts(snaps, merge_weights(len(snaps), merge_method)))
+                readout_model = copy.deepcopy(scratch)
+            meas = measure_model(readout_model)
+            ckpt = []
+            for k, sd in enumerate(snaps):
+                if readout == "final" and k == len(snaps) - 1:
+                    ckpt.append(meas.metrics())  # the last checkpoint is the final model
+                    continue
+                scratch.load_state_dict(sd)
+                ckpt.append(measure_model(scratch).metrics())
+            pre = measure_model(readout_model, sft=False).metrics() if post_sft is not None else {}
+            return meas, ckpt, pre
+
+        per_seed: list[_Measurement] = []
+        ckpt_per_seed: list[list[dict]] = []
+        pre_per_seed: list[dict] = []
+        alarm_set: set = set()
+        model = trainer = hist = None
+        train_s = 0.0
+        for k in range(seeds):
+            m_k, tr_k, h_k, t_k, snaps = train_one(seed + k)
+            meas, ckpt, pre = evaluate_seed(m_k, snaps)
+            per_seed.append(meas)
+            ckpt_per_seed.append(ckpt)
+            pre_per_seed.append(pre)
+            alarm_set |= {a for h in h_k for a in h["alarms"]}
+            if k == 0:
+                model, trainer, hist, train_s = m_k, tr_k, h_k, t_k
+        losses = [x for meas in per_seed for x in meas.losses]
+        seed_losses = [float(np.mean(meas.losses)) for meas in per_seed]
         loop_eval = {}
         if cfg.loop.enabled:
             loop_eval = {p: float(np.mean(eval_losses(model, p))) for p in range(1, cfg.loop.max_passes + 1)}
         mean, lo, hi = bootstrap_ci(losses, seed=seed)
         if seeds > 1:
             mean = float(np.mean(seed_losses))  # each seed weighs the same
+        # ranked metrics and their noise components
+        seed_metrics = [meas.metrics() for meas in per_seed]
+        values = {m: float(np.mean([sm[m] for sm in seed_metrics])) for m in seed_metrics[0]}
+        values["eval_loss"] = mean
+        boot = {"eval_loss": (hi - lo) / 2}
+        if suite is not None:
+            pooled = BPBScores({cat: [i + s * len(suite.items) for s in range(seeds) for i in ix]
+                                for cat, ix in suite.by_category().items()},
+                               np.concatenate([meas.bpb.nll for meas in per_seed]),
+                               np.concatenate([meas.bpb.nbytes for meas in per_seed]),
+                               np.concatenate([meas.bpb.ntokens for meas in per_seed]))
+            for cat, (b_lo, b_hi) in pooled.bootstrap(n_boot=bootstrap_samples, seed=seed).items():
+                boot[f"bpb/{cat}"] = (b_hi - b_lo) / 2
+        noise, metric_ci = {}, {}
+        for m in values:
+            ck = float(np.mean([_std([cm[m] for cm in ckpts]) for ckpts in ckpt_per_seed]))
+            sd = _std([sm[m] for sm in seed_metrics])
+            band = max(boot[m], ck, sd)
+            noise[m] = {"bootstrap_half": boot[m], "checkpoint_std": ck, "seed_std": sd, "band": band}
+            metric_ci[m] = (values[m] - band, values[m] + band)
         effs = [measure(model, prompt_tokens=min(64, max(cfg.model.context_targets) - 16), new_tokens=8, seed=seed)
                 for _ in range(max(1, timing_repeats))]
         eff = sorted(effs, key=lambda e: e.tpot_ms)[len(effs) // 2]
         alarms = sorted(alarm_set)
+        peak = tcfg.peak_lr
+        end_lr = trainer.lr_at(trainer.state.positions)
+        end_of_decay = abs(end_lr - peak * tcfg.min_lr_ratio) <= 1e-9 * max(peak, 1e-12)
+        if not end_of_decay:
+            not_end_of_decay.append(c.name)
         r = CandidateResult(
             name=c.name, overrides=c.overrides, resident_params=man.total, active_params=man.active_excl_head,
             steps=n_steps, positions=trainer.state.positions, train_flops=6.0 * train_active(c) * trainer.state.positions,
@@ -350,6 +680,14 @@ def run_tournament(
             tpot_ms=eff.tpot_ms, kv_bytes_per_token=eff.kv_bytes_per_token_measured, recurrent_bytes=eff.recurrent_bytes,
             router_max_over_mean=hist[-1]["max_over_mean"], alarms=alarms, loop_eval=loop_eval,
             seed_losses=seed_losses, seed_std=float(np.std(seed_losses, ddof=1)) if seeds > 1 else 0.0,
+            metrics={m: values[m] for m in metric_names}, metric_ci={m: metric_ci[m] for m in metric_names},
+            noise={m: noise[m] for m in metric_names},
+            metrics_pre_sft={m: float(np.mean([p[m] for p in pre_per_seed])) for m in pre_per_seed[0]} if post_sft else {},
+            checkpoint_steps=snap_steps if checkpoint_window > 1 else [], checkpoint_metrics=ckpt_per_seed[0],
+            batch_rows=rows,
+            schedule={"schedule": tcfg.schedule, "decay_shape": tcfg.decay_shape, "stable_steps": n_stable,
+                      "cooldown_steps": n_cool, "peak_lr": peak, "final_lr": end_lr, "end_of_decay": end_of_decay,
+                      "optimizer": tcfg.optimizer},
         )
         if not math.isfinite(r.eval_loss):
             r.gate_failures.append("non-finite eval loss")
@@ -362,22 +700,47 @@ def run_tournament(
         r.systems_pass = not r.gate_failures
         results.append(r)
         if log:
-            log(f"{c.name}: eval {mean:.4f} [{lo:.4f}, {hi:.4f}] tpot {r.tpot_ms:.2f} ms kv {r.kv_bytes_per_token:.0f} B/tok")
+            extra = "" if suite is None else " " + " ".join(f"{m} {values[m]:.4f}" for m in metric_names)
+            log(f"{c.name}: eval {mean:.4f} [{lo:.4f}, {hi:.4f}] tpot {r.tpot_ms:.2f} ms kv {r.kv_bytes_per_token:.0f} B/tok"
+                + extra)
     seed_std_median = 0.0
     if seeds > 1:
         stds = sorted(r.seed_std for r in results)
         seed_std_median = stds[len(stds) // 2]
+    ckpt_std_median = {m: _median([r.noise[m]["checkpoint_std"] for r in results]) for m in metric_names}
     if loss_tolerance is None:
         halves = sorted((r.eval_ci[1] - r.eval_ci[0]) / 2 for r in results)
-        loss_tolerance = max(halves[len(halves) // 2], seed_std_median)
-    _pareto(results, loss_tolerance, tpot_rel_tolerance)
+        loss_tolerance = max(halves[len(halves) // 2], seed_std_median, ckpt_std_median.get("eval_loss", 0.0))
+    tolerances: dict = {"eval_loss": loss_tolerance, "tpot_relative": tpot_rel_tolerance}
+    metric_tols = None
+    if first_suite is not None:
+        metric_tols = {m: max(_median([r.noise[m][k] for r in results]) for k in ("bootstrap_half", "checkpoint_std", "seed_std"))
+                       for m in metric_names}
+        tolerances.update(metric_tols)
+    tol_of = {"eval_loss": loss_tolerance, **(metric_tols or {})}
+    _apply_floors(results, ref, floor_metrics, tol_of)
+    _pareto(results, loss_tolerance, tpot_rel_tolerance, metric_tols)
+    snr = {}
+    for m in metric_names:
+        vals = [r.metrics[m] for r in results]
+        spread = max(vals) - min(vals)
+        snr[m] = spread / tol_of[m] if tol_of[m] > 0 else (math.inf if spread > 0 else 0.0)
     base = candidates[0].cfg
     rep = TournamentReport(base.fingerprint(), budget, results, mode="segmented memory" if segmented_memory else "packed",
                            skipped=skipped, notes=notes, data="synthetic" if batch_fn is _default_batch else "custom",
-                           seeds=seeds)
-    rep.tolerances = {"eval_loss": loss_tolerance, "tpot_relative": tpot_rel_tolerance}
+                           seeds=seeds, metric_names=metric_names, snr=snr, snr_threshold=snr_threshold,
+                           readout="final" if readout == "final" else f"merge:{merge_method}",
+                           checkpoint_window=checkpoint_window, cooldown_fraction=cooldown_fraction,
+                           post_sft="" if post_sft is None else getattr(post_sft, "description", "post-SFT hook"),
+                           bpb_suite="" if first_suite is None else first_suite.name,
+                           bpb_synthetic=bool(first_suite is not None and first_suite.synthetic),
+                           floor_metrics=list(floor_metrics), not_end_of_decay=not_end_of_decay,
+                           window_outside_decay=window_outside_decay)
+    rep.tolerances = tolerances
     if seeds > 1:
         rep.tolerances["seed_std_median"] = seed_std_median
+    if checkpoint_window > 1:
+        rep.tolerances["checkpoint_std_median"] = ckpt_std_median
     return rep
 
 

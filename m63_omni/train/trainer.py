@@ -9,6 +9,7 @@ resume reproduces the uninterrupted run exactly on CPU.
 from __future__ import annotations
 
 import contextlib
+import copy
 import random
 import time
 from dataclasses import dataclass, field
@@ -22,7 +23,7 @@ from ..model.m63 import IGNORE_INDEX, M63Omni
 from .checkpoint import CheckpointManager, load_checkpoint
 from .monitor import RouterMonitor, SpikeDetector, check_finite
 from .objectives import compute_loss
-from .schedule import wsd_lr
+from .schedule import lr_at
 
 
 @dataclass
@@ -41,8 +42,16 @@ def as_batch(obj: Any) -> Batch:
     return Batch(get("input_ids"), get("labels"), get("segment_ids"), get("position_ids"), get("reset_mask"), get("modality_ids"))
 
 
-def build_optimizer(model: torch.nn.Module, cfg: M63Config) -> torch.optim.AdamW:
-    """AdamW; no weight decay on norms, biases, embeddings, decay parameters, or memory initial state."""
+def build_optimizer(model: torch.nn.Module, cfg: M63Config) -> torch.optim.Optimizer:
+    """AdamW; no weight decay on norms, biases, embeddings, decay parameters, or memory initial state.
+
+    ``training.optimizer: muon`` returns :class:`~m63_omni.train.muon.Muon` instead: Muon for hidden weight
+    matrices (per expert, per Q/K/V head), AdamW with these same decay rules for everything else.
+    """
+    if cfg.training.optimizer == "muon":
+        from .muon import build_muon
+
+        return build_muon(model, cfg)
     decay, no_decay = [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -106,11 +115,14 @@ class Trainer:
         checkpoint_every: int = 0,
         segmented_memory: bool = False,
         autocast: Optional[bool] = None,
+        decay_start_positions: Optional[int] = None,
     ) -> None:
         self.model = model
         self.cfg = model.cfg
         self.batch_fn = batch_fn
         self.total_positions = total_positions
+        # WSD only: hold the plateau until here, then cool down to the floor by total_positions (see cooldown_branch).
+        self.decay_start_positions = decay_start_positions
         self.opt = build_optimizer(model, self.cfg)
         self.state = TrainState()
         self.ckpt = checkpoints
@@ -140,7 +152,7 @@ class Trainer:
         self.model.train()
         batch = as_batch(self.batch_fn(self.state.cursor))
         passes = self.loop_passes(self.state.step)
-        lr = wsd_lr(self.state.positions, self.total_positions, self.cfg.training)
+        lr = self.lr_at(self.state.positions)
         for group in self.opt.param_groups:
             group["lr"] = lr
         t0 = time.perf_counter()
@@ -177,6 +189,41 @@ class Trainer:
 
     def fit(self, steps: int) -> list[dict]:
         return [self.train_step() for _ in range(steps)]
+
+    def lr_at(self, positions: float) -> float:
+        return lr_at(positions, self.total_positions, self.cfg.training, decay_start=self.decay_start_positions)
+
+    def snapshot(self) -> dict[str, torch.Tensor]:
+        """A detached CPU copy of the model weights and buffers (for checkpoint-merge readouts)."""
+        return {k: v.detach().to("cpu", copy=True) for k, v in self.model.state_dict().items()}
+
+    def cooldown_branch(self, steps: int, positions_per_step: Optional[int] = None) -> "Trainer":
+        """A copy of this trainer that cools the learning rate down to the floor over the next ``steps`` steps.
+
+        The branch starts from the current weights, optimizer state, counters and data cursor; this trainer is
+        left untouched and can keep training in its stable phase (docs/RESEARCH_2026-12.md §3, §5: compare
+        candidates only at the end of a decay; decay probes branch off the plateau). ``positions_per_step``
+        defaults to the last step's size. Needs ``schedule: warmup_stable_decay``. The branch writes no
+        checkpoints of its own.
+        """
+        if self.cfg.training.schedule != "warmup_stable_decay":
+            raise ValueError("a cooldown branch needs schedule: warmup_stable_decay (cosine decays throughout)")
+        if steps < 1:
+            raise ValueError("cooldown steps must be >= 1")
+        if positions_per_step is None:
+            if len(self.state.history) < 1:
+                raise ValueError("pass positions_per_step before the first training step")
+            prev = self.state.history[-2]["positions"] if len(self.state.history) > 1 else 0
+            positions_per_step = self.state.history[-1]["positions"] - prev
+        start = self.state.positions
+        branch = Trainer(copy.deepcopy(self.model), self.batch_fn, total_positions=start + steps * positions_per_step,
+                         checkpoints=None, segmented_memory=self.segmented_memory, autocast=self.autocast,
+                         decay_start_positions=start)
+        branch.opt.load_state_dict(copy.deepcopy(self.opt.state_dict()))  # no aliasing of moment buffers
+        branch.state = copy.deepcopy(self.state)
+        branch.monitor = copy.deepcopy(self.monitor)
+        branch.spikes = copy.deepcopy(self.spikes)
+        return branch
 
     def save(self) -> list[Path]:
         if self.ckpt is None:

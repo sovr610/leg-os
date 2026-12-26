@@ -1,0 +1,4 @@
+# Schedule ablation (docs/RESEARCH_2026-12.md §5, Track B §1.7): WSD with a minus-sqrt decay over the final 20%
+# (Nemotron 3 Super) instead of a linear decay over 10%. Pair with --readout merge to test merge readouts.
+extends: ../proxy_1b3.yaml
+training: {decay_shape: minus_sqrt, decay_fraction: 0.2}

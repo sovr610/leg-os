@@ -1,0 +1,5 @@
+# AdamW control for optimizer_muon_32m (docs/RESEARCH_2026-12.md §5, Track B §4.2 "batch_4x"): 4x batch with the
+# LR square-root scaled (2x). Muon is expected to hold up at this batch where AdamW does not (NVIDIA); without this
+# arm a Muon-at-32M win could be a batch effect. Ratios apply relative to proxy_1b3 (see batch_16m_lr3e4.yaml).
+extends: ../proxy_1b3.yaml
+training: {global_batch_tokens: 4194304, peak_lr: 0.0012}

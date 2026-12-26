@@ -1,0 +1,5 @@
+# Schedule control arm (docs/RESEARCH_2026-12.md §5): warmup then cosine to the floor over the whole run. Kimi K3
+# found cosine ahead of WSD once each had its own tuned LR and batch, so a fair comparison sweeps LR for both.
+# Cosine has no stable phase: the tournament's cooldown branch does not apply and the run ends at its decay's end.
+extends: ../proxy_1b3.yaml
+training: {schedule: cosine}

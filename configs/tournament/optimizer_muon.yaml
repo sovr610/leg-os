@@ -1,0 +1,7 @@
+# Optimizer ablation (docs/RESEARCH_2026-12.md §5, Track B §1.3): Muon for hidden weight matrices (per expert,
+# per Q/K/V head; hybrid Newton-Schulz 8 + 2, momentum 0.95, update RMS 0.18) and AdamW for embeddings, head,
+# norms, router, conv1d and gate scalars. Update-RMS matching lets it keep the base batch, LR and weight decay.
+# Planning number if it wins: ~1.1x token efficiency at equal batch; its larger gain is batch headroom
+# (optimizer_muon_32m). Compare at the end of a decay (--cooldown-fraction): rankings flip mid-schedule.
+extends: ../proxy_1b3.yaml
+training: {optimizer: muon}

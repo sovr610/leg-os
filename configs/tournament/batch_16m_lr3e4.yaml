@@ -1,0 +1,7 @@
+# Batch/LR prior (docs/RESEARCH_2026-12.md §5): AdamW at 16M tokens and LR 3e-4 instead of 8.4M and 2e-4, i.e.
+# 2x batch and 1.5x LR. The tournament reads global_batch_tokens and peak_lr relative to the file this extends
+# (proxy_1b3: 1M tokens, 6e-4) and applies those ratios to its base: 2x the rows per step at a matched position
+# budget (half the steps), 1.5x the base LR. Judge batch/LR on --base configs/proxy_faithful.yaml (the optimum
+# shifts with MoE sparsity); this is one point of the sweep, not a fit.
+extends: ../proxy_1b3.yaml
+training: {global_batch_tokens: 2097152, peak_lr: 0.0009}

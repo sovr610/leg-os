@@ -153,9 +153,12 @@ def cmd_tournament(a: argparse.Namespace) -> int:
     root = Path(__file__).resolve().parent.parent
     base = load_config(a.base or root / "configs" / "tiny.yaml")
     variants = a.variants or sorted(str(p) for p in (root / "configs" / "tournament").glob("*.yaml"))
+    from .train.tournament_cli import protocol_kwargs
+
     rep = run_tournament(build_candidates(base, variants), steps=a.steps, batch=a.batch, seed=a.seed, budget=a.budget,
                          reference=a.reference, max_kv_bytes_per_token=a.max_kv_bytes, max_tpot_ms=a.max_tpot_ms,
-                         segmented_memory=a.segmented_memory, seeds=a.seeds, log=lambda s: print(s, flush=True))
+                         segmented_memory=a.segmented_memory, seeds=a.seeds, log=lambda s: print(s, flush=True),
+                         **protocol_kwargs(a, base))
     write_report(rep, a.json, a.md)
     print(rep.to_markdown())
     return 0
@@ -237,6 +240,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--max-tpot-ms", type=float, help="systems gate: max time per output token")
     s.add_argument("--segmented-memory", action="store_true",
                    help="train/evaluate segment by segment so memory updates happen (needed for memory ablations)")
+    from .train.tournament_cli import add_protocol_arguments
+
+    add_protocol_arguments(s)  # docs/RESEARCH_2026-12.md §3: BPB vector, noise model, end of decay, post-SFT
     s.add_argument("--json")
     s.add_argument("--md")
     s.set_defaults(fn=cmd_tournament)
