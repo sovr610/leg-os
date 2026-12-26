@@ -127,19 +127,21 @@ def test_training_compute_charges_frozen_encoders_forward_only():
     frozen = full.replace(multimodal={"encoder_freeze_positions": 50_000_000_000})
     a, b = cap.training_compute(full, BLUEPRINT_STAGES), cap.training_compute(frozen, BLUEPRINT_STAGES)  # media from step 0
     assert b.encoders < a.encoders and b.backbone == a.backbone
-    vision = a.encoders / (6.0 * 4.0 * sum(st.positions * (st.sampling_percent["image"] + st.sampling_percent["video"]) / 100
-                                           for st in BLUEPRINT_STAGES))
-    saved = 4.0 * vision * 50_000_000_000 * 0.20 * (6.0 - 2.0)  # Stage A: 10% image + 10% video
+    sp = [st.sampling_percent for st in BLUEPRINT_STAGES]  # visual = image + video + half of synchronized AV
+    vision = a.encoders / (6.0 * 4.0 * sum(st.positions * (p["image"] + p["video"] + 0.5 * p["av_sync"]) / 100
+                                           for st, p in zip(BLUEPRINT_STAGES, sp)))
+    stage_a_visual = (sp[0]["image"] + sp[0]["video"] + 0.5 * sp[0]["av_sync"]) / 100
+    saved = 4.0 * vision * 50_000_000_000 * stage_a_visual * (6.0 - 2.0)
     assert a.encoders - b.encoders == pytest.approx(saved, rel=1e-9)
     a = cap.training_compute(full)
     all_frozen = full.replace(multimodal={"encoder_freeze_positions": 10**15})
     assert cap.training_compute(all_frozen).encoders == pytest.approx(cap.training_compute(full, encoders_trainable=False).encoders)
     # Stage A starts with a 0.35T text-only warm-up: the freeze counts from the first media position (0.35T), so
-    # 50B freezes positions 0.35T-0.40T, where Stage A's mix is 12% image + 5% video (av_sync is not counted visual)
+    # 50B freezes positions 0.35T-0.40T, where Stage A's mix is 12% image + 5% video + half of 5% synchronized AV
     assert first_media_position(STAGES) == 350_000_000_000 and first_media_position(BLUEPRINT_STAGES) == 0
     rec = cap.training_compute(frozen)
     assert rec.encoders < a.encoders
-    stage_a = 4.0 * vision * 50_000_000_000 * 0.17 * (6.0 - 2.0)
+    stage_a = 4.0 * vision * 50_000_000_000 * 0.195 * (6.0 - 2.0)
     assert a.encoders - rec.encoders == pytest.approx(stage_a, rel=1e-9)
 
 

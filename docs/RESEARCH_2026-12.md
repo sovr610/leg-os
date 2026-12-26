@@ -737,25 +737,26 @@ The two tracks that looked at this disagree slightly:
 
 Each item was checked in the code for this document [C]. None is a bug in the reference semantics. They are
 places where the research says the default or the scope should change. Line numbers refer to the code as it was
-before the fixes. **Status** records what landed on 2026-12-25 (`IMPLEMENTATION.md` decisions 19 and 20).
+before the fixes. **Status** records what landed on 2026-12-25 and 2026-12-26 (`IMPLEMENTATION.md` decisions 19,
+20 and 21).
 
 | # | Where | Finding | Change | § | Status |
 |---|---|---|---|---|---|
 | 1 | `model/interleave.py:38-61` | `TextPart`, `ImagePart`, `AVPart` default to `Trust.USER` | Default media to `Trust.UNTRUSTED`; explicit delegation for briefs | 9 | **Done**: `ImagePart`/`AVPart` default to `UNTRUSTED`; text stays `USER` |
 | 2 | `runtime/planner.py:86` | Artifacts bundle (incl. content-derived summaries) ingested as `TOOL_VERIFIED` | Field-level trust; derived content inherits the lowest input trust | 9 | **Done**: each summary carries its artifact's trust, capped at `TOOL_VERIFIED` (`UNTRUSTED` if quarantined); field-level trust inside tool outputs via `untrusted_output_fields` and the trust minimum (§9 rule 3, decision 20). |
-| 3 | `model/interleave.py:156`, `runtime/planner.py:70` | Trust reaches the model as one opening token on untrusted text only | `trust_ids` per token (ASIDE arm); closing token + media markers as stopgap | 9 | **Stopgap done**: `<\|trust_untrusted\|> … <\|/trust_untrusted\|>` around every untrusted text, image, AV and planner span. Per-token `trust_ids` still open. |
-| 4 | `train/tournament.py:181, 211-212` | One seed, 8 eval batches, synthetic batches by default, ranked on LM loss | BPB vector, checkpoint + seed noise, end-of-decay comparison | 3 | **Partly done**: `seeds` option (seed noise in the tolerance; fixed eval batches) and a "not decision-grade" flag for synthetic data or one seed. BPB metrics, checkpoint noise and post-SFT evals still open. |
-| 5 | `configs/proxy_1b3.yaml:5,7`, `proxy_300m.yaml:4,6`, `pilot.yaml:7` | Proxy MoE sparsity 17.6% (vs 4.6%) and recurrent width 1.0× (vs 0.5×) | `proxy_moe_1b.yaml` (64×384 top-2); width arms | 3 | **Done**: `configs/proxy_faithful.yaml` (64×384 top-2 + shared, 0.5× width). Width arms need a `gdn.value_heads` key, still open. |
-| 6 | `eval/bfcl.py:18` | Multi-turn and executable categories out of scope (about 30% of v4 weight covered) | Add multi-turn; add τ²-bench to `m63 parity` | 7 | Open |
+| 3 | `model/interleave.py:156`, `runtime/planner.py:70` | Trust reaches the model as one opening token on untrusted text only | `trust_ids` per token (ASIDE arm); closing token + media markers as stopgap | 9 | **Done**: the `<\|trust_untrusted\|> … <\|/trust_untrusted\|>` markers, plus per-token `trust_ids` with the ASIDE rotation arm (`model.trust_conditioning: aside_rotate`, or `additive`) through interleave, session, planner, speculative decoding and prefix-cache keys (decision 21). The trust-gated attention/KDA arm and `trust_ids` in `data/packing.py` are open. |
+| 4 | `train/tournament.py:181, 211-212` | One seed, 8 eval batches, synthetic batches by default, ranked on LM loss | BPB vector, checkpoint + seed noise, end-of-decay comparison | 3 | **Done** (opt-in): `seeds`, a per-category BPB vector (`eval/bpb.py`), checkpoint + bootstrap + seed noise per metric with an SNR flag, end-of-decay comparison by a cooldown branch, merge readouts, a post-SFT hook and non-inferiority floors (decision 21). Real BPB suites, a held-out batch source and generative post-SFT evals need data. |
+| 5 | `configs/proxy_1b3.yaml:5,7`, `proxy_300m.yaml:4,6`, `pilot.yaml:7` | Proxy MoE sparsity 17.6% (vs 4.6%) and recurrent width 1.0× (vs 0.5×) | `proxy_moe_1b.yaml` (64×384 top-2); width arms | 3 | **Done**: `configs/proxy_faithful.yaml` (64×384 top-2 + shared, 0.5× width); `gdn.value_heads` and the width arms (half, GVA 1×/2×, iso-active versions via `match_active`). |
+| 6 | `eval/bfcl.py:18` | Multi-turn and executable categories out of scope (about 30% of v4 weight covered) | Add multi-turn; add τ²-bench to `m63 parity` | 7 | **Done**: BFCL multi-turn and executable categories (60% of v4 weight; the agentic 40% is open), τ²-bench pass^k, Timeline-Bench, FrontierCutBench and EditGround in `m63 parity`. Official data and backends are not bundled. |
 | 7 | `agent/escalation.py:531` | `evaluate_policy(flagship_success: float = 1.0)` assumes the flagship always succeeds | Paired per-item outcomes; fail loudly without them | 8 | **Done**: per-item paired outcomes accepted; metrics report `helpful_escalation_rate` and `flagship_success_assumed`. The scalar default stays for existing callers, flagged as an assumption. |
 | 8 | `model/moe.py:63` | `torch.topk` routing without guaranteed stable tie-breaking | Stable / deterministic top-k (RL parity) | 8 | **Done**: `stable_topk_indices`, ties toward the lower index |
 | 9 | `model/moe.py:65` | Weights normalised to sum 1; no `routed_scaling_factor` | Add the key before any top-k ≥ 4 arm | 5 | **Done**: `moe.routed_scaling_factor` (default 1.0) |
 | 10 | `model/kda.py:81` | Unbounded `-exp(A)·softplus(z)` decay | Lower-bounded `-5·sigmoid(...)` option | 4 | **Done**: `gdn.kda_decay_lower_bound` (−5 in `recommended.yaml`) |
 | 11 | `model/gdn.py:102` | SiLU output gate in the GDN arm | Sigmoid gate | 4 | **Done**: `gdn.output_gate_activation: sigmoid` option |
-| 12 | `train/trainer.py:44` | AdamW only | Muon with parameter groups (§5) | 5 | Open |
-| 13 | `runtime/capacity.py:137` | The serving view (`serving_footprint`) assumes bfloat16 recurrent and memory state. (`configs/serving.yaml:9` is `memory.state_dtype`, the neural-memory snapshot dtype, not the recurrent state; the first version of this table conflated the two.) | FP32 (or FP16 + stochastic rounding); verbosity gate | 11 | **Done**: FP32 default (128K reference session 3.84 → 4.18 GB). Verbosity gate still open. |
-| 14 | `runtime/planner.py:40` | `assistant_message` ≤160 chars; no reasoning slot before the envelope | Bounded reasoning segment (ablation) | 7 | Open |
-| 15 | `runtime/event_log.py:32` | No compaction event kind | `context_compaction` derived-view event | 7 | Open |
+| 12 | `train/trainer.py:44` | AdamW only | Muon with parameter groups (§5) | 5 | **Done**: `training.optimizer: muon` (`train/muon.py`), per-expert and per-head orthogonalisation, update-RMS matching; tournament arms at 1×/2×/4× batch. |
+| 13 | `runtime/capacity.py:137` | The serving view (`serving_footprint`) assumes bfloat16 recurrent and memory state. (`configs/serving.yaml:9` is `memory.state_dtype`, the neural-memory snapshot dtype, not the recurrent state; the first version of this table conflated the two.) | FP32 (or FP16 + stochastic rounding); verbosity gate | 11 | **Done**: FP32 default (128K reference session 3.84 → 4.18 GB) and `m63 verbosity-gate`. Engine length data is still needed to run the gate. |
+| 14 | `runtime/planner.py:40` | `assistant_message` ≤160 chars; no reasoning slot before the envelope | Bounded reasoning segment (ablation) | 7 | **Done**: `runtime.reasoning_budget_tokens` (off by default; arms 128 and 512), logged untrusted and never parsed. |
+| 15 | `runtime/event_log.py:32` | No compaction event kind | `context_compaction` derived-view event | 7 | **Done**: derived-view event, tiers, heuristic and trained-compactor interface, planner integration, training-pair export, `m63 compaction-eval` (off by default). A trained compactor is open. |
 | 16 | `data/mixture.py` `STAGE_A` | 0.35T text-only warm-up is the default | Early low-ratio media default; warm-up as control | 6 | Open (needs the proxy result first) |
 
 Also landed with these:
@@ -845,6 +846,37 @@ to the from-scratch arm only.
 | 24 | Reduced long-context budget (Stage C ≤100B, D ≤50B) | curriculum, cost | ★ | L | M | pilot | either | ablate |
 
 \* QSA conversion applies to an open-weight base too, as continued pretraining.
+
+**Status in this repository (2026-12-26; `IMPLEMENTATION.md` decisions 19–21).** "Code done" means the
+mechanism, its config keys, validation, accounting, tournament arms and tests exist and are off by default.
+No item has been run at proxy scale or above, so no arm has evidence yet.
+
+| # | Status | What remains |
+|---|---|---|
+| 1 | Code done: BPB vector, checkpoint/bootstrap/seed noise, end-of-decay cooldown branch, merge readout, post-SFT hook, floors; target-sparsity proxy (`proxy_faithful`) | Real BPB suites and held-out data; generative post-SFT evals; GPU runs |
+| 2 | Open | A decision and compute (pilot arm on open weights) |
+| 3 | Done (decisions 19, 20) | Residual gaps in §9 |
+| 4 | Open | Environment factory, fault injection and the recovery metric need their own design and data |
+| 5 | Code done: BFCL multi-turn + executable, τ²-bench, Timeline-Bench, FrontierCutBench, EditGround, `m63 parity` margins, compaction suite on fixtures | Official data and backends; 128K/256K compaction sessions; trained checkpoints |
+| 6 | Code done: event kind, tiers, heuristic and trained-compactor interface, planner integration, pair export, eval | A trained compactor (SFT/RL) |
+| 7 | Done: anchored edit points, `apply_edit@3`, `media.inspect@1` | Real sidecar models for the media index |
+| 8 | Open | Post-training compute and data |
+| 9 | Done: FP32 state default, `m63 verbosity-gate` | Engine length data to run the gate |
+| 10 | Code done: `mm_injection`, `adaptive_attack`, Tier-2 table, ASIDE trust-rotation arm | SecPO / adversarial training, injection-invariant OPD, RL and human red teams |
+| 11 | Code done: `gdn.value_heads`, width arms, iso-active refit | Proxy runs |
+| 12 | Code done: Block AttnRes, gated residual, mHC, GatedNorm | Proxy runs; FP8/FP4 robustness of AttnRes |
+| 13 | Code done: QSA indexer, dense → sparse conversion, warm-up and joint phases, decode-read accounting | Warm-up and joint runs, RULER/MRCR gate, fused kernels |
+| 14 | Open | The proxy result, then a curriculum decision |
+| 15 | Code done: AuT front end and loader, tubelets, frame-group stamps, encoder freeze schedule | AuT weights (synthetic checkpoints only so far); stamp text in the data pipeline |
+| 16 | Code done: batch/LR arms, Muon, SwiGLU clamp, minus-sqrt WSD, cosine control, checkpoint merging | MoE-CompleteP; proxy runs |
+| 17 | Code done: LatentMoE, first dense layers, 128×192 top-4, 1.5×/2× total arms | Proxy runs |
+| 18 | Enabled: per-candidate BPB suites allow a tokenizer tournament | Trained tokenizers and the decision |
+| 19 | Open | Data work |
+| 20 | Done (decision 19) | — |
+| 21 | Code done: always-on loop (+ matched control), n-gram embedding, NoPE with a pending termination gate, `kv_heads_2`, first-layer dense | Proxy runs; post-SFT generations for the NoPE gate |
+| 22 | A planning decision; the loop stays off by default | — |
+| 23 | Code done: 2-depth shared MTP, adaptive k, NVFP4 PTQ simulation and capacity | MTP healing, real FP4 kernels, engine port |
+| 24 | Open | A curriculum decision at the pilot |
 
 ---
 

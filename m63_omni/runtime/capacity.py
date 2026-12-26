@@ -361,7 +361,7 @@ def _stage_rows(stages: Optional[Sequence]) -> list[tuple[float, float, float]]:
     rows = []
     for st in stages:
         sp = st.effective_percent  # includes any text-only warm-up
-        visual = (sp.get("image", 0.0) + sp.get("video", 0.0) + 0.5 * sp.get("av", 0.0)) / 100.0
+        visual = (sp.get("image", 0.0) + sp.get("video", 0.0) + 0.5 * sp.get("av_sync", 0.0)) / 100.0
         rows.append((float(st.positions), (st.seq_len_start + st.seq_len_end) / 2.0, visual))
     return rows
 
@@ -374,7 +374,7 @@ def _visual_segments(stages: Optional[Sequence]) -> list[tuple[float, float]]:
         stages = STAGES
 
     def visual(sp) -> float:  # the same visual fraction as _stage_rows
-        return (sp.get("image", 0.0) + sp.get("video", 0.0) + 0.5 * sp.get("av", 0.0)) / 100.0
+        return (sp.get("image", 0.0) + sp.get("video", 0.0) + 0.5 * sp.get("av_sync", 0.0)) / 100.0
 
     out: list[tuple[float, float]] = []
     for st in stages:

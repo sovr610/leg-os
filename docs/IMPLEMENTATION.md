@@ -258,6 +258,178 @@ makes no capability claims**.
     third-party poisoning, escalation abuse, delayed payloads across sessions, plan and receipt forgery,
     delimiter forgery), each shown to fail when its layer is disabled. Residual gaps are listed in
     `RESEARCH_2026-12.md` §9.
+21. **December 2026 research: the code items** ([`RESEARCH_2026-12.md`](RESEARCH_2026-12.md) §14, §12). Every
+    option is off by default. `full.yaml`, `tiny` and the other existing configs compute exactly what they did
+    before: logits, losses, parameter counts, KV, state and training compute are unchanged. Config fingerprints
+    change only because new fields exist. Nothing here has been trained at scale. Every new arm is an unrun
+    proxy-tournament variant, and the CPU runs in the tests are smoke tests, not evidence.
+
+    * **Tournament protocol** (§3; `train/tournament.py`, `eval/bpb.py`, `m63 tournament`):
+      - **Ranking.** `bpb_suite` ranks candidates on a per-category bits-per-byte vector over gold targets:
+        summed target NLL / (ln 2 × UTF-8 bytes). `--bpb-synthetic` uses four built-in fixtures. A callable
+        suite tokenizes the same texts for each candidate, which allows a tokenizer tournament.
+      - **Noise.** `checkpoint_window`/`checkpoint_every` add checkpoint noise. Each metric's band is the
+        largest of the bootstrap half-width, the checkpoint σ and the seed σ. The per-metric dominance
+        tolerance is the largest median of those three, and metrics with spread / tolerance < `snr_threshold`
+        (2, our choice) are flagged.
+      - **End of decay.** `cooldown_fraction` compares candidates at the end of a cooldown branch
+        (`Trainer.cooldown_branch` deep-copies weights, optimizer state and counters).
+      - **Other options.** `readout: merge` scores an average of the evaluated checkpoints. `post_sft`
+        applies a model → model hook (`train/sft_readout.py`: prompt-masked SFT on a copy) before scoring.
+        `floor_metrics` are non-inferiority gates against the reference.
+      - **Reporting.** `protocol_gaps` lists the parts a run did not use; `decision_grade` keeps its
+        meaning. Decode-only variants (reasoning slot, compaction) are skipped with a pointer to the agent
+        suites. A candidate whose fitted config equals an earlier one is skipped as a duplicate (a skipped
+        reference falls back to its twin).
+      - **Scale-relative settings.** `peak_lr`, `global_batch_tokens`, `batch_ramp_*` and
+        `warmup_positions` in a variant are read as ratios to the config the variant `extends` and applied
+        to the run base. Each result records `scales` and `training_effective`. A config's `scale:` section
+        (`config.apply_scale`) multiplies its parent's values, so shape arms written as ratios (MoE
+        geometry, `loop_smelt`) keep their meaning on any base. A variant with absolute values that changes
+        parameters, KV or state by a clearly different amount on the run base gets a calibration note.
+        `tournament: {match_active: <variant>}` re-solves the expert width so an arm stays iso-active on
+        any base.
+      - **Not done.** Adaptive second seeds for near-ties; generative post-SFT evals (NIAH, termination
+        rate, JSON validity); real BPB suites (data).
+    * **Optimizer and schedules** (§5):
+      - **Muon.** `training.optimizer: muon` (`train/muon.py`) applies Muon to 2-D projections, each routed
+        expert orthogonalised separately and Q/K/V per head. AdamW handles embeddings and n-gram tables,
+        the head, norms and other 1-D tensors, routers, convolutions, per-head gates, positional tables and
+        memory.
+      - **Update scaling.** Newton–Schulz runs 8 + 2 iterations. The stabilising polynomial
+        2x − 1.5x³ + 0.5x⁵ is our choice; the research gives only the split. Updates are rescaled to RMS
+        0.18 so Muon shares AdamW's learning rate, schedule and weight decay. It is one optimizer object,
+        so clipping, checkpoints and exact resume work unchanged. There is no QK-clip, because QK-norm is
+        on.
+      - **Schedules.** `training.decay_shape: minus_sqrt` (pair it with `decay_fraction: 0.2`; the default
+        stays linear over 0.1). `training.schedule: cosine` is the control. `train/merge.py` gives uniform,
+        EMA and minus-sqrt-emulating checkpoint merges.
+      - **Variants.** Batch/LR arms (2× and 4× batch), Muon at 1×/2×/4× batch, minus-sqrt, cosine.
+        `recommended.yaml` adopts minus-sqrt over 20%.
+      - **Not done.** MoE-CompleteP, `lambda_mtp_decay`, MuonH/NorMuon, distributed Muon.
+    * **Evals** (§7.4, §9):
+      - **BFCL.** Multi-turn (base, miss_func, miss_param, long_context) follows BFCL's `multi_turn_checker`.
+        Executable comparators follow its retired `executable_checker`. v4 weight covered rises from 30% to
+        60%; the agentic 40% is not implemented. Withheld `miss_func` functions called early count as
+        failures, which is stricter than BFCL. `real_time_match` uses |x − t| ≤ 0.2|t|, so negative truths
+        can match.
+      - **τ²-bench.** `eval/tau2.py`: pass^k = mean over domains of C(c,k)/C(n,k).
+      - **Editing benches.** Timeline-Bench and FrontierCutBench (`eval/editbench.py`) use a local JSONL
+        format, since the official layouts were not available offline. EditGround (`eval/editground.py`)
+        counts unresolved anchors and malformed predictions as failures.
+      - **Parity gate.** `m63 parity` takes all of them, with proposed margins: 2 points for BFCL
+        multi-turn and EditGround, 5 points for τ², Timeline-Bench and FrontierCut L1.
+      - **Security.** `eval/mm_injection.py` (multimodal carriers, attempted vs completed ASR through the
+        real control plane) and `eval/adaptive_attack.py` (ASR@k, utility under attack, over-defense) feed
+        a Tier-2 table in `m63 release-check`. It is measured and never blocks; only `planner_kind=model`
+        reports count. Official datasets and backends, an LLM user simulator, and RL or human red teams
+        are not here.
+    * **Recurrent width and sparse attention** (§4.1, §4.3):
+      - **Value heads.** `gdn.value_heads` adds grouped value heads to GDN and KDA and every kernel
+        (Qwen3.5 GVA: value head j reads key head j // G). `inner_width` is now the value width, and
+        `key_dim` may differ from `value_dim`. `value_heads: 32` at reference shape is +17.4M parameters
+        per layer and 36 MiB of recurrent state per session (BF16, vs 18). The reference and fla kernels
+        expand q/k to the value heads, so the training-compute recurrent term is an upper bound.
+      - **Width arms.** Half width, GVA 1× and 2×, with iso-active versions.
+      - **QSA sparse attention.** `attention.sparse.kind: qsa` (`model/sparse_attention.py`) adds an MQA
+        indexer over average-pooled blocks, a budget of `budget_tokens`, and an always-attended local
+        window. Blocks that span documents are never scored. In the reference, prefill uses masked
+        attention at dense cost; only decode gathers.
+      - **Dense → sparse conversion.** `convert_dense_to_sparse` with `init_indexer_from_attention`
+        reproduces dense attention exactly when the budget covers the context.
+      - **Training phases.** `phase: warmup` trains the indexer by KL to block-pooled dense probabilities
+        with dense output; `phase: sparse` trains jointly. Indexer inputs are detached, and the trainer
+        clips indexer and backbone gradients under separate norms. `configs/long_context_qsa.yaml` is the
+        Stage C/D starting point.
+      - **QSA numbers.** On `recommended` + QSA at 128K, decode reads 99 MiB of K/V and indexer keys
+        instead of 3 GiB; the indexer cache is 48 MiB with FP8 keys.
+      - **NoPE.** `attention.rotary_dims: 0` (NoPE globals) gets `mtp.rotary_dims` so the MTP layer keeps
+        RoPE. Such candidates carry a pending post-SFT termination gate (`eval/termination.py`) and are
+        never tournament winners until it passes.
+      - **Variants.** `kv_heads_2`, `nope_globals`.
+      - **Not done.** Warm-up and joint QSA runs, the RULER/MRCR gate, fused selection kernels.
+    * **Backbone** (§4.2, §4.4, §4.5, §5, §9):
+      - **Residual stream.** `model.residual` is `prenorm` (default), `block_attnres`, `gated` or `mhc`
+        (`model/residual.py`); `model.norm: rmsnorm_gated` adds GatedNorm. The gated-residual equations
+        are this module's own: per-channel read and write gates from a rank-r projection, exactly pre-norm
+        at zero logits. Rank 256 costs +16.5% active parameters. mHC follows DeepSeek's H_pre / H_post /
+        H_res with Sinkhorn.
+      - **LatentMoE.** `moe.latent_ratio` (a ratio, so arms carry over between bases) with an optional
+        RMSNorm; all four MoE kernels compute the same function.
+      - **Dense layers.** `moe.first_dense_layers` puts dense FFNs in the first layers. Router statistics
+        and alarms then index MoE layers only.
+      - **Geometry arms.** 128×192 top-4 and 1.5×/2× total parameters.
+      - **N-gram embedding.** `ngram:` (`model/ngram.py`) is Engram-style in extra-parameter mode: hashed
+        tables, a sigmoid gate, a zero-initialised dilated causal conv, added before `ngram.layer`. Tables
+        are resident, not active, and not weight-decayed. `HybridCache.ngram` keeps the token and conv
+        history, so decode, rollback and replay stay exact. `ngram.offload: host` takes the tables off GPU
+        weights in capacity.
+      - **Always-on loop.** `loop.mode: always` runs every forward at `max_passes` (SMELT style; capacity
+        defaults to the max passes), with a matched-compute control arm.
+      - **Trust conditioning.** `model.trust_conditioning` is `aside_rotate` (a fixed 90° pairwise rotation
+        of untrusted input positions, text and projected media) or `additive`. `trust_ids` flow from
+        interleave through the session, replay, forks, the planner, speculative decoding and the MTP
+        drafter. `PrefixKey.trust_digest` keeps prefix-cache hits from crossing trust labellings.
+        `synthetic_batch` labels 15% of documents untrusted without changing tokens.
+      - **Not done.** The trust-gated attention/KDA arm, a TOOL_VERIFIED map, `trust_ids` from
+        `data/packing.py`.
+    * **Runtime** (§7.2, §7.3, §11):
+      - **Compaction event.** `context_compaction` is a derived-view event in the log (`runtime/event_log.py`,
+        `runtime/compaction.py`). Tier 0 masks, tier 1 summarises, tier 2 discards, and a deterministic
+        heuristic compactor or a `TrainedCompactor` builds the view.
+      - **Trust in compactions.** Field-level trust is carried into compactor inputs. A summary is
+        labelled with the lowest trust of the events it cites, and `compaction_status` rejects a mismatch.
+        Pinned user rules are never dropped. A compaction resets neural memory. Deletion purges the inline
+        summary with its payload.
+      - **Planner integration.** `ModelPlanner` compacts past `runtime.compaction_trigger_fraction` of the
+        context budget and re-ingests current artifacts. `export_compaction_pairs` writes training pairs.
+        `m63 compaction-eval` measures retention, continuity and trust.
+      - **Reasoning slot.** `runtime.reasoning_budget_tokens` adds a bounded reasoning segment before the
+        envelope. It is logged untrusted and never parsed.
+      - **Serving.**
+        - `m63 verbosity-gate` checks output-length drift at equal accuracy.
+        - `mtp.adaptive_draft` chooses the draft length per step from acceptance statistics and the MoE
+          verification cost; exactness is unchanged.
+        - `kernels/nvfp4.py` simulates NVFP4 PTQ of the routed experts. Capacity counts the routed experts
+          in NVFP4 with the router in FP32: 41.6 GB vs 125 GB BF16 at reference shape.
+      - **Behaviour changes.**
+        - `EventLog.delete` validates every ID before purging.
+        - `Session` never restores a checkpoint taken at or after a deleted event.
+      - **Not done.** A trained compactor; the 128K/256K compaction suite; MTP healing; real FP4 kernels.
+    * **Multimodal** (§6):
+      - **Anchored edit points.** `agent/anchors.py` derives anchors deterministically from a `media_index`
+        artifact (words, shots, beats, silences, …) with IDs `<asset>:<kind>:<t_ms>`.
+        `timeline.apply_edit@3` accepts anchor references. The control plane resolves and frame-snaps them
+        and the `anchor_snap` verifier checks the result. A media index is ingested untrusted, so an
+        anchored edit is untrusted unless the user delegates that index version.
+      - **`media.inspect@1`.** Read-only and `reversible_local`, with free text in `untrusted_output_fields`.
+        It turns an `encode` request into an AV part on the asset's clock. `default_tool_registry()` lists
+        `apply_edit@2`, `@3` and `media.inspect@1`.
+      - **Tubelets.** `multimodal.temporal_patch_size` (Conv3d tubelets within AV windows) saves nothing at
+        0.5 fps in 2-s windows and halves video positions at 1 fps and above.
+      - **Timestamps.** `timestamp_format: decimal_s` (floored tenths), `timestamp_every: frame_group`, and
+        seeded `audio_timestamp_interval_ms` gaps.
+      - **Encoder schedule.** `train/encoder_schedule.py` freezes the encoders for
+        `encoder_freeze_positions` after the first media position. Then it trains them at
+        `encoder_lr_mult` with layer-wise decay, and optionally refreezes the audio tower from Stage C.
+        With AdamW or Muon, the multipliers are optimizer groups (`lr_mult`).
+      - **AuT front end.** `audio_frontend: conv2d` with `model/aut_init.py` maps a Qwen3-ASR state dict
+        with strict checks. It is verified only against synthetic checkpoints; the mel and padding
+        mismatches are listed in the module.
+      - **Not done.** The Parakeet arm, live AV chunks, sidecar text in-window, and timestamp text in
+        `data/pipeline.py`'s packed rows.
+    * **Where groups meet** (found when the groups were merged):
+      - With the encoder schedule and Muon together, encoder parameters get `lr_mult` groups in both
+        optimizers.
+      - A cooldown branch taken while the encoders are frozen keeps their optimizer slots.
+      - Muon routes n-gram tables and additive trust offsets to AdamW without decay.
+      - The NVFP4 count uses MoE layers only (first dense layers have no experts or router) and excludes
+        host-offloaded n-gram tables.
+      - Capacity functions take `loop_passes=None` (the max passes for an always-on loop) everywhere,
+        indexer bytes included.
+      - A pre-existing bug is fixed: `training_compute` now counts half of the synchronized-AV positions as
+        visual. It read a mixture key `av` instead of `av_sync`. The vision-encoder term rises from +4.0% to
+        +4.7% and the reference total from 2.125e23 to 2.136e23 FLOPs (`MODEL_CARD.md`).
 
 ## Design review
 
@@ -270,7 +442,8 @@ and split into proxy-tournament variants; `configs/full.yaml` remains the bluepr
 [`RESEARCH_2026-12.md`](RESEARCH_2026-12.md) updates that review (December 2026). Its §12 lists sixteen
 places in this code where the research says a default or scope should change, with a status column. The
 low-risk ones are implemented (decision 19); the rest are larger pieces of work, listed there. Its §9
-control-plane security rules are implemented as decision 20.
+control-plane security rules are implemented as decision 20, and the code items of its §14 roadmap as
+decision 21 (status per item in its §14).
 
 ## Not implemented here (next steps on the build program)
 
@@ -282,7 +455,8 @@ control-plane security rules are implemented as decision 20.
 * GDN-2 / Mamba-3 recurrent alternatives (KDA is implemented; add further kinds next to `gdn`
   and `kda` in `hybrid_pattern`). A media-data tournament runner: the text tournament cannot
   score timestamp or AV-window variants and reports them as skipped.
-* FP8 training, quantised serving, vLLM integration, prefill/decode disaggregation.
+* FP8 training, real low-precision serving kernels (NVFP4 expert PTQ is only simulated, in
+  `kernels/nvfp4.py`), vLLM integration, prefill/decode disaggregation.
 * Process/container sandboxing for tools. The reference control plane enforces timeouts on
   a worker thread with a cooperative cancel flag; a tool that ignores the flag cannot be
   killed this way, so production needs process or container isolation.

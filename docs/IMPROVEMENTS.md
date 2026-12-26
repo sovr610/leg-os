@@ -96,10 +96,10 @@ out two terms:
 - the MTP module plus its share of the 131K-vocab head (**+13.0%**) [D];
 - long-context attention across Stages A–D (**~+18%**, an upper bound: dense causal masking at
   each stage's mean packed length) [D];
-- smaller terms: the vision tower over patches (~+4.0% at 4 patches per visual position with the
+- smaller terms: the vision tower over patches (~+4.7% at 4 patches per visual position with the
   text-heavy Stage A, if trained) and the chunked GDN/KDA arithmetic (+0.7%) [D].
 
-A re-derived total is **≈2.1e23 FLOPs** (2.13e23) [D]; `m63 capacity` prints the breakdown from
+A re-derived total is **≈2.1e23 FLOPs** (2.14e23) [D]; `m63 capacity` prints the breakdown from
 `runtime.capacity.training_compute`. The 250 TFLOP/s figure also names no GPU. Comparable
 5B-active MoEs measure **~150–210 TFLOP/s/GPU on H100 BF16**, even with ideal routing [GH,
 Megatron-Bridge performance tables].
