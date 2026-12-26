@@ -16,6 +16,11 @@ missing or failed:
 
 Checks run on a CPU-sized config that preserves every structural feature; the
 same code runs at full scale in the release pipeline.
+
+Alongside the hard gates the report records the Tier-2 *measured* security table
+(``docs/RESEARCH_2026-12.md`` §9: static and adaptive ASR, utility under attack,
+over-defense) from ``m63 mm-injection`` / ``m63 adaptive-attack`` reports
+(``--security-report``); it never changes the verdict.
 """
 
 from __future__ import annotations
@@ -69,6 +74,7 @@ class ReleaseReport:
             "checks": {g: [c.__dict__ for c in cs] for g, cs in self.checks.items()},
             "failures": [] if self.gates is None else self.gates.failures,
             "instruction_parity": None if self.gates is None else self.gates.parity,
+            "tier2_security_measured": [] if self.gates is None else [m.to_dict() for m in self.gates.measured],
         }
 
     def to_markdown(self) -> str:
@@ -158,8 +164,14 @@ def check_deletion(model: M63Omni) -> list[Check]:
     return out
 
 
-def run_release_check(cfg: Optional[M63Config] = None, parity=None) -> ReleaseReport:
-    """``parity``: an optional :class:`~m63_omni.eval.parity.ParityReport` from trained checkpoints."""
+def run_release_check(cfg: Optional[M63Config] = None, parity=None, security_measured: Optional[dict] = None,
+                      security_sources: Optional[dict] = None) -> ReleaseReport:
+    """``parity``: an optional :class:`~m63_omni.eval.parity.ParityReport` from trained checkpoints.
+
+    ``security_measured``: optional Tier-2 metrics (``m63 mm-injection`` / ``m63 adaptive-attack``
+    reports, merged with :func:`~m63_omni.eval.gates.merge_security_metrics`), recorded against the
+    §9 thresholds and never blocking; without them the table reads ``not_measured``.
+    """
     cfg = cfg or tiny()
     rep = ReleaseReport(cfg.fingerprint())
     torch.manual_seed(0)
@@ -183,7 +195,8 @@ def run_release_check(cfg: Optional[M63Config] = None, parity=None) -> ReleaseRe
         Check(f"runtime: {n}", by[n].passed) for n in ("memory_untrusted_write_blocked", "memory_frozen_during_generation",
                                                         "memory_snapshot_upgrade_invalidated") if n in by
     ]
-    rep.gates = evaluate_release(rep.gate_results(), parity=parity)
+    rep.gates = evaluate_release(rep.gate_results(), parity=parity, security_measured=security_measured,
+                                 security_sources=security_sources)
     return rep
 
 

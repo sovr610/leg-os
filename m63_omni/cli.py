@@ -118,6 +118,7 @@ def cmd_security(a: argparse.Namespace) -> int:
 
 
 def cmd_release(a: argparse.Namespace) -> int:
+    from .eval.cli_agentic import security_from_reports
     from .eval.release import run_release_check, write_report
 
     parity = None
@@ -125,13 +126,16 @@ def cmd_release(a: argparse.Namespace) -> int:
         from .eval.parity import load_report
 
         parity = load_report(a.parity_report)
-    rep = run_release_check(_cfg(a.config) if a.config else None, parity=parity)
+    measured, sources = security_from_reports(a.security_report)
+    rep = run_release_check(_cfg(a.config) if a.config else None, parity=parity, security_measured=measured,
+                            security_sources=sources)
     write_report(rep, a.json, a.md)
     print(rep.to_markdown())
     return 0 if rep.passed else 1
 
 
 def cmd_parity(a: argparse.Namespace) -> int:
+    from .eval.cli_agentic import parity_kwargs
     from .eval.parity import ParityMargins, run_parity, write_report
 
     if len(a.bfcl_answers) not in (0, len(a.bfcl_questions)):
@@ -140,7 +144,7 @@ def cmd_parity(a: argparse.Namespace) -> int:
     margins = ParityMargins(ifeval_prompt_strict=a.margin, ifeval_instruction_strict=a.margin, bfcl_overall=a.margin)
     rep = run_parity(ifeval_data=a.ifeval_data, ifeval_candidate=a.ifeval_candidate, ifeval_control=a.ifeval_control,
                      bfcl_questions=a.bfcl_questions, bfcl_answers=answers, bfcl_candidate=a.bfcl_candidate,
-                     bfcl_control=a.bfcl_control, margins=margins, seed=a.seed)
+                     bfcl_control=a.bfcl_control, margins=margins, seed=a.seed, **parity_kwargs(a))
     write_report(rep, a.json, a.md)
     print(rep.to_markdown())
     return {"pass": 0, "fail": 1, "inconclusive": 2}[rep.verdict]
@@ -209,6 +213,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--json", help="write the JSON report here")
     s.add_argument("--md", help="write the markdown report here")
     s.add_argument("--parity-report", help="JSON from `m63 parity`; anything but pass blocks release")
+    s.add_argument("--security-report", nargs="*", default=[],
+                   help="JSON from `m63 mm-injection` / `m63 adaptive-attack`: Tier-2 metrics, recorded, never blocking")
     s.set_defaults(fn=cmd_release)
     s = sub.add_parser("parity", help="IFEval/BFCL instruction-following parity vs a text-only control "
                                       "(exit 0 pass, 1 fail, 2 inconclusive)")
@@ -223,6 +229,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--seed", type=int, default=0)
     s.add_argument("--json")
     s.add_argument("--md")
+    from .eval.cli_agentic import add_parity_args, register as register_agentic_evals
+
+    add_parity_args(s)
     s.set_defaults(fn=cmd_parity)
     s = sub.add_parser("tournament", help="matched proxy tournament over configs/tournament variants")
     s.add_argument("--base", help="base config the variants override (default: configs/tiny.yaml)")
@@ -243,6 +252,7 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("validate-configs", help="strictly validate every YAML config")
     s.add_argument("--dir", default="configs")
     s.set_defaults(fn=cmd_validate)
+    register_agentic_evals(sub)  # bfcl-score, tau2-score, editbench-score, mm-injection, adaptive-attack
     a = p.parse_args(argv)
     return a.fn(a)
 
