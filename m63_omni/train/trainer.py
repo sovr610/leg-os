@@ -116,7 +116,10 @@ class Trainer:
         checkpoint_every: int = 0,
         segmented_memory: bool = False,
         autocast: Optional[bool] = None,
+        media_start_positions: int = 0,
     ) -> None:
+        """``media_start_positions``: where the run's curriculum first samples media (``encoder_schedule.
+        first_media_position``), so ``multimodal.encoder_freeze_positions`` counts positions that carry media."""
         self.model = model
         self.cfg = model.cfg
         self.batch_fn = batch_fn
@@ -130,7 +133,8 @@ class Trainer:
         self.autocast = (device.type == "cuda" and self.cfg.training.precision == "bf16") if autocast is None else autocast
         self.monitor = RouterMonitor(len(model.blocks), self.cfg.moe.routed_experts, window_tokens=10**12)
         self.spikes = SpikeDetector()
-        self.encoder_schedule = EncoderSchedule(self.cfg) if EncoderSchedule.active(self.cfg) else None
+        self.encoder_schedule = (EncoderSchedule(self.cfg, media_start_positions) if EncoderSchedule.active(self.cfg)
+                                 else None)
 
     def _ctx(self):
         if not self.autocast:

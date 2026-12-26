@@ -278,3 +278,25 @@ def test_reference_detectors_find_cuts_silences_and_beats():
     idx = detect_anchors({"assets": {"clip": entry}})
     assert {a.kind for a in idx.anchors("clip")} >= {"shot_boundary", "beat", "downbeat", "word_start", "word_end"}
     assert len(entry["words"]) == 1  # segment-level transcripts carry no word boundaries
+
+
+def test_frame_snaps_near_the_asset_end_share_the_anchor_convention():
+    """A length that is not a whole number of frames (10025 ms at 30 fps): anchors, free cuts and snap fallbacks all
+    clamp the boundary past the end to duration_ms, so the edit stays inside the asset."""
+    from m63_omni.agent import Clip
+
+    rate, dur = (30, 1), 10_025
+    entry = build_media_index_entry(dur, frame_rate=rate, words=[{"text": "end", "start_ms": 9900, "end_ms": dur}])
+    idx = detect_anchors({"assets": {"e": entry}})
+    we = next(a for a in idx.anchors("e") if a.kind == "word_end")
+    assert (we.t_ms, we.frame) == (dur, 301) and frame_time(301, rate) > dur
+    for ref in ({"by": "frame", "t_ms": 10_024},
+                {"by": "snap", "near_ms": 10_024, "tolerance_ms": 0, "fallback": "frame"}):
+        r = resolve_time_ref(idx, "e", ref)
+        assert (r.t_ms, r.frame) == (dur, 301)
+        assert r.t_ms == min(frame_time(r.frame, rate), dur)  # the anchor_snap verifier's frame check
+    assert idx.snap("e", 5_010) == (frame_time(150, rate), 150)  # away from the end nothing changes
+    tl = Timeline("t", (Clip("c", "e", 0, 5000),), (), {"e": dur})
+    new, _, resolved = apply_anchored_operations(tl, [{"op": "trim_at", "clip_id": "c", "start": {"by": "frame", "t_ms": 0},
+                                                       "end": {"by": "frame", "t_ms": 10_024}}], idx)
+    assert new.clip("c").end_ms == dur and resolved[1]["frame"] == 301

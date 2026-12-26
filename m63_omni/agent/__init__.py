@@ -120,7 +120,7 @@ from .timeline import (
     validate_timeline,
 )
 from .provenance import ArgumentProvenance, ProvenanceReport, TextCorpus, assess_arguments
-from .media_tools import default_tool_registry, inspect_media, media_inspect_tool
+from .media_tools import EncodeProfile, default_tool_registry, inspect_media, media_inspect_tool
 from .tools import (
     ACTION_CLASSES,
     ARGUMENT_ROLES,
@@ -171,7 +171,7 @@ __all__ = [
     "ANCHOR_KINDS", "MEDIA_INDEX_KIND", "Anchor", "AnchorError", "AnchorIndex", "Resolution", "analyze_media",
     "build_media_index_entry", "detect_anchors", "resolve_time_ref", "validate_media_index", "anchored_edit_tool",
     "apply_anchored_operations", "resolve_anchored_operations", "media_inspect_tool", "inspect_media",
-    "default_tool_registry",
+    "default_tool_registry", "EncodeProfile",
     # verifiers
     "VerificationContext", "Verifier", "VerifierRegistry", "UnknownVerifierError", "default_verifier_registry",
     # control plane

@@ -64,7 +64,21 @@ def test_frame_group_stamps_precede_each_group_and_skip_duplicates():
     assert len(video_starts) == 4 and all(mods[i - 1] == int(Modality.TEXT) for i in video_starts)
 
 
-def test_frame_group_stamps_match_the_estimate():
+def _chars(fmt):
+    return lambda ms: len(timestamp_text(ms, fmt))  # the tiny model writes stamps as raw bytes: one position each
+
+
+def _built_markers(seq, sp):
+    return seq.input_ids[0].tolist().count(sp["<|av_chunk|>"]) + sum(len(s) for s, _ in _stamps(seq, sp))
+
+
+def _frame_group_estimate(dur_s, fps, fmt, chunk_s=1.28, **kw):
+    return estimate_session_tokens(dur_s, SamplingPolicy("p", fps, 2, 6.25), chunk_seconds=chunk_s, has_audio=False,
+                                   timestamp_mode="text", timestamp_format=fmt, timestamp_every="frame_group",
+                                   text_allowance=0, **kw)
+
+
+def test_frame_group_stamps_match_the_estimate_given_frame_times():
     m = _model(timestamp_mode="text", timestamp_format="decimal_s", timestamp_every="frame_group", av_chunk_ms=1280)
     sp = special_ids_for_config(m.cfg)
     fps, dur_s = 2.5, 5.12
@@ -72,13 +86,60 @@ def test_frame_group_stamps_match_the_estimate():
     frames = torch.randn(len(times), 3, 16, 16)
     with torch.no_grad():
         seq = build_sequence(m, [AVPart("v", frames, times, tokens_per_frame=2)])
-    ids = seq.input_ids[0].tolist()
-    markers = sum(1 for t in ids if t == sp["<|av_chunk|>"]) + sum(len(s) for s, _ in _stamps(seq, sp))
-    est = estimate_session_tokens(dur_s, SamplingPolicy("p", fps, 2, 6.25), chunk_seconds=1.28, has_audio=False,
-                                  timestamp_mode="text", timestamp_format="decimal_s", timestamp_every="frame_group",
-                                  timestamp_tokens=lambda ms: len(timestamp_text(ms, "decimal_s")), text_allowance=0)
-    assert est.markers == markers
-    assert est.video == len(times) * 2
+    markers = _built_markers(seq, sp)
+    exact = _frame_group_estimate(dur_s, fps, "decimal_s", timestamp_tokens=_chars("decimal_s"),
+                                  frame_times_ms=times.tolist())
+    bound = _frame_group_estimate(dur_s, fps, "decimal_s", timestamp_tokens=_chars("decimal_s"))
+    assert exact.markers == markers <= bound.markers
+    assert exact.video == bound.video == len(times) * 2
+
+
+@pytest.mark.parametrize("fmt", ["plain", "decimal_s"])
+@pytest.mark.parametrize("offset", [0, 17, 33, 120])
+def test_frame_group_stamps_stay_an_upper_bound_for_variable_rate_frames(fmt, offset):
+    """Real frames sit off the j / fps grid (first source frame per sampling cell): the estimate must still bound
+    the builder (``docs/IMPLEMENTATION.md`` decision 7), and it is exact when given the planner's frame times."""
+    from m63_omni.data.media import plan_av_chunks
+
+    m = _model(timestamp_mode="text", timestamp_format=fmt, timestamp_every="frame_group", av_chunk_ms=1280)
+    sp = special_ids_for_config(m.cfg)
+    pol, dur_s = SamplingPolicy("p", 2.5, 2, 6.25), 5.12
+    src = [t for t in (offset + round(k * 1000 / 29.97) for k in range(160)) if t < dur_s * 1000]  # 29.97 fps source
+    chunks = plan_av_chunks("v", dur_s, pol, 1.28, True, False, frame_times_ms=src)
+    times = [t for c in chunks for t in c.frame_times_ms]
+    assert any(t % 400 for t in times)  # off the estimator's j / fps grid
+    with torch.no_grad():
+        seq = build_sequence(m, [AVPart("v", torch.randn(len(times), 3, 16, 16), torch.tensor(times), tokens_per_frame=2)])
+    built = _built_markers(seq, sp)
+    bound = _frame_group_estimate(dur_s, 2.5, fmt, timestamp_tokens=_chars(fmt))
+    exact = _frame_group_estimate(dur_s, 2.5, fmt, timestamp_tokens=_chars(fmt), frame_times_ms=times)
+    assert exact.markers == built <= bound.markers
+
+
+@pytest.mark.parametrize("fmt", ["plain", "decimal_s"])
+def test_frame_group_bound_holds_for_random_frame_times(fmt):
+    """With the default digit-group counter, the bound covers every variable-rate pick and capped constant rate."""
+    import random
+
+    from m63_omni.data.media import plan_av_chunks
+
+    rng = random.Random(7)
+    for trial in range(40):
+        fps = rng.choice([0.5, 1.0, 2.0, 2.5, 3.0, 7.5])
+        chunk_s = rng.choice([0.64, 1.28, 2.0, 4.0])
+        dur_s = round(rng.uniform(1.0, 40.0), 3)
+        T = rng.choice([1, 2, 3])
+        pol = SamplingPolicy("p", fps, 2, 6.25)
+        if trial % 2:
+            src = sorted(rng.sample(range(int(dur_s * 1000)), k=min(int(dur_s * 1000), rng.randint(1, 400))))
+            chunks = plan_av_chunks("v", dur_s, pol, chunk_s, True, False, frame_times_ms=src)
+        else:
+            chunks = plan_av_chunks("v", dur_s, pol, chunk_s, True, False, source_fps=rng.choice([None, 23.976, 1.7]))
+        times = [t for c in chunks for t in c.frame_times_ms]
+        kw = dict(chunk_s=chunk_s, temporal_patch_size=T)
+        exact = _frame_group_estimate(dur_s, fps, fmt, frame_times_ms=times, **kw)
+        bound = _frame_group_estimate(dur_s, fps, fmt, **kw)
+        assert exact.markers <= bound.markers, (trial, fps, chunk_s, dur_s, T)
 
 
 def test_tubelet_groups_get_one_stamp_each():
@@ -90,11 +151,9 @@ def test_tubelet_groups_get_one_stamp_each():
         seq = build_sequence(m, [AVPart("v", torch.randn(7, 3, 16, 16), times, tokens_per_frame=2)])
     # tubelets start at 0, 800 (window 0) and 1600, 2400 (window 1; the last repeats its frame)
     assert [s for s, _ in _stamps(seq, sp)] == ["0.0s", "0.8s", "1.2s", "1.6s", "2.4s"]
-    est = estimate_session_tokens(2.56, SamplingPolicy("p", 2.5, 2, 6.25), chunk_seconds=1.28, has_audio=False,
-                                  timestamp_mode="text", timestamp_format="decimal_s", timestamp_every="frame_group",
-                                  temporal_patch_size=2, timestamp_tokens=lambda ms: len(timestamp_text(ms, "decimal_s")),
-                                  text_allowance=0)
-    assert est.markers == 2 + sum(len(s) for s, _ in _stamps(seq, sp))
+    kw = dict(temporal_patch_size=2, timestamp_tokens=_chars("decimal_s"))
+    exact = _frame_group_estimate(2.56, 2.5, "decimal_s", frame_times_ms=times.tolist(), **kw)
+    assert exact.markers == 2 + sum(len(s) for s, _ in _stamps(seq, sp)) <= _frame_group_estimate(2.56, 2.5, "decimal_s", **kw).markers
 
 
 def test_default_window_stamps_are_unchanged():

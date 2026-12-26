@@ -30,8 +30,11 @@ multimodal:
   timestamp_format: decimal_s  # "734.2s": one decimal (TimeLens, Qwen3.5-Omni)
   timestamp_every: frame_group  # a stamp per frame group, not only per 2-s window
   audio_timestamp_interval_ms: [10000, 30000]  # audio-only assets: stamps at random 10-30 s gaps (Qwen3.5-Omni)
-  encoder_freeze_positions: 50000000000  # ViT + audio frozen for ~1.4% of Stage A while projectors warm up; assumes media
-  # from step 0 (§6 early low-ratio curriculum): behind the current 0.35T text-only warm-up, use 400000000000 instead
+  encoder_freeze_positions: 50000000000  # ViT frozen for the first 50B media positions (~1.4% of Stage A) while the
+  # projectors warm up. Counted from the first media position: behind the default 0.35T text-only warm-up that is
+  # 0.35T-0.40T, and from step 0 if the curriculum drops the warm-up (pass Trainer(media_start_positions=...)).
+  # The freeze assumes the PE-L/14 vision weights are loaded; the repository has no PE loader yet.
   encoder_lr_mult: 0.15  # then 0.1-0.2x the backbone LR
   encoder_layer_decay: 0.9  # with layer-wise decay (starting point; ablate)
+  encoder_schedule_audio: auto  # audio_init: none trains the audio tower from scratch: no freeze or LR scaling for it
   audio_encoder_freeze_from_positions: 4250000000000  # audio encoder frozen again in Stages C-D (Nemotron 3 Nano Omni)

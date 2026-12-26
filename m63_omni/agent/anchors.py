@@ -34,7 +34,9 @@ Anchors
 ``shot_boundary`` per shot, ``beat`` per beat (plus ``downbeat``), ``silence_start`` / ``silence_end`` per
 silence, ``sfx_onset`` per sound event. Each anchor's time is snapped to the nearest frame when the frame
 rate is known, and its ID is ``<asset_id>:<kind>:<t_ms>`` (``.1``, ``.2`` ... on a collision), computed
-here and never read from the index.
+here and never read from the index. Every snap clamps to the asset's end: a frame boundary past
+``duration_ms`` (a length that is not a whole number of frames) resolves to ``duration_ms``, the end of the
+partial last frame, keeping the boundary's frame index.
 
 Time references (:data:`TIME_REF_SCHEMA`, discriminated by ``by``):
 
@@ -295,12 +297,19 @@ class AnchorIndex:
         return None if e is None else int(e["duration_ms"])
 
     def snap(self, asset_id: str, ms: int) -> tuple[int, Optional[int]]:
-        """``(time, frame)``: ``ms`` snapped to the nearest frame, or unchanged without a frame rate."""
+        """``(time, frame)``: ``ms`` snapped to the nearest frame boundary, or unchanged without a frame rate.
+
+        The same end-of-asset convention as :func:`detect_anchors`: a boundary past ``duration_ms`` (an asset whose
+        length is not a whole number of frames) resolves to ``duration_ms``, the end of the partial last frame, with
+        the index of the boundary that would follow it.
+        """
         rate = self.frame_rate(asset_id)
         if rate is None:
             return int(ms), None
         f = frame_of(ms, rate)
-        return frame_time(f, rate), f
+        t = frame_time(f, rate)
+        dur = self.duration(asset_id)
+        return (t if dur is None else min(t, dur)), f
 
     def window(self, asset_id: str, t0: int, t1: int, kinds: Optional[Iterable[str]] = None) -> list[Anchor]:
         """Anchors with ``t0 <= t_ms < t1`` in time order."""

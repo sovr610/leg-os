@@ -82,19 +82,26 @@ def test_tubelets_halve_video_positions_and_match_the_estimator():
 
 
 def test_tubelets_keep_earlier_windows_fixed():
+    """An odd frame count in window 0 (0, 500, 1000 | 1500, 2000, 2500 with 1280 ms windows): grouping across the
+    window boundary would fuse frame 2 with frame 3, so perturbing frame 3 must leave window 0 untouched."""
     m = _model(temporal_patch_size=2, av_chunk_ms=1280)
-    frames, times = _clip(n=6, step=400)  # windows [0,1280): frames 0-3; [1280,2560): frames 4-5
+    frames, times = _clip(n=6, step=500)
     f2 = frames.clone()
-    f2[5] = torch.randn(3, 16, 16)
+    f2[3] = torch.randn(3, 16, 16)  # the first frame of window 1
     with torch.no_grad():
         s1 = build_sequence(m, [AVPart("v", frames, times, tokens_per_frame=2)])
         s2 = build_sequence(m, [AVPart("v", f2, times, tokens_per_frame=2)])
         o1 = m(inputs_embeds=s1.inputs_embeds, modality_ids=s1.modality_ids).logits
         o2 = m(inputs_embeds=s2.inputs_embeds, modality_ids=s2.modality_ids).logits
+    assert s1.modality_ids[0].tolist().count(int(Modality.VIDEO)) == (2 + 2) * 2  # ceil(3/2) tubelets per window
     ts = s1.timestamps_ms[0]
-    pos = int(((ts >= 1280) | (ts == -1)).nonzero()[1])
+    pos = int((ts >= 1280).nonzero()[0])  # window 1's <|av_chunk|>: everything before it is window 0 or the preamble
+    assert ts[:pos].tolist().count(1000) == 2  # window 0's second tubelet (frame 2) is compared
     torch.testing.assert_close(o1[:, :pos], o2[:, :pos], atol=0, rtol=0)
     assert not torch.equal(o1, o2)
+    with torch.no_grad():
+        _, groups = m.multimodal.encode_video_groups(frames, times.float(), 2, 1280)
+    assert groups == [[0, 1], [2, 2], [3, 4], [5, 5]]  # the short last group of each window repeats its frame
 
 
 def test_tubelet_gradients_reach_the_conv3d():

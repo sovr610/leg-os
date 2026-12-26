@@ -31,7 +31,9 @@ December 2026 options (``docs/RESEARCH_2026-12.md`` §6, all off by default):
   Qwen3-ASR (three stride-2 Conv2d over mel x time, GELU, then a bias-free
   linear ``conv_out``): 8x downsampling, 12.5 tokens/s. With
   ``audio_downsample: 16`` a learned causal stride-2 pool gives the default
-  6.25 tokens/s and ``high_fidelity`` skips it (12.5 tokens/s, the AuT rate).
+  6.25 tokens/s and ``high_fidelity`` skips it (12.5 tokens/s, the AuT rate);
+  with ``audio_downsample: 8`` the native rate already is the AuT rate and
+  ``high_fidelity`` changes nothing (:func:`audio_token_rate`).
   The time axis is padded on the left only, so tokens stay causal.
   :mod:`.aut_init` maps an AuT state dict onto this layout.
 """
@@ -295,6 +297,19 @@ class AuTFrontend(nn.Module):
         return self.conv_out(x.permute(0, 3, 1, 2).reshape(B, L, C * Fm))
 
 
+def audio_high_fidelity(cfg: MultimodalConfig, high_fidelity: bool) -> bool:
+    """Whether high-fidelity audio doubles the token rate for ``cfg``: the Conv1d stack skips its last stride-2
+    stage and the AuT front end skips its 2x pool; an AuT front end without the pool (``audio_downsample: 8``)
+    already runs at the 12.5 Hz AuT rate, so there high fidelity is a no-op."""
+    return bool(high_fidelity) and not (cfg.audio_frontend == "conv2d" and cfg.audio_downsample == 8)
+
+
+def audio_token_rate(cfg: MultimodalConfig, high_fidelity: bool = False) -> float:
+    """Audio tokens per second the encoder emits for ``cfg`` (no model needed: planners and tools use it)."""
+    rate = 1000.0 / cfg.hop_ms / cfg.audio_downsample
+    return rate * (2 if audio_high_fidelity(cfg, high_fidelity) else 1)
+
+
 class AudioEncoder(nn.Module):
     def __init__(self, cfg: MultimodalConfig) -> None:
         super().__init__()
@@ -314,18 +329,14 @@ class AudioEncoder(nn.Module):
 
     def _frontend_2d(self, mel: torch.Tensor, high_fidelity: bool) -> torch.Tensor:
         x = self.frontend(mel)  # [B, L8, W] at 12.5 Hz
-        if self.pool is None:
-            if high_fidelity:
-                raise ValueError("audio_frontend: conv2d with audio_downsample: 8 is already the 12.5 Hz AuT rate; "
-                                 "high-fidelity audio needs audio_downsample: 16 (6.25 Hz default plus the 12.5 Hz mode)")
-            return x
-        if high_fidelity:
+        if self.pool is None or high_fidelity:  # without the pool the native rate already is the 12.5 Hz AuT rate
             return x
         complete = mel.shape[-1] // (2 * AuTFrontend.STRIDE)
         return F.gelu(self.pool(F.pad(x.transpose(1, 2), (2, 0))))[..., :complete].transpose(1, 2)
 
     def forward(self, wave: torch.Tensor, high_fidelity: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
         """wave: [B, S] at the configured sample rate -> (features [B, L, W], ctc_logits [B, L, V])."""
+        high_fidelity = audio_high_fidelity(self.cfg, high_fidelity)
         x = self.mel(wave)
         if self.cfg.audio_frontend == "conv2d":
             x = self._frontend_2d(x, high_fidelity)
@@ -351,8 +362,7 @@ class AudioEncoder(nn.Module):
         return x, self.ctc_head(x)
 
     def tokens_per_second(self, high_fidelity: bool = False) -> float:
-        rate = 1000.0 / self.cfg.hop_ms / self.cfg.audio_downsample
-        return rate * (2 if high_fidelity else 1)
+        return audio_token_rate(self.cfg, high_fidelity)
 
 
 class MultimodalFrontEnd(nn.Module):

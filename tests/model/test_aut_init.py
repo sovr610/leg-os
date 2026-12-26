@@ -94,10 +94,33 @@ def test_conv2d_front_end_rates_and_shapes():
     assert ends[0] == pytest.approx(160.0) and hends[0] == pytest.approx(80.0)
     native = _model(audio_downsample=8, audio_tokens_per_second=12.5)
     assert native.multimodal.audio.pool is None
+    wave = torch.randn(16000)
     with torch.no_grad():
-        assert native.multimodal.encode_audio(torch.randn(16000))[0].shape[1] == 12
-    with pytest.raises(ValueError, match="already the 12.5 Hz"):
-        native.multimodal.encode_audio(torch.randn(16000), high_fidelity=True)
+        lean = native.multimodal.encode_audio(wave)
+        hifi_native = native.multimodal.encode_audio(wave, high_fidelity=True)
+    assert lean[0].shape[1] == 12
+    # the native rate already is the 12.5 Hz AuT rate: high fidelity is a no-op, not an error
+    assert native.multimodal.audio.tokens_per_second(True) == native.multimodal.audio.tokens_per_second() == 12.5
+    torch.testing.assert_close(hifi_native[0], lean[0], atol=0, rtol=0)
+    torch.testing.assert_close(hifi_native[2], lean[2], atol=0, rtol=0)
+
+
+def test_high_fidelity_parts_at_the_native_aut_rate_interleave():
+    """A high-fidelity AV part (media.inspect's default request) builds on the downsample-8 AuT config, with the same
+    4-s audio chunk and window grid as a lean part."""
+    from m63_omni.model.encoders import audio_token_rate
+
+    m = _model(audio_downsample=8, audio_tokens_per_second=12.5)
+    mm = m.cfg.multimodal
+    assert audio_token_rate(mm, True) == audio_token_rate(mm, False) == 12.5
+    assert audio_token_rate(tiny().multimodal, True) == 12.5 and audio_token_rate(tiny().multimodal) == 6.25
+    wave = torch.randn(16000 * 2)
+    with torch.no_grad():
+        hifi = build_sequence(m, [AVPart("a", audio=wave, high_fidelity_audio=True)])
+        lean = build_sequence(m, [AVPart("a", audio=wave)])
+    audio = int(Modality.AUDIO)
+    assert hifi.modality_ids[0].tolist().count(audio) == lean.modality_ids[0].tolist().count(audio) == 25
+    assert hifi.input_ids.tolist() == lean.input_ids.tolist()
 
 
 @pytest.mark.parametrize("hifi", [False, True])
@@ -220,3 +243,21 @@ def test_manifest_counts_the_aut_shape():
 def test_audio_options_are_validated(override, message):
     with pytest.raises(ConfigError, match=message):
         tiny(multimodal=override)
+
+
+def test_parameters_the_loader_leaves_fresh_are_never_frozen():
+    """Whatever an AuT checkpoint does not provide (the 2x pool, the CTC head) keeps training at the full LR while the
+    encoder schedule freezes the loaded tower (train/encoder_schedule.py ALWAYS_TRAINED)."""
+    from m63_omni.train.encoder_schedule import EncoderSchedule, encoder_lr_multipliers, encoder_of
+
+    m = _model(audio_init="aut", encoder_freeze_positions=100, encoder_lr_mult=0.1)
+    report = load_aut_audio_encoder(m, _synthetic_aut(m.cfg.multimodal))
+    assert report.fresh and {k.split(".")[0] for k in report.fresh} == {"pool", "ctc_head"}
+    names = ["multimodal.audio." + k for k in report.fresh]
+    assert all(encoder_of(n) is None for n in names)
+    mult = encoder_lr_multipliers(m, m.cfg)
+    assert not set(names) & set(mult) and all(encoder_of(n) == "audio" for n in mult if n.startswith("multimodal.audio."))
+    EncoderSchedule(m.cfg).apply(m, 0)
+    params = dict(m.named_parameters())
+    assert all(params[n].requires_grad for n in names)
+    assert not any(params["multimodal.audio." + k].requires_grad for k in report.loaded)

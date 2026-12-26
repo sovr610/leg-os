@@ -57,6 +57,7 @@ import torch
 from ..common import Modality, Trust, content_hash
 from ..data.media import timestamp_text
 from ..data.tokenizer import TRUST_TOKENS, UNTRUSTED_CLOSE_TOKEN
+from .encoders import audio_high_fidelity
 from .m63 import M63Omni
 
 NO_TIME = -1
@@ -239,7 +240,7 @@ def _add_av(b: _Builder, mm, part: AVPart) -> list[torch.Tensor]:
     if start < 0:
         raise ValueError("start_ms must be >= 0")
     a_rate = mm.audio.tokens_per_second(part.high_fidelity_audio)
-    chunk_ms = cfg.audio_chunk_tokens * (2 if part.high_fidelity_audio else 1) / a_rate * 1000.0
+    chunk_ms = cfg.audio_chunk_tokens * (2 if audio_high_fidelity(cfg, part.high_fidelity_audio) else 1) / a_rate * 1000.0
     window = part.window_ms or cfg.av_chunk_ms or int(round(chunk_ms))
     ratio = window / chunk_ms
     if has_a and cfg.audio_attention == "chunk" and (abs(ratio - round(ratio)) > 1e-6 or round(ratio) < 1):

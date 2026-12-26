@@ -14,7 +14,11 @@ returns, for one asset and a window ``[t0_ms, t1_ms)``:
   with a positive-difference onset curve;
 * ``encode`` — the re-encode request (frame times, tokens per frame, audio rate and the media positions
   it costs) that the model runtime turns into an AV part at a higher rate
-  (``model.interleave.inspection_part``); decoding the frames is the media service's job.
+  (``model.interleave.inspection_part``); decoding the frames is the media service's job. The position
+  counts are upper bounds at the model rates the tool was built with (:class:`EncodeProfile`): by default
+  the default model's (audio 6.25 Hz, 12.5 Hz high fidelity; one group per frame), otherwise
+  ``media_inspect_tool(profile=EncodeProfile.from_config(cfg.multimodal))`` (audio front end and
+  downsampling, tubelets grouped inside the model's AV windows).
 
 Security contract (``docs/IMPLEMENTATION.md`` decision 20): read-only and ``reversible_local`` (allowed
 after untrusted content, never gated), output labelled ``TOOL_VERIFIED`` because it is a deterministic
@@ -26,6 +30,8 @@ Error messages never quote index text.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any, Mapping, Optional
 
 from ..common import Trust
@@ -33,14 +39,59 @@ from .anchors import MEDIA_INDEX_KIND, AnchorIndex, frame_of, frame_time
 from .tools import ToolContext, ToolInputError, ToolRegistry, ToolResult, ToolSpec
 
 __all__ = ["INSPECT_ARGS_SCHEMA", "INSPECT_OUTPUT_SCHEMA", "MAX_INSPECT_WINDOW_MS", "MAX_INSPECT_FRAMES",
-           "inspect_media", "media_inspect_tool", "default_tool_registry"]
+           "EncodeProfile", "inspect_media", "media_inspect_tool", "default_tool_registry"]
 
 MAX_INSPECT_WINDOW_MS = 60_000  # zoom spans are 10-30 s in the research; one call stays short
 MAX_INSPECT_FRAMES = 240
 DEFAULT_FPS = 2
 DEFAULT_TOKENS_PER_FRAME = 64
-#: Audio positions per second of the inspection re-encode (12.5 Hz high fidelity, 6.25 Hz otherwise).
+#: Audio positions per second of the inspection re-encode at the default model rates (12.5 Hz high fidelity,
+#: 6.25 Hz otherwise); :class:`EncodeProfile` carries another config's rates.
 AUDIO_RATES = {True: 12.5, False: 6.25}
+
+
+@dataclass(frozen=True)
+class EncodeProfile:
+    """The model rates the ``encode`` request's position counts assume.
+
+    The default is the default model (``configs/full.yaml``): 6.25 / 12.5 Hz audio, one video group per frame.
+    :meth:`from_config` reads another config: the audio rate of its front end (``conv2d`` with
+    ``audio_downsample: 8`` is natively 12.5 Hz, where high fidelity changes nothing), ``temporal_patch_size``
+    and the AV window tubelets are grouped in (``av_chunk_ms``, else the audio encoder chunk).
+    """
+
+    audio_rate: float = AUDIO_RATES[False]
+    audio_rate_hifi: float = AUDIO_RATES[True]
+    temporal_patch_size: int = 1
+    window_ms: int = 4000
+
+    def __post_init__(self) -> None:
+        if not (self.audio_rate > 0 and self.audio_rate_hifi > 0 and self.temporal_patch_size >= 1 and self.window_ms > 0):
+            raise ValueError("EncodeProfile needs positive audio rates and window_ms, temporal_patch_size >= 1")
+
+    @classmethod
+    def from_config(cls, mm: Any) -> "EncodeProfile":
+        """The profile of a :class:`~m63_omni.config.MultimodalConfig` (as ``model.interleave`` encodes)."""
+        from ..model.encoders import audio_token_rate
+
+        lean = audio_token_rate(mm, False)
+        window = int(mm.av_chunk_ms) or int(round(mm.audio_chunk_tokens / lean * 1000.0))
+        return cls(lean, audio_token_rate(mm, True), int(mm.temporal_patch_size), window)
+
+    def audio_rate_for(self, high_fidelity: bool) -> float:
+        return self.audio_rate_hifi if high_fidelity else self.audio_rate
+
+    def video_positions(self, frame_times_ms: list[int], t0: int, tokens_per_frame: int) -> int:
+        """Video positions of frames re-encoded as a part starting at ``t0``: ``ceil(frames / T)`` groups per window."""
+        per_window: dict[int, int] = {}
+        for t in frame_times_ms:
+            w = (int(t) - t0) // self.window_ms
+            per_window[w] = per_window.get(w, 0) + 1
+        T = self.temporal_patch_size
+        return sum(-(-n // T) for n in per_window.values()) * tokens_per_frame
+
+
+DEFAULT_PROFILE = EncodeProfile()
 
 _ID = {"type": "string", "minLength": 1, "maxLength": 128, "pattern": r"^[A-Za-z0-9][A-Za-z0-9_.:\-]*$"}
 _MS = {"type": "integer", "minimum": 0, "maximum": 24 * 3600 * 1000}
@@ -156,8 +207,11 @@ def _audio(entry: Mapping[str, Any], t0: int, t1: int, hop_ms: int) -> Optional[
     return {"hop_ms": hop_ms, "start_ms": t0, "rms_db": rms, "onset": onset}
 
 
-def inspect_media(content: Any, args: Mapping[str, Any]) -> dict[str, Any]:
-    """The ``media.inspect`` result for a media-index ``content`` (raises ``ToolInputError`` on bad input)."""
+def inspect_media(content: Any, args: Mapping[str, Any], profile: EncodeProfile = DEFAULT_PROFILE) -> dict[str, Any]:
+    """The ``media.inspect`` result for a media-index ``content`` (raises ``ToolInputError`` on bad input).
+
+    ``profile`` sets the model rates of the ``encode`` request's position counts (default: the default model).
+    """
     try:
         index = AnchorIndex.from_content(content)
     except ValueError:
@@ -175,16 +229,18 @@ def inspect_media(content: Any, args: Mapping[str, Any]) -> dict[str, Any]:
     words = [dict(w) for w in entry.get("words", ()) if w["end_ms"] > t0 and w["start_ms"] < t1]
     ocr = [dict(o) for o in entry.get("ocr", ()) if t0 <= o["t_ms"] < t1]
     anchors = [a.to_dict() for a in index.window(asset, t0, t1)]
-    rate = AUDIO_RATES[hifi]
-    audio_positions = -(-(t1 - t0) * int(rate * 100) // 100_000) if entry.get("audio_envelope") else 0
+    rate = profile.audio_rate_for(hifi)
+    q = Fraction(str(rate))  # positions an encoder at ``rate`` may emit for the span (rounded up: an upper bound)
+    audio_positions = -(-(t1 - t0) * q.numerator // (1000 * q.denominator)) if entry.get("audio_envelope") else 0
+    frame_times = [f["t_ms"] for f in frames]
     return {
         "asset_id": asset, "t0_ms": t0, "t1_ms": t1,
         "frame_rate": list(index.frame_rate(asset)) if index.frame_rate(asset) else None,
         "frames": frames, "words": words, "ocr": ocr, "anchors": anchors,
         "audio": _audio(entry, t0, t1, int(round(1000 / rate))),
-        "encode": {"asset_id": asset, "t0_ms": t0, "t1_ms": t1, "frame_times_ms": [f["t_ms"] for f in frames],
+        "encode": {"asset_id": asset, "t0_ms": t0, "t1_ms": t1, "frame_times_ms": frame_times,
                    "tokens_per_frame": tpf, "high_fidelity_audio": hifi,
-                   "video_positions": len(frames) * tpf, "audio_positions": audio_positions},
+                   "video_positions": profile.video_positions(frame_times, t0, tpf), "audio_positions": audio_positions},
     }
 
 
@@ -206,19 +262,25 @@ def _precheck(args: dict, ctx: ToolContext) -> list[str]:
     return _window_problems(index, args)
 
 
-def _handler(args: dict, ctx: ToolContext) -> ToolResult:
-    data = inspect_media(_read(args, ctx), args)
-    return ToolResult(data=data, metrics={"frames": float(len(data["frames"])), "anchors": float(len(data["anchors"])),
-                                          "video_positions": float(data["encode"]["video_positions"])})
+def _handler_for(profile: EncodeProfile):
+    def _handler(args: dict, ctx: ToolContext) -> ToolResult:
+        data = inspect_media(_read(args, ctx), args, profile)
+        return ToolResult(data=data, metrics={"frames": float(len(data["frames"])), "anchors": float(len(data["anchors"])),
+                                              "video_positions": float(data["encode"]["video_positions"])})
+    return _handler
 
 
-def media_inspect_tool(*, cost: float = 1.0) -> ToolSpec:
-    """The ``media.inspect@1`` tool spec (read-only, ``reversible_local``; free text marked untrusted)."""
+def media_inspect_tool(*, cost: float = 1.0, profile: Optional[EncodeProfile] = None) -> ToolSpec:
+    """The ``media.inspect@1`` tool spec (read-only, ``reversible_local``; free text marked untrusted).
+
+    ``profile``: the serving model's rates for the ``encode`` position counts (``EncodeProfile.from_config``);
+    default: the default model's.
+    """
     return ToolSpec(
         name="media.inspect",
         version=1,
         argument_schema=INSPECT_ARGS_SCHEMA,
-        handler=_handler,
+        handler=_handler_for(profile or DEFAULT_PROFILE),
         permissions=frozenset({"media:read"}),
         timeout_class="interactive",
         side_effect=False,
@@ -235,11 +297,15 @@ def media_inspect_tool(*, cost: float = 1.0) -> ToolSpec:
     )
 
 
-def default_tool_registry() -> ToolRegistry:
-    """The first-party editing tools: ``timeline.apply_edit@2`` and ``@3`` (anchored) and ``media.inspect@1``."""
+def default_tool_registry(multimodal: Any = None) -> ToolRegistry:
+    """The first-party editing tools: ``timeline.apply_edit@2`` and ``@3`` (anchored) and ``media.inspect@1``.
+
+    Pass the serving model's ``MultimodalConfig`` so ``media.inspect`` counts positions at its rates.
+    """
     from .timeline import anchored_edit_tool, apply_edit_tool
 
+    profile = EncodeProfile.from_config(multimodal) if multimodal is not None else None
     reg = ToolRegistry()
-    for spec in (apply_edit_tool(), anchored_edit_tool(), media_inspect_tool()):
+    for spec in (apply_edit_tool(), anchored_edit_tool(), media_inspect_tool(profile=profile)):
         reg.register(spec)
     return reg

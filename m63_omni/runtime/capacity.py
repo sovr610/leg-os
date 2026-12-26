@@ -282,7 +282,8 @@ def training_compute(
     * recurrent: per GDN/KDA layer ``6 · H · (2·C·d_k + 3·d_k·d_v)`` (intra-chunk scores plus state reads/writes);
     * encoders: the vision tower over ``patches_per_visual_position`` patches per visual position, where visual
       positions are image + video + half of synchronized-AV positions; forward-only (2x) when frozen, and for the
-      first ``multimodal.encoder_freeze_positions`` positions of the curriculum when that schedule is set.
+      first ``multimodal.encoder_freeze_positions`` positions after the curriculum first samples media (a text-only
+      warm-up does not count; ``train.encoder_schedule.first_media_position``) when that schedule is set.
     """
     from ..model.manifest import build_manifest
 
@@ -309,9 +310,12 @@ def training_compute(
         encoders = (6.0 if encoders_trainable else 2.0) * vision * patches_per_visual_position * visual_positions
         frozen = cfg.multimodal.encoder_freeze_positions  # the ViT runs forward-only (2x) while frozen
         if encoders_trainable and frozen > 0:
+            from ..train.encoder_schedule import first_media_position
+
+            until = float(first_media_position(stages) + frozen)  # the freeze counts media-era positions only
             encoders, start = 0.0, 0.0
             for pos, vis in _visual_segments(stages):  # warm-ups apart: a text-only warm-up has no visual positions
-                f = min(max(frozen - start, 0.0), pos)
+                f = min(max(until - start, 0.0), pos)
                 encoders += vision * patches_per_visual_position * vis * (2.0 * f + 6.0 * (pos - f))
                 start += pos
     return TrainingCompute(D, backbone, mtp, attention, recurrent, encoders)

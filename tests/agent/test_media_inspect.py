@@ -148,3 +148,63 @@ def test_the_encode_request_becomes_an_av_part_on_the_asset_clock():
     assert mods.count(int(Modality.VIDEO)) == enc["video_positions"]
     assert mods.count(int(Modality.AUDIO)) <= enc["audio_positions"]  # the request is an upper bound
     assert int(seq.timestamps_ms[0][seq.modality_ids[0] == int(Modality.VIDEO)].min()) == 12000
+
+
+def test_encode_request_at_the_native_aut_rate_builds_and_bounds_the_part():
+    """conv2d + audio_downsample 8 (the literal 12.5 Hz AuT config): the default high-fidelity request builds (high
+    fidelity is a no-op there) and, with the model's profile, the request's audio count bounds what is encoded."""
+    import torch
+
+    from m63_omni.agent import EncodeProfile
+    from m63_omni.common import Modality
+    from m63_omni.config import tiny
+    from m63_omni.model.interleave import build_sequence, inspection_part
+    from m63_omni.model.m63 import M63Omni
+
+    torch.manual_seed(0)
+    cfg = tiny(multimodal={"audio_frontend": "conv2d", "audio_frontend_channels": 8, "audio_downsample": 8,
+                           "audio_tokens_per_second": 12.5, "audio_attention": "causal", "av_chunk_ms": 1280})
+    m = M63Omni(cfg).eval()
+    prof = EncodeProfile.from_config(cfg.multimodal)
+    assert (prof.audio_rate, prof.audio_rate_hifi, prof.window_ms) == (12.5, 12.5, 1280)
+    sr = cfg.multimodal.audio_sample_rate
+    for hifi in (True, False):
+        enc = inspect_media(_index(), {**ARGS, "fps": 1, "high_fidelity_audio": hifi}, prof)["encode"]
+        part = inspection_part({**enc, "frame_times_ms": []}, None, torch.randn(2 * sr), sample_rate=sr)
+        with torch.no_grad():
+            seq = build_sequence(m, [part])
+        audio = seq.modality_ids[0].tolist().count(int(Modality.AUDIO))
+        assert audio == 25 and audio <= enc["audio_positions"] == 25  # 2 s at 12.5 Hz either way
+        default = inspect_media(_index(), {**ARGS, "fps": 1, "high_fidelity_audio": hifi})["encode"]
+        assert default["audio_positions"] == (25 if hifi else 13)  # the default model's 12.5 / 6.25 Hz
+    reg = default_tool_registry(cfg.multimodal)
+    assert "media.inspect@1" in reg.refs()
+
+
+def test_encode_request_counts_tubelets_inside_the_model_windows():
+    import torch
+
+    from m63_omni.agent import EncodeProfile
+    from m63_omni.common import Modality
+    from m63_omni.config import tiny
+    from m63_omni.model.interleave import build_sequence, inspection_part
+    from m63_omni.model.m63 import M63Omni
+
+    torch.manual_seed(0)
+    cfg = tiny(multimodal={"temporal_patch_size": 2, "av_chunk_ms": 1280, "audio_attention": "causal"})
+    m = M63Omni(cfg).eval()
+    prof = EncodeProfile.from_config(cfg.multimodal)
+    assert prof.temporal_patch_size == 2 and prof.window_ms == 1280
+    from m63_omni.config import reference
+
+    assert EncodeProfile.from_config(reference().multimodal) == EncodeProfile()  # the default model's profile
+    args = {**ARGS, "fps": 3, "tokens_per_frame": 4, "high_fidelity_audio": False}
+    enc = inspect_media(_index(), args, prof)["encode"]
+    n = len(enc["frame_times_ms"])
+    assert n == 6 and inspect_media(_index(), args)["encode"]["video_positions"] == n * 4  # per-frame by default
+    part = inspection_part(enc, torch.randn(n, 3, 16, 16), None, sample_rate=cfg.multimodal.audio_sample_rate)
+    with torch.no_grad():
+        seq = build_sequence(m, [part])
+    assert seq.modality_ids[0].tolist().count(int(Modality.VIDEO)) == enc["video_positions"] < n * 4
+    with pytest.raises(ValueError, match="EncodeProfile"):
+        EncodeProfile(temporal_patch_size=0)

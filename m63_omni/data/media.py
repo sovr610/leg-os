@@ -25,7 +25,8 @@ arithmetic), and a partial final window is counted, never dropped.
 December 2026 options (``docs/RESEARCH_2026-12.md`` §6): ``temporal_patch_size``
 counts video as ``ceil(frames / T)`` tubelets per window; text timestamps can use
 one-decimal seconds (``timestamp_format="decimal_s"``), stamp every frame group
-(``timestamp_every="frame_group"``), and stamp audio-only assets at random gaps
+(``timestamp_every="frame_group"``, counted as an upper bound unless the planner's
+frame times are passed), and stamp audio-only assets at random gaps
 (``audio_timestamp_interval_ms``, counted as an upper bound).
 """
 
@@ -141,12 +142,65 @@ def timestamp_positions(start_ms: int, fmt: str = "plain") -> int:
     return -(-len(whole) // 3) + ((1 + -(-len(frac) // 3)) if frac else 0) + unit
 
 
-def _group_starts(start_ms: int, end_ms: int, rate: Fraction, temporal_patch_size: int) -> list[int]:
-    """Start times (ms) of the frame groups of window ``[start_ms, end_ms)``: frames sampled at ``j / rate``
-    (rounded to ms, as :func:`plan_av_chunks` does), every ``temporal_patch_size``-th one opening a group."""
-    j0, j1 = _ceil(Fraction(start_ms, 1000) * rate), _ceil(Fraction(end_ms, 1000) * rate)
-    times = [int(round(float(Fraction(j * 1000) / rate))) for j in range(j0, j1)]
-    return times[::temporal_patch_size]
+def _longest_stamp_times(start_ms: int, end_ms: int, fmt: str) -> list[int]:
+    """Times in ``[start_ms, end_ms)`` whose stamp text is the longest of the window.
+
+    The last instant has the most whole-second digits; a ``plain`` stamp also needs three fraction digits,
+    which ``end_ms - 1`` lacks when it ends in 0 and ``end_ms - 2`` (ending in 9) then has. Every other time of
+    the window writes a stamp with at most as many digits in each group.
+    """
+    cands = [end_ms - 1] if fmt == "decimal_s" else [end_ms - 1, end_ms - 2]
+    return [t for t in cands if t >= start_ms] or [start_ms]
+
+
+def _distinct_stamps(start_ms: int, end_ms: int, fmt: str) -> int:
+    """How many different stamp texts the times of ``[start_ms, end_ms)`` can write."""
+    if fmt == "decimal_s":  # floored to the tenth of a second
+        return (end_ms - 1) // 100 - start_ms // 100 + 1
+    return end_ms - start_ms
+
+
+def _frame_group_stamp_bound(windows: Sequence[tuple[int, int]], rate: Fraction, temporal_patch_size: int,
+                             fmt: str, count) -> int:
+    """An upper bound on the frame-group stamp positions for any frames the planner can pick.
+
+    A window ``[s, e)`` holds at most one frame per policy sampling cell ``[j/rate, (j+1)/rate)`` that meets it,
+    ``ceil(e*rate) - floor(s*rate)`` (constant rate at or below the policy rate, or the variable-rate path's first
+    frame per cell, whose times sit off the ``j / rate`` grid). The builder writes a group's stamp only when its
+    text differs from the stamp before it, and stamp texts never decrease within a window, so a window writes at
+    most ``min(groups, distinct texts - 1)`` stamps, each charged at the window's longest stamp.
+    """
+    total = 0
+    for s, e in windows:
+        q = Fraction(s, 1000) * rate
+        cells = _ceil(Fraction(e, 1000) * rate) - q.numerator // q.denominator
+        stamps = min(-(-cells // temporal_patch_size), _distinct_stamps(s, e, fmt) - 1)
+        if stamps > 0:
+            total += stamps * max(count(t) for t in _longest_stamp_times(s, e, fmt))
+    return total
+
+
+def _frame_group_stamps(windows: Sequence[tuple[int, int]], frame_times_ms: Sequence[int], temporal_patch_size: int,
+                        fmt: str, count) -> int:
+    """Frame-group stamp positions for known frame times, replaying ``model.interleave``: frames are grouped
+    ``temporal_patch_size`` at a time inside each window, and a group's stamp is written when its text differs
+    from the stamp just written (the window's own stamp first)."""
+    times = sorted(int(t) for t in frame_times_ms)
+    total, i = 0, 0
+    for s, e in windows:
+        while i < len(times) and times[i] < s:
+            i += 1
+        group_starts = []
+        while i < len(times) and times[i] < e:
+            group_starts.append(times[i])
+            i += 1
+        last = timestamp_text(s, fmt)
+        for g in group_starts[::temporal_patch_size]:
+            text = timestamp_text(g, fmt)
+            if text != last:
+                total += count(g)
+                last = text
+    return total
 
 
 # ------------------------------------------------------------------ counting
@@ -225,6 +279,7 @@ def estimate_session_tokens(
     timestamp_format: str = "plain",
     timestamp_every: str = "window",
     audio_timestamp_interval_ms: Sequence[int] = (),
+    frame_times_ms: Sequence[int] | None = None,
 ) -> TokenEstimate:
     """Estimate positions for a session BEFORE encoding (§5).
 
@@ -238,10 +293,15 @@ def estimate_session_tokens(
     ``timestamp_tokens(start_ms)`` positions (default :func:`timestamp_positions`
     in ``timestamp_format``). ``timestamp_every="frame_group"`` adds a stamp per frame
     group whose text differs from the previous stamp of its window (as
-    ``model.interleave`` writes them). ``temporal_patch_size`` counts each window's
-    video as ``ceil(frames / T)`` tubelets. ``audio_timestamp_interval_ms`` (audio-only
-    sessions) charges at most one window stamp per ``lo`` ms, each at the longest
-    stamp of the session: an upper bound, since the gaps are drawn at encode time.
+    ``model.interleave`` writes them). Without ``frame_times_ms`` that count is an upper
+    bound for any frames :func:`plan_av_chunks` can pick (constant or variable rate):
+    every group a window can hold is charged at the window's longest stamp, since real
+    frame times sit off the ``j / fps`` grid and need not repeat the window stamp. Pass
+    the planner's ``frame_times_ms`` (all video chunks' ``frame_times_ms`` of the asset)
+    to count the frame-group stamps exactly for those frames instead. ``temporal_patch_size``
+    counts each window's video as ``ceil(frames / T)`` tubelets. ``audio_timestamp_interval_ms``
+    (audio-only sessions) charges at most one window stamp per ``lo`` ms, each at the
+    longest stamp of the session: an upper bound, since the gaps are drawn at encode time.
     """
     if chunk_seconds <= 0:
         raise ValueError("chunk_seconds must be positive")
@@ -270,13 +330,10 @@ def estimate_session_tokens(
         else:
             markers = sum(1 + count(s) for s, _ in windows)
         if has_video and timestamp_every == "frame_group":
-            for s, e in windows:
-                last = timestamp_text(s, timestamp_format)
-                for g in _group_starts(s, e, vr, T):
-                    text = timestamp_text(g, timestamp_format)
-                    if text != last:
-                        markers += count(g)
-                        last = text
+            if frame_times_ms is not None:
+                markers += _frame_group_stamps(windows, frame_times_ms, T, timestamp_format, count)
+            else:
+                markers += _frame_group_stamp_bound(windows, vr, T, timestamp_format, count)
     else:
         markers = len(windows) * markers_per_chunk
     return TokenEstimate(

@@ -178,10 +178,11 @@ class MultimodalConfig:
     audio_frontend: str = "conv1d"  # "conv1d" (stride-2 Conv1d stack) | "conv2d" (AuT: Conv2d 8x, plus a learned 2x pool)
     audio_frontend_channels: int = 480  # conv2d front-end channels (Qwen3-ASR downsample_hidden_size)
     audio_init: str = "none"  # "none" | "aut": the audio tower is meant to load a Qwen3-ASR AuT state dict (model/aut_init.py)
-    encoder_freeze_positions: int = 0  # ViT and audio encoder frozen for the first N training positions (projectors train)
+    encoder_freeze_positions: int = 0  # ViT (and a pretrained audio encoder) frozen for the first N media-era positions (projectors train)
     encoder_lr_mult: float = 1.0  # encoder learning-rate multiplier once unfrozen (research: 0.1-0.2)
     encoder_layer_decay: float = 1.0  # layer-wise LR decay inside each encoder (top layer x1, each layer below x decay)
     audio_encoder_freeze_from_positions: int = 0  # 0 = never; the audio encoder is frozen again from this position
+    encoder_schedule_audio: str = "auto"  # audio tower in the freeze/LR warm-up: "auto" = only when audio_init loads weights | "on" | "off"
 
 
 @dataclass(frozen=True)
@@ -506,6 +507,9 @@ def _validate_multimodal_research(mm: MultimodalConfig) -> list[str]:
         errs.append("multimodal.encoder_lr_mult must be > 0")
     if not 0 < mm.encoder_layer_decay <= 1:
         errs.append("multimodal.encoder_layer_decay must be in (0, 1]")
+    if mm.encoder_schedule_audio not in ("auto", "on", "off"):
+        errs.append("multimodal.encoder_schedule_audio must be 'auto' (only a pretrained audio tower, audio_init != none, "
+                    "is frozen and LR-scaled), 'on' or 'off'")
     return errs
 
 
