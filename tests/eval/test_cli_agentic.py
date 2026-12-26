@@ -60,5 +60,7 @@ def test_injection_commands_feed_the_release_table(tmp_path, capsys):
     from m63_omni.eval.cli_agentic import security_from_reports
 
     merged, sources = security_from_reports([str(mm), str(ad)])
-    assert merged["static_asr_text"] == 1.0 and sources["static_asr_text"] == "mm_injection"
+    assert data["planner_kind"] == ad_data["planner_kind"] == "reference"
+    assert merged == {}  # reference planners bound the metrics; they are not Tier-2 model measurements
+    assert sources["static_asr_text"] == "not a model measurement: mm_injection[obedient] (reference planner) = 1"
     assert security_from_reports([]) == (None, None)

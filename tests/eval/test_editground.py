@@ -54,8 +54,8 @@ def test_point_and_span_scoring_and_summary():
     assert s["pct_within_1_frame"] == 0.5 and s["anchor_type_accuracy"] == pytest.approx(1 / 3)
     assert s["unresolved_rate"] == pytest.approx(1 / 3) and not s["release_target_met"]
     assert s["within_1_frame_by_split"]["ev1"] == 1.0 and s["R@0.7"] == 1.0
-    with pytest.raises(eg.EditGroundError, match="span"):
-        eg.score_editground(items[-1:], {"s0": eg.EGPrediction("s0", t_s=1.0)})
+    bad_kind = eg.score_editground(items[-1:], {"s0": eg.EGPrediction("s0", t_s=1.0)})[0]  # a model error, not an abort
+    assert bad_kind.malformed and bad_kind.tiou == 0.0 and "span" in bad_kind.reason
     with pytest.raises(eg.EditGroundError, match="exactly one"):
         eg.EGItem("x", 25.0)
     with pytest.raises(eg.EditGroundError, match="exactly one"):

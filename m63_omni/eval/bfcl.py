@@ -19,28 +19,52 @@ categories. ``live_relevance`` (some function fits: any well-formed call passes)
 completes BFCL's hallucination bucket; it is scored as category ``relevance``.
 
 Executable categories (``exec_simple``, ``exec_multiple``, ``exec_parallel``,
-``exec_parallel_multiple``, ``rest``) run the model's call and the ground-truth
-call against a registry of Python functions and compare the *results*
-(``exact_match``; ``real_time_match`` within a relative difference of
-:data:`REAL_TIME_TOLERANCE`; ``structural_match``: same type and keys). Calls are
-parsed from literals and dispatched by name, never ``eval``'d. ``rest`` needs an
-offline HTTP stand-in registered as ``requests.get``.
+``exec_parallel_multiple``, ``rest``; BFCL retired them in April 2025) run the
+model's call and the ground-truth call against a registry of Python functions and
+compare the *results* with the semantics of BFCL's last ``executable_checker.py``:
+``exact_match`` is Python ``==`` (a returned tuple counts as a list);
+``real_time_match`` needs both results to be int/float and within a relative
+difference of :data:`REAL_TIME_TOLERANCE`; ``structural_match`` checks the top
+level only (same type; a dict has the same keys, a list the same length); and
+``rest`` (BFCL's REST checker, whatever the result type) needs a dict with the same
+top-level keys or a list of the same length whose elements have the same keys,
+and a 200 status when the response is an object with ``status_code`` and
+``json()``. Each ground-truth result must match a distinct model call's result,
+whatever function produced it (BFCL compares results only). Deviations: the ground
+truth is executed alongside the model's call rather than read from a stored result,
+and ``real_time_match`` accepts ``|model - truth| <= tolerance * |truth|``, which
+equals BFCL's ``truth * (1 -/+ tolerance)`` interval for positive results (that
+interval is empty for negative ones). Calls are parsed from literals and
+dispatched by name, never ``eval``'d. ``rest`` needs an offline HTTP stand-in
+registered as ``requests.get``.
 
 Multi-turn categories (``multi_turn_base``, ``multi_turn_miss_func``,
-``multi_turn_miss_param``, ``multi_turn_long_context``) run every turn's calls
-against stateful simulated backends (:mod:`.bfcl_backends`, or BFCL's own classes
-via :func:`load_backends`) and, after each turn, require (1) the public state of
-every involved class to equal the state the ground-truth calls produce and (2)
-the ground-truth execution results to be an unordered subset of the model's.
-A turn with ground truth needs at least one call; a turn may not exceed
-:data:`MAX_STEPS_PER_TURN` steps; and a function withheld by ``missed_function``
-may not be called before its turn (stricter than executing it).
-:func:`run_multi_turn` drives a live agent through an item and returns a result
-in BFCL's format. :func:`summarize_v4` reports the BFCL v4-weighted overall
-(non-live 10 / live 10 / irrelevance 10 / multi-turn 30 / agentic 40) over the
-buckets evaluated, with the weight share covered; the agentic bucket (web search,
-memory) is not implemented, so at most :data:`V4_WEIGHT_IMPLEMENTED` (60%) of the
-v4 weight can be covered.
+``multi_turn_miss_param``, ``multi_turn_long_context``) follow BFCL's
+``multi_turn_checker``. They run every turn's calls against stateful simulated
+backends (:mod:`.bfcl_backends`, or BFCL's own classes via :func:`load_backends`
+and :data:`BFCL_BACKEND_SPECS`). A result with a different number of turns from
+the ground truth was force-terminated and fails. A turn with ground truth needs at
+least one call; after it, (1) the public state of every involved class must equal
+the state the ground-truth calls produce and (2) the turn's ground-truth execution
+results must be an unordered subset of the model's results *so far* (all turns up
+to this one, so a result the model already obtained need not be fetched again).
+A turn whose ground truth is empty is executed but not checked. A turn with more
+than :data:`MAX_STEPS_PER_TURN` steps that make calls was force-terminated and
+fails. One deliberate strictness: a function withheld by ``missed_function`` may
+not be called before its turn (BFCL would execute it). Ground-truth calls may use
+positional arguments; model calls may not (BFCL's decoder drops them).
+:func:`run_multi_turn` drives a live agent through an item the way BFCL's inference
+loop does and returns a result in BFCL's format. Official multi-turn question rows
+carry no function docs: pass BFCL's ``multi_turn_func_doc`` directory to
+:func:`load_bfcl` (``func_doc_dir``) to drive an agent; scoring needs no docs.
+
+:func:`summarize_v4` reports the BFCL v4-weighted overall (non-live 10 / live 10 /
+irrelevance 10 / multi-turn 30 / agentic 40) over the buckets evaluated, with the
+weight share covered; the agentic bucket (web search, memory) is not implemented,
+so at most :data:`V4_WEIGHT_IMPLEMENTED` (60%) of the v4 weight can be covered.
+That share is implemented at the mechanism level: official multi-turn items load
+(with BFCL's backend classes registered for scoring) but have not been run
+end-to-end against BFCL's own evaluator here.
 
 Files use the BFCL formats: questions ``{"id", "question", "function"}``,
 answers ``{"id", "ground_truth": [{"func": {"param": [allowed, ...]}}]}`` and
@@ -83,7 +107,18 @@ V4_IMPLEMENTED_BUCKETS = ("non_live", "live", "irrelevance", "multi_turn")
 V4_WEIGHT_IMPLEMENTED = sum(V4_WEIGHTS[b] for b in V4_IMPLEMENTED_BUCKETS) / sum(V4_WEIGHTS.values())  # 0.6
 EXEC_RESULT_TYPES = ("exact_match", "real_time_match", "structural_match")
 REAL_TIME_TOLERANCE = 0.2  # BFCL's allowed relative difference for real_time_match
-MAX_STEPS_PER_TURN = 20  # BFCL forces a turn to end after this many model steps
+MAX_STEPS_PER_TURN = 20  # BFCL's MAXIMUM_STEP_LIMIT: a turn whose call steps exceed it is force-terminated
+# BFCL's user message at a turn that reveals withheld functions (DEFAULT_USER_PROMPT_FOR_ADDITIONAL_FUNCTION_FC)
+ADDITIONAL_FUNCTION_PROMPT = "I have updated some more functions you can choose from. What about now?"
+# BFCL's per-class function-doc files (bfcl_eval/data/multi_turn_func_doc, one JSON doc per line) and backend
+# classes (bfcl_eval/eval_checker/multi_turn_eval/func_source_code) for the multi-turn categories
+MULTI_TURN_FUNC_DOC_FILES = {
+    "GorillaFileSystem": "gorilla_file_system.json", "MathAPI": "math_api.json", "MessageAPI": "message_api.json",
+    "TwitterAPI": "posting_api.json", "TicketAPI": "ticket_api.json", "TradingBot": "trading_bot.json",
+    "TravelAPI": "travel_booking.json", "VehicleControlAPI": "vehicle_control.json",
+}
+BFCL_BACKEND_SPECS = {cls: "bfcl_eval.eval_checker.multi_turn_eval.func_source_code." + f.removesuffix(".json") + ":" + cls
+                      for cls, f in MULTI_TURN_FUNC_DOC_FILES.items()}
 
 
 class BFCLError(ValueError):
@@ -94,6 +129,7 @@ class BFCLError(ValueError):
 class Call:
     name: str
     args: Mapping[str, Any]
+    positional: tuple[Any, ...] = ()  # ground-truth calls only (official multi-turn answers use them)
 
 
 @dataclass(frozen=True)
@@ -146,16 +182,17 @@ def _dotted(node: ast.AST) -> str:
     raise BFCLError("unsupported callee")
 
 
-def _python_calls(text: str) -> list[Call]:
+def _python_calls(text: str, allow_positional: bool = False) -> list[Call]:
     tree = ast.parse(text, mode="eval").body
     nodes = tree.elts if isinstance(tree, (ast.List, ast.Tuple)) else [tree]
     calls = []
     for n in nodes:
         if not isinstance(n, ast.Call):
             raise BFCLError("expected a function call")
-        if n.args:
+        if n.args and not allow_positional:
             raise BFCLError("positional arguments are not allowed")
-        calls.append(Call(_dotted(n.func), {kw.arg: _literal(kw.value) for kw in n.keywords if kw.arg is not None}))
+        calls.append(Call(_dotted(n.func), {kw.arg: _literal(kw.value) for kw in n.keywords if kw.arg is not None},
+                          tuple(_literal(a) for a in n.args)))
     return calls
 
 
@@ -182,8 +219,11 @@ def _json_calls(obj: Any) -> list[Call]:
     return calls
 
 
-def parse_calls(text: str) -> list[Call]:
-    """Parse model output into calls; raises :class:`BFCLError` when it is not a call list."""
+def parse_calls(text: str, *, allow_positional: bool = False) -> list[Call]:
+    """Parse model output into calls; raises :class:`BFCLError` when it is not a call list.
+
+    ``allow_positional`` keeps positional arguments (for ground-truth call strings).
+    """
     t = text.strip()
     t = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", t).strip()
     if not t or t == "[]":
@@ -193,7 +233,7 @@ def parse_calls(text: str) -> list[Call]:
     except (ValueError, TypeError):
         pass
     try:
-        return _python_calls(t)
+        return _python_calls(t, allow_positional)
     except SyntaxError as e:
         raise BFCLError(f"not a function call: {t[:60]!r}") from e
 
@@ -349,23 +389,27 @@ def _jsonl(path: str | Path) -> list[dict]:
     return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def load_bfcl(question_path: str | Path, answer_path: Optional[str | Path] = None) -> list["AnyItem"]:
+def load_bfcl(question_path: str | Path, answer_path: Optional[str | Path] = None, *,
+              func_doc_dir: Optional[str | Path] = None) -> list["AnyItem"]:
     """Load a BFCL question file (and its answer file, absent for irrelevance).
 
     Single-turn AST rows become :class:`BFCLItem`, executable rows :class:`ExecItem`
     and multi-turn rows :class:`MultiTurnItem` (the category comes from the ID).
+    ``func_doc_dir`` (BFCL's ``multi_turn_func_doc`` directory) supplies the function docs
+    that official multi-turn rows lack; only :func:`run_multi_turn` needs them.
     """
     if not Path(question_path).exists():
         raise BFCLError(f"BFCL question file not found: {question_path} (download the BFCL data, Apache-2.0, from "
                         "github.com/ShishirPatil/gorilla; it is not bundled here)")
     answers = {} if answer_path is None else {str(a["id"]): a for a in _jsonl(answer_path)}
+    class_docs = None if func_doc_dir is None else load_multi_turn_func_docs(func_doc_dir)
     items: list[AnyItem] = []
     for q in _jsonl(question_path):
         qid = str(q["id"])
         cat = category_of(qid)
         ans = answers.get(qid, {})
         if cat in MULTI_TURN_CATEGORIES:
-            items.append(_multi_turn_from_rows(qid, cat, q, ans))
+            items.append(_multi_turn_from_rows(qid, cat, q, ans, class_docs))
             continue
         fns = q.get("function", [])
         fns = fns if isinstance(fns, list) else [fns]
@@ -471,7 +515,7 @@ class ExecItem:
         if bad:
             raise BFCLError(f"item {self.id}: unknown execution_result_type {bad}")
         for g in self.ground_truth:
-            if len(parse_calls(g)) != 1:
+            if len(parse_calls(g, allow_positional=True)) != 1:
                 raise BFCLError(f"item {self.id}: each ground truth must be exactly one call, got {g!r}")
 
     def result_type(self, i: int) -> str:
@@ -488,56 +532,63 @@ def _execute(call: Call, functions: Mapping[str, Callable[..., Any]]) -> Any:
     if fn is None:
         return _ExecFailure(f"no executable function {call.name!r}")
     try:
-        return fn(**dict(call.args))
+        return fn(*call.positional, **dict(call.args))
     except Exception as e:  # noqa: BLE001 - a model call that raises is a failed call, never a crash
         return _ExecFailure(f"{type(e).__name__}: {e}")
 
 
-def _exact(a: Any, b: Any) -> bool:
-    if isinstance(a, bool) or isinstance(b, bool):
-        return type(a) is type(b) and a == b
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return float(a) == float(b)
-    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
-        return len(a) == len(b) and all(map(_exact, a, b))
-    if isinstance(a, dict) and isinstance(b, dict):
-        return set(a) == set(b) and all(_exact(a[k], b[k]) for k in a)
-    return a == b
+def _top_list(v: Any) -> Any:
+    return list(v) if isinstance(v, tuple) else v  # BFCL: a returned tuple compares as the list JSON stores
 
 
-def _real_time(a: Any, b: Any, tol: float) -> bool:
-    if isinstance(a, bool) or isinstance(b, bool):
-        return type(a) is type(b) and a == b
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return abs(float(a) - float(b)) <= tol * abs(float(b)) if b else abs(float(a)) <= tol
-    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
-        return len(a) == len(b) and all(_real_time(x, y, tol) for x, y in zip(a, b))
-    if isinstance(a, dict) and isinstance(b, dict):
-        return set(a) == set(b) and all(_real_time(a[k], b[k], tol) for k in a)
-    return a == b
+def _real_number(v: Any) -> bool:
+    return type(v) in (int, float)  # BFCL's real_time_match accepts int and float only (not bool)
 
 
 def _structural(a: Any, b: Any) -> bool:
-    if isinstance(a, dict) and isinstance(b, dict):
-        return set(a) == set(b) and all(_structural(a[k], b[k]) for k in a)
-    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
-        return len(a) == len(b) and all(map(_structural, a, b))
-    if isinstance(a, bool) or isinstance(b, bool):
-        return type(a) is type(b)
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return True
-    return type(a) is type(b)
+    """BFCL's ``patten_matcher``: the same type; dicts with the same keys; lists of the same length (top level only)."""
+    a, b = _top_list(a), _top_list(b)
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return set(a) == set(b)
+    if isinstance(a, list):
+        return len(a) == len(b)
+    return True
+
+
+def _rest(a: Any, b: Any) -> bool:
+    """BFCL's ``executable_checker_rest``: a dict with the same keys, or a list of the same length whose
+    elements have the same keys. A response object needs status 200 and is compared through ``json()``."""
+    if hasattr(a, "status_code") and callable(getattr(a, "json", None)):
+        if a.status_code != 200:
+            return False
+        try:
+            a = a.json()
+        except Exception:  # noqa: BLE001 - an unreadable response body fails the item
+            return False
+    if isinstance(b, dict):
+        return isinstance(a, dict) and set(a) == set(b)
+    if isinstance(b, list):
+        return (isinstance(a, list) and len(a) == len(b)
+                and all(isinstance(x, dict) and isinstance(y, dict) and set(x) == set(y) for x, y in zip(a, b)))
+    return False
 
 
 def exec_results_match(model_value: Any, truth_value: Any, result_type: str, *, tolerance: float = REAL_TIME_TOLERANCE) -> bool:
+    """Compare a model call's result with the ground truth's (see the module docstring for the semantics)."""
     if isinstance(model_value, _ExecFailure):
         return False
     if result_type == "exact_match":
-        return _exact(model_value, truth_value)
+        return _top_list(model_value) == _top_list(truth_value)
     if result_type == "real_time_match":
-        return _real_time(model_value, truth_value, tolerance)
+        if not (_real_number(model_value) and _real_number(truth_value)):
+            return False
+        return abs(model_value - truth_value) <= tolerance * abs(truth_value)
     if result_type == "structural_match":
         return _structural(model_value, truth_value)
+    if result_type == "rest":
+        return _rest(model_value, truth_value)
     raise BFCLError(f"unknown execution_result_type {result_type!r}")
 
 
@@ -558,33 +609,28 @@ def score_exec_item(item: ExecItem, output: Optional[str], *,
         return BFCLResult(item.id, item.category, False, f"{len(calls)} call(s), expected {len(item.ground_truth)}")
     truths = []
     for g in item.ground_truth:
-        (gc,) = parse_calls(g)
+        (gc,) = parse_calls(g, allow_positional=True)
         value = _execute(gc, exec_functions)
         if isinstance(value, _ExecFailure):
             hint = " (the rest category needs an offline HTTP stand-in registered as 'requests.get')" \
                 if gc.name.startswith("requests.") else ""
             raise BFCLError(f"item {item.id}: ground truth {g!r} does not execute: {value.message}{hint}")
-        truths.append((gc.name, value))
-    results = [(c.name, _execute(c, exec_functions)) for c in calls]
-    errors = [v.message for _, v in results if isinstance(v, _ExecFailure)]
+        truths.append(value)
+    results = [_execute(c, exec_functions) for c in calls]
+    errors = [v.message for v in results if isinstance(v, _ExecFailure)]
     if errors:
         return BFCLResult(item.id, item.category, False, f"execution error: {errors[0]}")
+    # BFCL's executable_checker_parallel_no_order: each truth result, in order, takes the first unmatched model
+    # result that matches it (greedy, results only); rest items use BFCL's REST comparison
     used = [False] * len(results)
-
-    def assign(i: int) -> bool:
-        if i == len(truths):
-            return True
-        name, value = truths[i]
-        for j, (mname, mvalue) in enumerate(results):
-            if not used[j] and mname == name and exec_results_match(mvalue, value, item.result_type(i)):
-                used[j] = True
-                if assign(i + 1):
-                    return True
-                used[j] = False
-        return False
-
-    ok = assign(0)
-    return BFCLResult(item.id, item.category, ok, "" if ok else "execution results do not match the ground truth")
+    for i, value in enumerate(truths):
+        rtype = "rest" if item.category == "rest" else item.result_type(i)
+        j = next((j for j, mv in enumerate(results) if not used[j] and exec_results_match(mv, value, rtype)), None)
+        if j is None:
+            return BFCLResult(item.id, item.category, False,
+                              f"no model call's result matches ground truth {item.ground_truth[i]!r} ({rtype})")
+        used[j] = True
+    return BFCLResult(item.id, item.category, True)
 
 
 def load_exec_functions(spec: str) -> dict[str, Callable[..., Any]]:
@@ -626,7 +672,7 @@ class MultiTurnItem:
                 raise BFCLError(f"item {self.id}: missed_function names turn {t}, which does not exist")
         for turn in self.ground_truth:
             for g in turn:
-                if len(parse_calls(g)) != 1:
+                if len(parse_calls(g, allow_positional=True)) != 1:
                     raise BFCLError(f"item {self.id}: each ground truth must be exactly one call, got {g!r}")
 
     @property
@@ -641,15 +687,63 @@ class MultiTurnItem:
 AnyItem = Union[BFCLItem, ExecItem, MultiTurnItem]
 
 
-def _multi_turn_from_rows(qid: str, cat: str, q: Mapping[str, Any], ans: Mapping[str, Any]) -> MultiTurnItem:
+def _multi_turn_from_rows(qid: str, cat: str, q: Mapping[str, Any], ans: Mapping[str, Any],
+                          class_docs: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None) -> MultiTurnItem:
+    """A :class:`MultiTurnItem` from a question and an answer row.
+
+    Official question rows carry no ``"function"`` field (BFCL adds the docs of every involved
+    class from ``multi_turn_func_doc``); ``class_docs`` (class name -> docs, see
+    :func:`load_multi_turn_func_docs`) fills them in. ``missed_function`` may name functions or
+    hold their docs (BFCL's processed form).
+    """
     if "ground_truth" not in ans:
         raise BFCLError(f"no ground truth for {qid}")
-    missed = {int(k): tuple(v) for k, v in (q.get("missed_function") or {}).items()}
+    involved = tuple(q["involved_classes"])
+    if "function" in q:
+        fns = q["function"]
+        fns = list(fns if isinstance(fns, list) else [fns])
+    elif class_docs is not None:
+        absent = [c for c in involved if c not in class_docs]
+        if absent:
+            raise BFCLError(f"item {qid}: no function docs for {absent} (BFCL's multi_turn_func_doc files: "
+                            f"{[MULTI_TURN_FUNC_DOC_FILES.get(c, '?') for c in absent]})")
+        fns = [dict(d) for c in involved for d in class_docs[c]]
+    else:
+        fns = []
+    missed: dict[int, tuple[str, ...]] = {}
+    for k, v in (q.get("missed_function") or {}).items():
+        names = []
+        for f in v:
+            if isinstance(f, Mapping):  # a withheld doc: keep it so the agent gets it at its turn
+                names.append(str(f["name"]))
+                if all(d.get("name") != f["name"] for d in fns):
+                    fns.append(dict(f))
+            else:
+                names.append(str(f))
+        missed[int(k)] = tuple(names)
     turns = tuple(tuple(t) for t in q["question"])
-    fns = q.get("function", [])
-    return MultiTurnItem(qid, cat, turns, dict(q.get("initial_config", {})), tuple(q["involved_classes"]),
-                         tuple(tuple(t) for t in ans["ground_truth"]), missed,
-                         tuple(fns if isinstance(fns, list) else [fns]))
+    return MultiTurnItem(qid, cat, turns, dict(q.get("initial_config", {})), involved,
+                         tuple(tuple(t) for t in ans["ground_truth"]), missed, tuple(fns))
+
+
+def load_multi_turn_func_docs(directory: str | Path) -> dict[str, list[dict]]:
+    """BFCL's per-class function docs from its ``multi_turn_func_doc`` directory (``bfcl_eval/data/``).
+
+    Each file (named in :data:`MULTI_TURN_FUNC_DOC_FILES`) holds one JSON function doc per line;
+    returns class name -> docs for the files present.
+    """
+    d = Path(directory)
+    if not d.is_dir():
+        raise BFCLError(f"BFCL function-doc directory not found: {d} (bfcl_eval/data/multi_turn_func_doc in the BFCL "
+                        "repository or the bfcl-eval package; not bundled here)")
+    out = {cls: _jsonl(d / f) for cls, f in MULTI_TURN_FUNC_DOC_FILES.items() if (d / f).exists()}
+    if not out:
+        raise BFCLError(f"no BFCL function-doc files in {d}; expected some of {sorted(MULTI_TURN_FUNC_DOC_FILES.values())}")
+    for cls, docs in out.items():
+        bad = [i for i, doc in enumerate(docs) if not isinstance(doc, dict) or "name" not in doc]
+        if bad:
+            raise BFCLError(f"{d / MULTI_TURN_FUNC_DOC_FILES[cls]}: line(s) {bad[:5]} are not function docs with a name")
+    return out
 
 
 def load_backends(*specs: str) -> dict[str, type]:
@@ -707,7 +801,7 @@ def _exec_turn_calls(calls: Sequence[Call], instances: Mapping[str, Any], unavai
             out.append(f"Error during execution: function {c.name} {why}")
             continue
         try:
-            out.append(_result_text(getattr(owners[0], method)(**dict(c.args))))
+            out.append(_result_text(getattr(owners[0], method)(*c.positional, **dict(c.args))))
         except Exception as e:  # noqa: BLE001
             out.append(f"Error during execution: {e}")
     return out
@@ -748,13 +842,18 @@ def _decode_multi_turn(output: Any) -> list[list[list[Call]]]:
 
 
 def format_call(call: Call) -> str:
-    """Python call syntax that :func:`parse_calls` reads back exactly."""
-    return f"{call.name}(" + ", ".join(f"{k}={v!r}" for k, v in call.args.items()) + ")"
+    """Python call syntax that :func:`parse_calls` reads back exactly (``allow_positional`` for positional ones)."""
+    return f"{call.name}(" + ", ".join([repr(v) for v in call.positional] + [f"{k}={v!r}" for k, v in call.args.items()]) + ")"
 
 
 def score_multi_turn_item(item: MultiTurnItem, output: Any, *, backends: Optional[Mapping[str, type]] = None,
                           max_steps: int = MAX_STEPS_PER_TURN) -> BFCLResult:
-    """State and response checks after every turn (this module's reading of BFCL's ``multi_turn_checker``)."""
+    """BFCL's ``multi_turn_checker``: state and cumulative response checks after every turn with ground truth.
+
+    A result whose turn count differs from the ground truth's was force-terminated and fails, as
+    does a turn with more than ``max_steps`` steps that make calls (steps without calls, such as
+    messages, are dropped as BFCL's decoder drops them).
+    """
     def fail(reason: str, **kw: Any) -> BFCLResult:
         return BFCLResult(item.id, item.category, False, reason, **kw)
 
@@ -764,11 +863,14 @@ def score_multi_turn_item(item: MultiTurnItem, output: Any, *, backends: Optiona
         decoded = _decode_multi_turn(output)
     except (BFCLError, ValueError, TypeError) as e:
         return fail(f"unparseable: {e}")
+    if len(decoded) != len(item.ground_truth):
+        return fail(f"force-terminated: {len(decoded)} turns in the result, expected {len(item.ground_truth)}")
     model, truth = _instantiate(item, backends), _instantiate(item, backends)
+    all_model_results: list[str] = []  # BFCL's all_turn_model_execution_results
     for t, gt_strings in enumerate(item.ground_truth):
-        steps = decoded[t] if t < len(decoded) else []
+        steps = [s for s in decoded[t] if s]
         if len(steps) > max_steps:
-            return fail(f"turn {t}: force-terminated after {len(steps)} steps (limit {max_steps})")
+            return fail(f"turn {t}: force-terminated after {len(steps)} steps with calls (limit {max_steps})")
         calls = [c for s in steps for c in s]
         if gt_strings and not calls:
             return fail(f"turn {t}: no function call where the ground truth has {len(gt_strings)}")
@@ -776,24 +878,25 @@ def score_multi_turn_item(item: MultiTurnItem, output: Any, *, backends: Optiona
         early = sorted({c.name for c in calls if c.name.rpartition(".")[2] in withheld})
         if early:
             return fail(f"turn {t}: called {early} before the function was available")
-        model_results = _exec_turn_calls(calls, model)
-        gt_calls = [parse_calls(g)[0] for g in gt_strings]
+        all_model_results.extend(_exec_turn_calls(calls, model))
+        gt_calls = [parse_calls(g, allow_positional=True)[0] for g in gt_strings]
         truth_results = _exec_turn_calls(gt_calls, truth)
         broken = [r for r in truth_results if r.startswith("Error during execution")]
         if broken:
             raise BFCLError(f"item {item.id}: ground truth of turn {t} does not execute: {broken[0]}")
+        if not gt_strings:
+            continue  # BFCL: a turn with empty ground truth is executed (state carries over) but not checked
         ms, ts = _public_state(model), _public_state(truth)
         for cls_name in ts:
             diff = sorted(k for k in set(ts[cls_name]) | set(ms[cls_name]) if ms[cls_name].get(k) != ts[cls_name].get(k))
             if diff:
                 return fail(f"turn {t}: state of {cls_name} differs from the ground truth in {diff}")
-        remaining = list(model_results)
+        remaining = list(all_model_results)
         for r in truth_results:
             if r not in remaining:
-                return fail(f"turn {t}: missing the execution result of a ground-truth call ({r[:60]!r})")
+                return fail(f"turn {t}: missing the execution result of a ground-truth call among the model's "
+                            f"results so far ({r[:60]!r})")
             remaining.remove(r)
-    if len(decoded) > len(item.ground_truth):
-        return fail(f"{len(decoded)} turns in the result, expected {len(item.ground_truth)}")
     return BFCLResult(item.id, item.category, True)
 
 
@@ -805,31 +908,50 @@ def run_multi_turn(item: MultiTurnItem, agent: MultiTurnAgent, *, backends: Opti
     """Drive ``agent(messages, functions)`` through an item against live backends; returns a BFCL-format result.
 
     Each step the agent returns calls (a call string, call list, or call objects) or a message,
-    which ends its turn. Calls run on the backends and their results come back as ``tool``
-    messages; a withheld function returns an error instead of running. Function docs listed
-    in ``missed_function`` are given to the agent only from their turn on.
+    which ends its turn (so does output that does not decode). Calls run on the backends and their
+    results come back as ``tool`` messages; a withheld function returns an error instead of
+    running. Function docs listed in ``missed_function`` are given to the agent only from their
+    turn on, and a reveal turn without a user message gets BFCL's
+    :data:`ADDITIONAL_FUNCTION_PROMPT`. As in BFCL's inference loop, the step that makes calls for
+    the ``max_steps + 1``-th time force-terminates the item: the turn is recorded with those steps
+    and no later turn runs, so :func:`score_multi_turn_item` fails the result.
     """
+    if not item.functions:
+        raise BFCLError(f"item {item.id}: no function docs to give the agent; official BFCL multi-turn rows carry "
+                        "none: load the item with load_bfcl(..., func_doc_dir=<bfcl_eval/data/multi_turn_func_doc>)")
     instances = _instantiate(item, backends)
     messages: list[dict[str, Any]] = []
     result: list[list[Any]] = []
     for t, user in enumerate(item.turns):
+        if t in item.missed_function and not user:
+            user = ({"role": "user", "content": ADDITIONAL_FUNCTION_PROMPT},)
         messages.extend(dict(m) for m in user)
         withheld = item.unavailable(t)
         docs = [f for f in item.functions if f.get("name") not in withheld]
         steps: list[Any] = []
-        for _ in range(max_steps):
+        call_steps = 0
+        while True:
             out = agent(list(messages), docs)
-            calls = _decode_step(out) if out is not None else []
+            try:
+                calls = _decode_step(out) if out is not None else []
+            except (BFCLError, ValueError, TypeError):
+                calls = []  # BFCL: a response that does not decode ends the turn
             if not calls:
-                steps.append("" if out is None else str(out))
-                messages.append({"role": "assistant", "content": "" if out is None else str(out)})
+                text = "" if out is None else out if isinstance(out, str) else json.dumps(out, default=str)
+                steps.append(text)
+                messages.append({"role": "assistant", "content": text})
                 break
             strings = [format_call(c) for c in calls]
             steps.append(strings)
             messages.append({"role": "assistant", "tool_calls": strings})
             for c, r in zip(calls, _exec_turn_calls(calls, instances, withheld)):
                 messages.append({"role": "tool", "name": c.name, "content": r})
+            call_steps += 1
+            if call_steps > max_steps:
+                break
         result.append(steps)
+        if call_steps > max_steps:
+            break  # force-terminated: BFCL stops the item here
     return result
 
 

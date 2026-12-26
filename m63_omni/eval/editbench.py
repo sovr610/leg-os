@@ -25,8 +25,9 @@ the official task files and verifier outputs into it:
   "pass_score": 100.0?}``; runs: ``{"task_id", "run_id", "score": 0-100,
   "failure_tags": [...], "meta": {...}}``.
 
-A missing verdict fails its test (never a skip); every report carries the run
-metadata (harness, scaffold, context policy, judge model), because agent scores
+A missing verdict fails its test (never a skip); a verdict must be a JSON boolean
+(a string such as ``"false"`` or ``"fail"`` is rejected, never read as a pass);
+every report carries the run metadata (harness, scaffold, context policy, judge model), because agent scores
 move with them (§7.4).
 
 For the in-house editing-workflow suite, which copies Timeline-Bench's test
@@ -147,6 +148,14 @@ class TBRun:
     verdicts: Mapping[str, bool]
     meta: RunMeta = RunMeta()
 
+    def __post_init__(self) -> None:
+        bad = {k: v for k, v in self.verdicts.items() if not isinstance(v, bool)}
+        if bad:
+            k, v = next(iter(bad.items()))
+            raise EditBenchError(f"task {self.task_id}, run {self.run_id}: verdict for test {k!r} is {v!r}; verdicts "
+                                 f"must be JSON booleans (true/false), so convert the verifier's output first "
+                                 f"({len(bad)} non-boolean verdict(s) in this run)")
+
 
 def _tb_task(d: Mapping[str, Any]) -> TBTask:
     return TBTask(str(d["task_id"]), tuple(TBTest(str(t["test_id"]), t["kind"], t.get("check")) for t in d["tests"]),
@@ -159,7 +168,7 @@ def load_timeline_bench_tasks(path: str | Path) -> list[TBTask]:
 
 def load_timeline_bench_runs(path: str | Path) -> list[TBRun]:
     rows = _jsonl(path, "Timeline-Bench run", _TB_HINT)
-    return [TBRun(str(r["task_id"]), str(r.get("run_id", i)), {str(k): bool(v) for k, v in r["verdicts"].items()},
+    return [TBRun(str(r["task_id"]), str(r.get("run_id", i)), {str(k): v for k, v in r["verdicts"].items()},
                   RunMeta.from_dict(r.get("meta"))) for i, r in enumerate(rows)]
 
 

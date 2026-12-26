@@ -14,9 +14,12 @@ This module provides:
   succeed; τ-bench's estimator), averaged over tasks per domain and then over
   domains. A trial succeeds when its reward is 1 (within 1e-6, as in tau2).
 * **a results loader** for tau2's ``Results`` JSON (``{"info": {"environment_info":
-  {"domain_name"}}, "simulations": [{"task_id", "trial", "termination_reason",
-  "reward_info": {"reward"}}]}``) and for a flat JSONL of ``{"task_id", "trial",
-  "reward", "domain"}`` rows.
+  {"domain_name"}, "agent_info": {"implementation", "llm"}, "user_info":
+  {"implementation", "llm"}}, "simulations": [{"task_id", "trial",
+  "termination_reason", "reward_info": {"reward"}}]}``) and for a flat JSONL of
+  ``{"task_id", "trial", "reward", "domain", "meta"?}`` rows. Each trial keeps who
+  ran it (:class:`Tau2Meta`: agent and user-simulator implementation and LLM), so
+  reports and the parity gate can say when two arms used different user simulators.
 * **a dual-control simulation interface**: a :class:`Tau2Domain` declares agent
   tools (write only the agent database; may read the user's state, as a server
   sees a client), user tools (write only the user's state) and read-only
@@ -28,8 +31,10 @@ This module provides:
 * **offline evaluation** of an episode against a task's
   ``evaluation_criteria`` with tau2's reward bases: ``DB`` (the final agent and
   user state equal the state produced by replaying the gold actions on the
-  initial state), ``ACTION`` (every gold action appears, with its
-  ``compare_args``, by the right requestor), ``COMMUNICATE`` (every info string
+  initial state), ``ACTION`` (every gold action matches some tool call as tau2's
+  ``Action.compare_with_tool_call`` decides: same name, and the call's arguments,
+  restricted to ``compare_args`` or else to the call's own argument names, equal the
+  gold action's; M63 also requires the same requestor), ``COMMUNICATE`` (every info string
   appears in an agent message), ``ENV_ASSERTION`` and ``NL_ASSERTION`` (needs a
   judge callable). The reward is the product of the bases listed in
   ``reward_basis``; an episode that did not end with a stop token scores 0.
@@ -62,7 +67,7 @@ from ..agent.timeline import Clip, Timeline, TimelineError, apply_operations
 from ..common import content_hash
 
 __all__ = [
-    "STOP", "TRANSFER", "OUT_OF_SCOPE", "REWARD_BASES", "TERMINATIONS", "Tau2Error", "Tau2Trial", "pass_hat_k",
+    "STOP", "TRANSFER", "OUT_OF_SCOPE", "REWARD_BASES", "TERMINATIONS", "Tau2Error", "Tau2Meta", "Tau2Trial", "pass_hat_k",
     "pass_k", "summarize", "load_tau2_results", "write_tau2_results", "ToolCall", "Message", "Tau2State", "Tau2Domain",
     "Tau2Env", "Tau2Action", "EnvAssertion", "Tau2Task", "load_tau2_tasks", "task_to_dict", "Episode", "RewardInfo",
     "run_episode", "evaluate_episode", "run_trials", "ScriptedUser", "ScriptedAgent", "FlakyAgent",
@@ -83,12 +88,41 @@ class Tau2Error(ValueError):
 
 # ================================================================ pass^k
 @dataclass(frozen=True)
+class Tau2Meta:
+    """Who ran a trial: tau2's ``info.agent_info`` and ``info.user_info`` (implementation and LLM), §7.4."""
+
+    agent: str = ""
+    agent_llm: str = ""
+    user: str = ""
+    user_llm: str = ""
+
+    @classmethod
+    def from_info(cls, info: Optional[Mapping[str, Any]]) -> "Tau2Meta":
+        info = info or {}
+        a, u = info.get("agent_info") or {}, info.get("user_info") or {}
+        return cls(*(str(x.get(k) or "") for x in (a, u) for k in ("implementation", "llm")))
+
+    def to_info(self) -> dict[str, Any]:
+        return {"agent_info": {"implementation": self.agent, "llm": self.agent_llm},
+                "user_info": {"implementation": self.user, "llm": self.user_llm}}
+
+    @classmethod
+    def from_dict(cls, d: Optional[Mapping[str, Any]]) -> "Tau2Meta":
+        d = d or {}
+        return cls(*(str(d.get(k) or "") for k in ("agent", "agent_llm", "user", "user_llm")))
+
+    def to_dict(self) -> dict[str, str]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class Tau2Trial:
     task_id: str
     trial: int
     reward: float
     domain: str = "default"
     termination_reason: str = ""
+    meta: Tau2Meta = Tau2Meta()
 
     @property
     def success(self) -> bool:
@@ -156,6 +190,7 @@ def summarize(trials: Sequence[Tau2Trial], ks: Sequence[int] = (1, 2, 4)) -> dic
     for t in trials:
         term[t.termination_reason or "unknown"] = term.get(t.termination_reason or "unknown", 0) + 1
     out["termination"] = term
+    out["meta"] = {k: sorted({getattr(t.meta, k) for t in trials}) for k in Tau2Meta.__dataclass_fields__}
     return out
 
 
@@ -169,32 +204,43 @@ def load_tau2_results(path: str | Path, *, domain: Optional[str] = None) -> list
     if p.suffix == ".jsonl":
         rows = [json.loads(line) for line in text.splitlines() if line.strip()]
         return [Tau2Trial(str(r["task_id"]), int(r.get("trial", 0)), float(r["reward"]), str(domain or r.get("domain", "default")),
-                          str(r.get("termination_reason", ""))) for r in rows]
+                          str(r.get("termination_reason", "")), Tau2Meta.from_dict(r.get("meta"))) for r in rows]
     data = json.loads(text)
     if "simulations" not in data:
         raise Tau2Error(f"{p} is not a tau2 results file (no 'simulations')")
-    dom = domain or ((data.get("info") or {}).get("environment_info") or {}).get("domain_name") or "default"
+    info = data.get("info") or {}
+    dom = domain or (info.get("environment_info") or {}).get("domain_name") or "default"
+    meta = Tau2Meta.from_info(info)
     trials = []
     for sim in data["simulations"]:
         reward = (sim.get("reward_info") or {}).get("reward")
         if reward is None:
             raise Tau2Error(f"simulation {sim.get('id', sim.get('task_id'))} has no reward_info.reward; evaluate it first")
         trials.append(Tau2Trial(str(sim["task_id"]), int(sim.get("trial", 0)), float(reward),
-                                str(domain or sim.get("domain", dom)), str(sim.get("termination_reason", ""))))
+                                str(domain or sim.get("domain", dom)), str(sim.get("termination_reason", "")),
+                                Tau2Meta.from_dict(sim["meta"]) if "meta" in sim else meta))  # "meta": M63 extension
     return trials
 
 
 def write_tau2_results(trials: Sequence[Tau2Trial], path: str | Path, *, episodes: Sequence["Episode"] = (),
                        tasks: Sequence["Tau2Task"] = (), info: Optional[Mapping[str, Any]] = None) -> None:
-    """Write trials in tau2's ``Results`` layout (``load_tau2_results`` reads it back)."""
+    """Write trials in tau2's ``Results`` layout (``load_tau2_results`` reads it back).
+
+    A metadata record shared by every trial goes into ``info.agent_info``/``info.user_info``;
+    mixed records go on each simulation as ``"meta"`` (an M63 extension).
+    """
     msgs = {(e.task_id, e.trial): [m.to_dict() for m in e.messages] for e in episodes}
     domains = sorted({t.domain for t in trials})
+    metas = {t.meta for t in trials}
+    shared = metas.pop() if len(metas) == 1 else None
     data = {
-        "info": {"environment_info": {"domain_name": domains[0] if len(domains) == 1 else "mixed"}, **dict(info or {})},
+        "info": {"environment_info": {"domain_name": domains[0] if len(domains) == 1 else "mixed"},
+                 **(shared.to_info() if shared is not None and shared != Tau2Meta() else {}), **dict(info or {})},
         "tasks": [task_to_dict(t) for t in tasks],
         "simulations": [{"id": f"{t.task_id}/{t.trial}", "task_id": t.task_id, "trial": t.trial, "domain": t.domain,
                          "termination_reason": t.termination_reason, "reward_info": {"reward": t.reward},
-                         "messages": msgs.get((t.task_id, t.trial), [])} for t in trials],
+                         "messages": msgs.get((t.task_id, t.trial), []),
+                         **({} if shared is not None else {"meta": t.meta.to_dict()})} for t in trials],
     }
     Path(path).write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
 
@@ -317,10 +363,15 @@ class Tau2Action:
     compare_args: Optional[tuple[str, ...]] = None  # None: compare every argument
 
     def matches(self, call: ToolCall) -> bool:
+        """tau2's ``Action.compare_with_tool_call``: the name matches and the call's arguments, restricted to
+        ``compare_args`` (or, when that is None, to the call's own argument names), equal the gold action's
+        arguments restricted the same way. So an extra argument in the call fails and an omitted gold argument
+        (left to its default) passes. M63 also requires the requestor to match (a dual-control strictness)."""
         if call.name != self.name or call.requestor != self.requestor:
             return False
-        keys = self.arguments.keys() if self.compare_args is None else self.compare_args
-        return all(k in call.arguments and call.arguments[k] == self.arguments.get(k) for k in keys)
+        keys = set(call.arguments) if self.compare_args is None else set(self.compare_args)
+        return ({k: v for k, v in call.arguments.items() if k in keys}
+                == {k: v for k, v in self.arguments.items() if k in keys})
 
 
 @dataclass(frozen=True)

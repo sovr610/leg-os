@@ -37,7 +37,8 @@ the only required evidence unless ``required`` names more:
   results get their own metric, "BFCL multi-turn (mean of categories)", and the
   per-category floor covers every category;
 * τ²-bench: pass^k per task (``k`` in ``tau2_k``, default 1), paired by task,
-  stratified by domain (mean of domain means);
+  stratified by domain (mean of domain means); a note says when the arms' results
+  record different user simulators or agent harnesses, or record none;
 * Timeline-Bench: per-task resolve rate, paired by task;
 * FrontierCutBench: the L1 (deterministic) tier's per-task resolve rate is the
   gated metric; L2/L3 mean-score differences are reported as notes (tracked);
@@ -448,6 +449,7 @@ def run_parity(
 
         kw["tau2_candidate"] = [t for p in tau2_candidate for t in load_tau2_results(p)]
         kw["tau2_control"] = [t for p in tau2_control for t in load_tau2_results(p)]
+        notes += _tau2_meta_notes(kw["tau2_candidate"], kw["tau2_control"])
     if timeline_bench_tasks and timeline_bench_candidate and timeline_bench_control:
         from . import editbench as eb
 
@@ -491,6 +493,20 @@ def _meta_notes(name: str, cand_runs: Sequence[Any], ctrl_runs: Sequence[Any]) -
             out.append(f"{name}: {f} differs between arms ({a} vs {b}); the comparison may not be like for like")
         elif a == [""]:
             out.append(f"{name}: runs do not record {f}")
+    return out
+
+
+def _tau2_meta_notes(cand: Sequence[Any], ctrl: Sequence[Any]) -> list[str]:
+    """τ² scores move with the user simulator and the agent harness (the agent LLM differs between arms by design)."""
+    out = []
+    for f, what in (("user_llm", "user-simulator LLM"), ("user", "user-simulator implementation"),
+                    ("agent", "agent implementation (harness)")):
+        a = sorted({getattr(t.meta, f) for t in cand})
+        b = sorted({getattr(t.meta, f) for t in ctrl})
+        if a != b:
+            out.append(f"τ²-bench: {what} differs between arms ({a} vs {b}); the comparison may not be like for like")
+        elif a == [""]:
+            out.append(f"τ²-bench: results do not record the {what}")
     return out
 
 

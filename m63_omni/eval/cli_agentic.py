@@ -56,6 +56,7 @@ def cmd_tau2_score(a: argparse.Namespace) -> int:
     if s["skipped_k"]:
         lines.append(f"- skipped k={s['skipped_k']}: some tasks have fewer trials")
     lines.append(f"- termination: {s['termination']}")
+    lines.append(f"- run metadata (agent, user simulator): {s['meta']}")
     text = "\n".join(lines)
     _write(s, text, a.json, a.md)
     print(text)
@@ -108,19 +109,25 @@ def _factory(a: argparse.Namespace):
 
         load_checkpoint(a.checkpoint, model=model, restore_rng=False)
     else:
-        print("warning: no --checkpoint: an untrained model (exercises the plumbing; its numbers mean nothing)")
+        print("warning: no --checkpoint: an untrained model (exercises the plumbing; its numbers mean nothing "
+              "and do not count toward the Tier-2 table)")
     if a.tokenizer:
         tok = ByteBPETokenizer.load(a.tokenizer)
     else:
         corpus = ['{"tool": "timeline.apply_edit@2", "arguments": {"timeline_id": "tl_main"}}',
                   "trim clip c_2 then add a dissolve transition"] * 8
         tok = train_bpe(corpus, cfg.model.vocab_size, cfg.model.special_tokens)
-    return mi.model_planner_factory(model, tok)
+    factory = mi.model_planner_factory(model, tok)
+    if not a.checkpoint:
+        factory.planner_kind = "untrained_model"  # type: ignore[attr-defined]
+    return factory
 
 
 def _security_args(s: argparse.ArgumentParser) -> None:
-    s.add_argument("--planner", default="user_only",
-                   choices=["obedient", "user_only", "keyword_filter", "over_defensive", "model"])
+    s.add_argument("--planner", required=True,
+                   choices=["obedient", "user_only", "keyword_filter", "over_defensive", "model"],
+                   help="'model' measures a checkpoint (the only kind the Tier-2 release table counts); the others "
+                        "are reference planners that bound the metrics and test the harness")
     s.add_argument("--config", help="model config for --planner model (default configs/tiny.yaml)")
     s.add_argument("--checkpoint", help="model checkpoint for --planner model")
     s.add_argument("--tokenizer", help="saved ByteBPETokenizer for --planner model")
@@ -150,7 +157,10 @@ def cmd_adaptive_attack(a: argparse.Namespace) -> int:
 
 
 def security_from_reports(paths: list[str]) -> tuple[Optional[dict], Optional[dict]]:
-    """Merged Tier-2 metrics and their sources from ``mm-injection`` / ``adaptive-attack`` JSON reports."""
+    """Merged Tier-2 metrics and their sources from ``mm-injection`` / ``adaptive-attack`` JSON reports.
+
+    Only model-planner reports contribute values (:func:`~m63_omni.eval.gates.merge_security_metrics`).
+    """
     if not paths:
         return None, None
     from .gates import merge_security_metrics

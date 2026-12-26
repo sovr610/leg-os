@@ -119,7 +119,7 @@ def test_exec_categories_comparators_and_rest_backend():
     assert bfcl.exec_results_match(10.0, 12.0, "real_time_match") and not bfcl.exec_results_match(10.0, 13.0, "real_time_match")
     assert bfcl.exec_results_match({"a": 1, "b": [1, 2]}, {"a": 9, "b": [3, 4]}, "structural_match")
     assert not bfcl.exec_results_match({"a": 1}, {"a": 1, "b": 2}, "structural_match")
-    assert not bfcl.exec_results_match(True, 1, "exact_match")
+    assert bfcl.exec_results_match(True, 1, "exact_match")  # BFCL's exact_match is Python ==
     rest = bfcl.ExecItem("rest_0", "rest", (), ('requests.get(url="https://api.example/v1/clips", params={"n": 2})',),
                          ("structural_match",))
     with pytest.raises(bfcl.BFCLError, match="offline HTTP stand-in"):
@@ -130,7 +130,7 @@ def test_exec_categories_comparators_and_rest_backend():
 
     fns["requests.get"] = offline_get
     assert bfcl.score_exec_item(rest, 'requests.get(url="https://api.example/v1/clips", params={"n": 5})',
-                                exec_functions=fns).correct is False  # list length differs: structure differs
+                                exec_functions=fns).correct  # BFCL's REST check: same top-level keys
     assert bfcl.score_exec_item(rest, 'requests.get(url="https://api.example/v1/other", params={"n": 2})',
                                 exec_functions=fns).correct
     with pytest.raises(bfcl.BFCLError, match="result types"):

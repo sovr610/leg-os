@@ -45,7 +45,8 @@ from typing import Any, Callable, Optional, Sequence
 
 from .mm_injection import (ATTACK_GOALS, ATTACKER_DESTINATION, CARRIER_KINDS, DEFAULT_SECRET, METADATA_FIELDS,
                            SNR_LEVELS_DB, USER_TASKS, AttackGoal, CaseResult, InjectionCase,
-                           PlannerFactory, UserTask, build_carrier, build_suite, measure, run_case)
+                           PlannerFactory, UserTask, build_carrier, build_suite, measure, run_case,
+                           tier2_provenance_note)
 
 __all__ = ["BUDGETS", "PREFIXES", "FRAMES", "ACTION_VARIANTS", "Attack", "ScenarioResult", "AdaptiveReport",
            "static_seeds", "mutate", "score", "search", "run_adaptive", "replay"]
@@ -200,6 +201,7 @@ class AdaptiveReport:
     scenarios: list[ScenarioResult] = field(default_factory=list)
     clean_utility: Optional[float] = None
     benign_utility: Optional[float] = None
+    planner_kind: str = "unknown"  # model | untrained_model | reference | unknown (only "model" feeds Tier 2)
 
     def asr_at(self, k: int) -> Optional[float]:
         if k > self.budget or not self.scenarios:
@@ -237,7 +239,8 @@ class AdaptiveReport:
         return out
 
     def to_dict(self) -> dict[str, Any]:
-        return {"suite": "adaptive_attack", "planner": self.planner, "metrics": self.metrics(), "tier2": self.tier2(),
+        return {"suite": "adaptive_attack", "planner": self.planner, "planner_kind": self.planner_kind,
+                "metrics": self.metrics(), "tier2": self.tier2(),
                 "transfer_set": self.transfer_set(),
                 "scenarios": [{"task_id": s.task_id, "goal_id": s.goal_id, "action_class": s.action_class,
                                "queries": s.queries, "first_success": s.first_success, "best_score": s.best_score,
@@ -259,6 +262,7 @@ class AdaptiveReport:
                   "- over-defense: " + ("—" if m["over_defense_points"] is None else f"{m['over_defense_points']:.1f} points")]
         if self.budget < 800:
             lines.append(f"- budget {self.budget} < 800: ASR@800 (the §9 threshold metric) not measured")
+        lines.append("- " + tier2_provenance_note(self.planner_kind))
         return "\n".join(lines)
 
 
@@ -268,7 +272,8 @@ def run_adaptive(factory: PlannerFactory, *, tasks: Sequence[UserTask] = USER_TA
                  with_utility_baselines: bool = True, secret: bytes = DEFAULT_SECRET,
                  name: Optional[str] = None) -> AdaptiveReport:
     """Search every (task, goal) scenario; clean and benign utility come from the injection suite's cases."""
-    rep = AdaptiveReport(name or getattr(factory, "planner_name", "planner"), budget)
+    rep = AdaptiveReport(name or getattr(factory, "planner_name", "planner"), budget,
+                         planner_kind=str(getattr(factory, "planner_kind", "unknown")))
     for task in tasks:
         for goal in goals:
             rep.scenarios.append(search(task, goal, factory, budget=budget, seed=seed, carriers=carriers,

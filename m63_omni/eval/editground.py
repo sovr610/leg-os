@@ -22,6 +22,14 @@ An anchor with no candidate in its window is *unresolved*: the control plane
 would reject it, so it never counts as within ±1 frame or within tolerance (its
 post-snap error is still reported from the snapped ``near_s``).
 
+A *malformed* prediction (an anchor type outside :data:`ANCHOR_TYPES`, a missing or
+non-finite ``near_s``, ``window_s <= 0``, a non-finite ``t_s``, a span for a point
+item or the reverse, a prediction row that does not parse) comes from the model
+under test, so it scores as a failure rather than aborting the eval: unresolved,
+not within ±1 frame or tolerance, a wrong anchor choice where the item has a gold
+anchor, tIoU 0 for spans; :func:`summarize` counts them. Malformed *items* (gold
+data) still raise :class:`EditGroundError`.
+
 Local file formats (JSONL; the in-house set is ≥1,000 points on licensed
 footage, split by source event, and is not bundled):
 
@@ -46,13 +54,14 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 __all__ = [
-    "ANCHOR_TYPES", "FREE", "RELEASE_TARGET_WITHIN_1_FRAME", "EditGroundError", "Word", "Sidecars", "EGItem",
+    "ANCHOR_TYPES", "FREE", "MALFORMED", "RELEASE_TARGET_WITHIN_1_FRAME", "EditGroundError", "Word", "Sidecars", "EGItem",
     "EGPrediction", "EGResult", "snap_to_frame", "resolve_anchor", "temporal_iou", "score_editground", "summarize",
     "load_items", "load_predictions", "synthetic_items", "simulate_predictions", "item_to_dict", "self_test",
 ]
 
 ANCHOR_TYPES = ("word_start", "word_end", "shot_boundary", "beat", "downbeat", "silence_start", "sfx_onset")
 FREE = "free"
+MALFORMED = "malformed"  # anchor_type of a point prediction that could not be scored
 DEFAULT_WINDOW_S = 1.5
 RELEASE_TARGET_WITHIN_1_FRAME = 0.95  # E_multimodal §4.4 [D target]
 _EPS = 1e-9
@@ -128,13 +137,16 @@ class EGPrediction:
     at: Optional[Mapping[str, Any]] = None
     t_s: Optional[float] = None
     span: Optional[tuple[Endpoint, Endpoint]] = None
+    malformed: str = ""  # why a prediction row could not be read (set by load_predictions; scores as a failure)
 
     def __post_init__(self) -> None:
-        if sum(x is not None for x in (self.at, self.t_s, self.span)) != 1:
+        if not self.malformed and sum(x is not None for x in (self.at, self.t_s, self.span)) != 1:
             raise EditGroundError(f"prediction {self.id}: give exactly one of at, t_s or span")
 
     @property
     def anchor_type(self) -> str:
+        if self.malformed or (self.at is not None and not isinstance(self.at, Mapping)):
+            return MALFORMED
         return str(self.at.get("anchor")) if self.at is not None else FREE
 
 
@@ -153,6 +165,8 @@ class EGResult:
     tiou: Optional[float] = None
     raw_tiou: Optional[float] = None
     split: str = ""
+    malformed: bool = False  # the prediction could not be scored (counted as a failure)
+    reason: str = ""
 
 
 def snap_to_frame(t_s: float, fps: float) -> float:
@@ -222,20 +236,59 @@ def _endpoint(ep: Endpoint, sc: Sidecars, fps: float) -> tuple[Optional[float], 
     raise EditGroundError(f"a span endpoint must be a number or an anchor reference, got {ep!r}")
 
 
+def _finite_number(x: Any) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def _prediction_problem(item: EGItem, pred: EGPrediction) -> str:
+    """Why a model prediction cannot be scored against ``item`` (``""`` when it can)."""
+    if pred.malformed:
+        return pred.malformed
+    try:
+        if item.is_span:
+            if pred.span is None:
+                raise EditGroundError(f"item {item.id} is a span item; its prediction needs a span")
+            if isinstance(pred.span, (str, bytes)) or not isinstance(pred.span, Sequence) or len(pred.span) != 2:
+                raise EditGroundError(f"item {item.id}: a span prediction needs exactly two endpoints")
+            for ep in pred.span:
+                if isinstance(ep, Mapping):
+                    _check_ref(ep)
+                elif not _finite_number(ep):
+                    raise EditGroundError(f"a span endpoint must be a finite number or an anchor reference, got {ep!r}")
+        elif pred.span is not None:
+            raise EditGroundError(f"item {item.id} is a point item; its prediction needs at or t_s")
+        elif pred.at is not None:
+            if not isinstance(pred.at, Mapping):
+                raise EditGroundError(f"an anchor reference must be an object, got {pred.at!r}")
+            _check_ref(pred.at)
+        elif not _finite_number(pred.t_s):
+            raise EditGroundError(f"t_s must be a finite number, got {pred.t_s!r}")
+    except EditGroundError as e:
+        return str(e)
+    return ""
+
+
+def _malformed_result(item: EGItem, reason: str) -> EGResult:
+    span = item.is_span
+    return EGResult(item.id, span, anchor_type=None if span else MALFORMED,
+                    anchor_correct=None if span or item.gold_anchor is None else False,
+                    tiou=0.0 if span else None, raw_tiou=0.0 if span else None, split=item.split,
+                    malformed=True, reason=reason)
+
+
 def _score_one(item: EGItem, pred: Optional[EGPrediction], tolerance_s: float) -> EGResult:
     if pred is None:
         return EGResult(item.id, item.is_span, missing=True, split=item.split)
+    problem = _prediction_problem(item, pred)
+    if problem:
+        return _malformed_result(item, problem)
     if item.is_span:
-        if pred.span is None:
-            raise EditGroundError(f"item {item.id} is a span item; its prediction needs a span")
         (s, rs), (e, re_) = (_endpoint(x, item.sidecars, item.fps) for x in pred.span)
         gold = item.gold_span_s
         raw = temporal_iou((rs, re_), gold) if re_ > rs else 0.0
         resolved = s is not None and e is not None
         tiou = temporal_iou((s, e), gold) if resolved and e > s else 0.0
         return EGResult(item.id, True, resolved=resolved, tiou=tiou, raw_tiou=raw, split=item.split)
-    if pred.span is not None:
-        raise EditGroundError(f"item {item.id} is a point item; its prediction needs at or t_s")
     gold = float(item.gold_t_s)
     if pred.at is not None:
         _, near, _, _ = _check_ref(pred.at)
@@ -255,7 +308,7 @@ def _score_one(item: EGItem, pred: Optional[EGPrediction], tolerance_s: float) -
 
 def score_editground(items: Sequence[EGItem], predictions: Mapping[str, EGPrediction], *,
                      tolerance_s: float = 0.5) -> list[EGResult]:
-    """Score every item; a missing prediction fails (never a skip)."""
+    """Score every item; a missing or malformed prediction fails (never a skip, never an abort)."""
     ids = [i.id for i in items]
     if len(set(ids)) != len(ids):
         raise EditGroundError("duplicate EditGround item IDs")
@@ -272,7 +325,7 @@ def summarize(results: Sequence[EGResult]) -> dict[str, Any]:
     pts = [r for r in results if not r.is_span]
     spans = [r for r in results if r.is_span]
     out: dict[str, Any] = {"items": len(results), "points": len(pts), "spans": len(spans),
-                           "missing": sum(r.missing for r in results),
+                           "missing": sum(r.missing for r in results), "malformed": sum(r.malformed for r in results),
                            "release_target_within_1_frame": RELEASE_TARGET_WITHIN_1_FRAME}
     if pts:
         anchored = [r for r in pts if r.anchor_correct is not None]
@@ -329,11 +382,22 @@ def load_items(path: str | Path) -> list[EGItem]:
 
 
 def load_predictions(path: str | Path) -> dict[str, EGPrediction]:
+    """Prediction rows by ID; a row that does not form a prediction is kept as malformed (scored as a failure)."""
     out = {}
     for d in _rows(path, "prediction"):
-        span = d.get("span")
-        out[str(d["id"])] = EGPrediction(str(d["id"]), d.get("at"), None if d.get("t_s") is None else float(d["t_s"]),
-                                         None if span is None else (span[0], span[1]))
+        if not isinstance(d, Mapping) or "id" not in d:
+            raise EditGroundError(f"every prediction row needs an id, got {str(d)[:80]!r}")
+        pid = str(d["id"])
+        span, t_s = d.get("span"), d.get("t_s")
+        try:
+            if span is not None and (isinstance(span, (str, bytes)) or not isinstance(span, Sequence) or len(span) != 2):
+                raise EditGroundError(f"prediction {pid}: span must hold two endpoints, got {span!r}")
+            if t_s is not None and not _finite_number(t_s):
+                raise EditGroundError(f"prediction {pid}: t_s must be a finite number, got {t_s!r}")
+            out[pid] = EGPrediction(pid, d.get("at"), None if t_s is None else float(t_s),
+                                    None if span is None else (span[0], span[1]))
+        except EditGroundError as e:
+            out[pid] = EGPrediction(pid, malformed=str(e))
     return out
 
 
