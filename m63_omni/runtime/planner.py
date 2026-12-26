@@ -54,7 +54,7 @@ from ..agent.schemas import SCHEMA_VERSION, parse_envelope
 from ..common import Trust, canonical_json
 from ..data.tokenizer import TRUST_TOKENS, UNTRUSTED_CLOSE_TOKEN
 from ..model.m63 import M63Omni
-from .compaction import CompactionPolicy, Compactor, HeuristicCompactor, compact_session
+from .compaction import CompactionError, CompactionPolicy, Compactor, HeuristicCompactor, compact_session
 from .session import Session
 from .structured import SchemaDecoder
 
@@ -182,10 +182,17 @@ class ModelPlanner:
     # ----------------------------------------------------------- decoding
     def __call__(self, bundle: ContextBundle) -> dict[str, Any]:
         if bundle.branch_id != self.session.branch_id:
-            self.session.attach_branch(bundle.branch_id)
+            try:
+                self.session.attach_branch(bundle.branch_id)
+            except CompactionError:
+                # a deletion cascaded the branch's compactions and its raw log no longer fits: compact it afresh
+                if not self._maybe_compact():
+                    raise
+        # before think_harder: its re-prefill rebuilds from the log, which needs a fresh compaction when a deletion
+        # cascaded the branch's compactions (and compacting first makes that re-prefill shorter)
+        self._maybe_compact()
         if self.cfg.think_harder_on_repair and bundle.mode == "repair" and self.session.model.cfg.loop.enabled:
             self.session.think_harder()  # cheaper than escalating to the flagship; logged and replayable
-        self._maybe_compact()
         self._ingest_context(bundle)
         if self._maybe_compact():
             self._ingest_context(bundle)  # the current artifacts again, right after the compacted context
@@ -198,10 +205,13 @@ class ModelPlanner:
         if not self.compaction_enabled:
             return False
         s, pol = self.session, self.compaction_policy
+        # the working context was rebuilt from a compaction a deletion has since cascaded: it still holds what the
+        # deleted events contributed, so re-derive it now from what is left
+        stale = s._compaction_id is not None and s.log.is_deleted(s._compaction_id)
         retry = self._compaction_retry
-        if retry is not None and retry[0] == s.branch_id and s.tokens < retry[1]:
+        if not stale and retry is not None and retry[0] == s.branch_id and s.cache is not None and s.tokens < retry[1]:
             return False  # the last attempt could not shrink this context; wait until it has grown
-        ev = compact_session(s, self.tok, compactor=self.compactor, policy=pol)
+        ev = compact_session(s, self.tok, compactor=self.compactor, policy=pol, force=stale)
         if ev is None:
             if s.tokens > pol.trigger_tokens:
                 self._compaction_retry = (s.branch_id, s.tokens + pol.trigger_tokens - pol.target_tokens)

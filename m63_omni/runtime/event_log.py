@@ -16,7 +16,8 @@ Properties enforced here:
 * derived views: a ``context_compaction`` event (``runtime.compaction``) is never
   a source of truth. It cites every event it summarises or keeps; nothing that
   folds the log for state reads it, and deleting any cited event deletes the
-  compaction with it (the tombstone lists it under ``cascaded``).
+  compaction with it (the tombstone lists it under ``cascaded``); a compaction
+  that cites an already deleted event is refused at append time.
 """
 
 from __future__ import annotations
@@ -187,6 +188,12 @@ class EventLog:
             parent_id = branch.head
             parent_chain = self._events[parent_id].chain_hash if parent_id else content_hash([self.tenant_id, self.session_id])
             payload = json.loads(canonical_json(payload))  # detach + normalise
+            # checked under the lock delete() holds: a deletion that lands after a caller validated the compaction
+            # would otherwise leave it carrying the deleted content (delete only cascades over logged compactions)
+            if kind == COMPACTION_KIND:
+                point = payload.get("point")  # a malformed (non-string) point is stored; replay ignores it
+                if (compaction_cited_ids(payload) | ({point} if isinstance(point, str) else set())) & self._deleted:
+                    raise EventLogError("compaction cites a deleted event")
             payload_hash = content_hash(payload)
             seq = len(self._order)
             chain_hash = _chain(parent_chain, kind, branch_id, trust_v, payload_hash)

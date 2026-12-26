@@ -119,6 +119,56 @@ def test_snapshot_compatibility_and_tenancy(model, cfg):
     assert same.memory_hash() == s.memory_hash()
 
 
+def test_positions_ingested_without_memory_writes_never_reach_memory(model, cfg):
+    S = cfg.memory.update_segment_tokens
+    s = Session(model, "t", "s")
+    h0 = s.memory_hash()
+    first = s.ingest(_toks(cfg, S - 2, 0), allow_memory_write=False)
+    s.ingest(_toks(cfg, 3, 1))  # completes the segment; most of its positions may not be written
+    assert s.memory_hash() == h0
+    assert [e.payload["reason"] for e in s.log.replay() if e.kind == "note"][-1] == "write_not_allowed"
+    s.ingest(_toks(cfg, S, 2))  # the next segment holds writable positions only
+    assert s.memory_hash() != h0
+    r = Session(model, "t", "s", event_log=s.log)
+    r.replay()
+    assert r.memory_hash() == s.memory_hash()
+    for child in (s.fork(first.event_id, "a"), r.fork(first.event_id, "b")):  # checkpoint restore, then replay
+        child.ingest(_toks(cfg, 3, 1))
+        assert child.memory_hash() == h0
+
+
+def test_prefix_keys_cover_memory_gating_and_unlogged_memory(model, cfg):
+    S = cfg.memory.update_segment_tokens
+    ids = _toks(cfg, 2 * S, 0)
+    a, b = Session(model, "t", "a"), Session(model, "t", "b")
+    a.ingest(ids[:S + 4], allow_memory_write=True)
+    b.ingest(ids[:S + 4], allow_memory_write=False)
+    for s in (a, b):
+        s.ingest(ids[S + 4:])
+    assert a.memory_hash() != b.memory_hash() and a.tokens == b.tokens
+    assert a.prefix_key() != b.prefix_key()
+    c = Session(model, "t", "c")
+    c.ingest(ids[:S + 4], allow_memory_write=True)
+    c.ingest(ids[S + 4:])
+    assert c.prefix_key() == a.prefix_key()  # the same lineage and memory: the same key
+    r = Session(model, "t", "a", event_log=a.log)
+    r.replay()
+    assert r.prefix_key() == a.prefix_key()
+    on, off = Session(model, "t", "on"), Session(model, "t", "off", memory_enabled=False)
+    for s in (on, off):
+        s.ingest(ids[:S])
+    assert on.prefix_key() != off.prefix_key()
+    # a loaded snapshot changes memory without logging anything: the key still tells the states apart
+    plain, loaded = Session(model, "t", "p"), Session(model, "t", "l")
+    for s in (plain, loaded):
+        s.ingest(ids[:S - 1])
+    loaded.load_memory_snapshot(a.snapshot_memory())
+    for s in (plain, loaded):
+        s.ingest(ids[S - 1:S])
+    assert plain.memory_hash() != loaded.memory_hash()
+    assert plain.prefix_key() != loaded.prefix_key()
+
+
 def test_manager_isolation_and_reclaimer(model, cfg):
     clock = [0.0]
     mgr = SessionManager(model, clock=lambda: clock[0])
