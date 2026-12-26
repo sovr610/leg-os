@@ -1,4 +1,6 @@
-# Residual stream (§4.2): Qwen4-style Gated Residual at an affordable rank. 4 branches with low-rank (128) per-channel
-# read and write gates; Qwen's rank d/8 would cost +32% active parameters at full scale, rank 128-256 about +8-16%.
+# Residual stream (§4.2, Track A §5 arm list): Qwen4-style Gated Residual, 4 branches with low-rank (128) per-channel
+# read and write gates. On proxy_1b3 (d = 1024) rank 128 is d/8, Qwen's own ratio: +16.5% active parameters, the
+# proxy analogue of the +32% full-scale cost Track A calls too expensive at 5B active. residual_gated_r64 is the
+# proxy analogue of the affordable full-scale rank (256 at d = 4096, +8-16%).
 extends: ../proxy_1b3.yaml
 model: {residual: gated, residual_branches: 4, residual_rank: 128}

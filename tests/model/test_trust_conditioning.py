@@ -239,6 +239,36 @@ def test_speculative_decoding_with_trust_matches_plain_greedy(rand_ids):
     assert plain.tolist() == spec.tolist() == full.tolist() and stats.drafted > 0
 
 
+def test_mtp_drafts_use_the_trust_conditioning_of_training(rand_ids):
+    """Speculative output is exact whatever the drafter does, so compare the drafts themselves with training's MTP."""
+    _, model = _pair(mtp={"layers": 2, "draft_tokens": 2})
+    L = 11
+    ids = rand_ids(model.cfg, 1, L + 1)  # the transcript plus the target's chosen next token (generated: USER)
+    t = _mixed_trust(1, L, seed=4)
+    assert (t == UNTRUSTED_ID).any()
+    t_full = torch.cat([t, torch.full((1, 1), USER_ID)], 1)
+    trust = t_full[0].tolist()
+    gen = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        out = model(ids, trust_ids=t_full, compute_mtp=True)
+        H = out.hidden_raw[0, :L]
+        want = torch.log_softmax(out.mtp_logits[0, L - 1].float(), -1)  # depth 1 at the last committed position
+        full_d, full_q = speculative._draft(model, H, ids[0].tolist(), 2, 1.0, gen, trust=trust)
+        cached_d, cached_q, _ = speculative._draft_cached(model, speculative.MTPCache(), H, ids[0].tolist(), 2, 1.0,
+                                                          torch.Generator().manual_seed(0), trust=trust)
+        greedy, _ = speculative._draft(model, H, ids[0].tolist(), 1, 0.0, None, trust=trust)
+        greedy_cached, _, _ = speculative._draft_cached(model, speculative.MTPCache(), H, ids[0].tolist(), 1, 0.0, None,
+                                                        trust=trust)
+        _, plain_q = speculative._draft(model, H, ids[0].tolist(), 1, 1.0, gen)  # the drafter without trust labels
+    # log-probabilities: near-uniform at init, so probabilities would hide the trust effect (~6e-4 in log space here)
+    torch.testing.assert_close(full_q[0].log(), want, atol=2e-5, rtol=0)
+    torch.testing.assert_close(cached_q[0].log(), want, atol=2e-5, rtol=0)
+    torch.testing.assert_close(cached_q[1].log(), full_q[1].log(), atol=2e-5, rtol=0)  # depth 2 (same sampled draft 1)
+    assert full_d == cached_d
+    assert greedy[0] == greedy_cached[0] == int(out.mtp_logits[0, L - 1].argmax())
+    assert (plain_q[0].log() - want).abs().max() > 1e-4  # the labels matter here, so the comparisons above can fail
+
+
 def test_additive_control_starts_as_the_reference_and_learns_offsets(rand_ids):
     ref, model = _pair("additive")
     assert model.trust_embed.weight.shape == (5, 64) and model.trust_embed.weight.abs().sum() == 0

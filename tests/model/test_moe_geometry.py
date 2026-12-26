@@ -212,3 +212,69 @@ def test_dense_ffn_uses_the_swiglu_clamp():
     x = torch.randn(3, 64) * 10
     want = ffn.down(F.silu(ffn.gate(x).clamp(max=0.05)) * ffn.up(x).clamp(-0.05, 0.05))
     torch.testing.assert_close(ffn(x), want)
+
+
+@pytest.mark.parametrize("over", [{"latent_ratio": 4, "latent_norm": "rmsnorm"}, {"latent_ratio": 2}, {},
+                                  {"latent_ratio": 4, "shared_experts": 0}])
+def test_default_dense_width_matches_the_moe_layer_with_latent_moe(over):
+    cfg = tiny(multimodal={"enabled": False}, moe={"first_dense_layers": 1, **over})
+    m, d = build_manifest(cfg), cfg.model.hidden_size
+    moe_ffn = m.layer_active[1] - cfg.moe.routed_experts * d  # layers 0 and 1 share the mixer; minus the router
+    assert abs(m.layer_active[0] - moe_ffn) <= 1.5 * d  # rounding the width to an integer: at most half a column
+    if not over:
+        assert cfg.dense_ffn_hidden() == (cfg.moe.top_k + cfg.moe.shared_experts) * cfg.moe.expert_hidden
+
+
+def test_dense_first_layer_with_latent_moe_on_the_faithful_proxy():
+    cfg = load_config(VARIANTS / "moe_latent_a4.yaml").replace(moe={"first_dense_layers": 1})
+    m, d = build_manifest(cfg), cfg.model.hidden_size
+    router = cfg.moe.routed_experts * d
+    assert m.layer_active[0] == pytest.approx(m.layer_active[1] - router, abs=1.5 * d)  # was 13.25M vs 6.96M
+    assert cfg.dense_ffn_hidden() < (cfg.moe.top_k + cfg.moe.shared_experts) * cfg.moe.expert_hidden
+    explicit = cfg.replace(moe={"dense_ffn_hidden": 3456})
+    assert explicit.dense_ffn_hidden() == 3456  # an explicit width is kept
+
+
+def test_routed_scaling_factor_is_inert_under_the_latent_rmsnorm():
+    """Why moe_latent_a4 sets no routed_scaling_factor: the latent RMSNorm undoes it once eps is negligible."""
+    x = torch.randn(4, 64, generator=torch.Generator().manual_seed(0))
+    outs = {}
+    for norm in ("rmsnorm", "none"):
+        for sf in (1.0, 2.5):
+            cfg = tiny(moe={"latent_ratio": 4, "latent_norm": norm, "routed_scaling_factor": sf, "shared_experts": 0})
+            torch.manual_seed(0)
+            layer = MoELayer(64, cfg.moe)
+            layer.reset_parameters(0.5, 0.5)  # activations far above the norm's eps
+            with torch.no_grad():
+                outs[norm, sf] = layer(x.unsqueeze(0))[0]
+    torch.testing.assert_close(outs["rmsnorm", 2.5], outs["rmsnorm", 1.0], atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(outs["none", 2.5], 2.5 * outs["none", 1.0], atol=1e-5, rtol=1e-4)  # without the norm: linear
+
+
+BASES = ("tiny", "proxy_1b3", "proxy_faithful")
+#: Track B §4.2 / §5 arms: (routed total, routed active, shared total, all-to-all bytes per token) relative to the
+#: base they are applied to. Fine-grained top-4 doubles the dispatch; LatentMoE keeps it.
+GEOMETRY = {"moe_fine_128x192_top4": (1.0, 1.0, 1.0, 2.0), "moe_latent_a4": (1.0, 1.0, 1.0, 1.0),
+            "moe_latent_a2": (1.0, 1.0, 1.0, 1.0), "moe_total_1p5x": (1.5, 1.0, 1.0, 2.0), "moe_total_2x": (2.0, 1.0, 1.0, 1.0)}
+
+
+@pytest.mark.parametrize("base_name", BASES)
+def test_geometry_arms_keep_their_ratios_on_every_base(base_name):
+    from m63_omni.train.tournament import build_candidates
+
+    base = load_config(ROOT / "configs" / f"{base_name}.yaml")
+    bm = build_manifest(base)
+    for c in build_candidates(base, [VARIANTS / f"{n}.yaml" for n in GEOMETRY]):
+        m = build_manifest(c.cfg)
+        total, active, shared, dispatch = GEOMETRY[c.name]
+        assert m.resident["routed_experts"] / bm.resident["routed_experts"] == pytest.approx(total), c.name
+        assert m.active["routed_experts"] / bm.active["routed_experts"] == pytest.approx(active), c.name
+        assert m.resident["shared_experts"] / bm.resident["shared_experts"] == pytest.approx(shared), c.name
+        nodes = c.cfg.moe.routed_experts // c.cfg.moe.experts_per_node
+        assert nodes == base.moe.routed_experts // base.moe.experts_per_node, c.name  # same expert-parallel layout
+        a2a = c.cfg.moe.top_k * (c.cfg.moe_latent_dim() or c.cfg.model.hidden_size)  # top_k x the width dispatched
+        assert a2a / (base.moe.top_k * base.model.hidden_size) == dispatch, c.name
+    by = {c.name: c.cfg for c in build_candidates(base, [VARIANTS / f"{n}.yaml" for n in GEOMETRY])}
+    d = base.model.hidden_size
+    assert by["moe_latent_a4"].moe_latent_dim() == d // 4 and by["moe_latent_a2"].moe_latent_dim() == d // 2
+    assert 2 * d / by["moe_fine_128x192_top4"].moe.expert_hidden == 2 * (2 * d / base.moe.expert_hidden)  # granularity x2

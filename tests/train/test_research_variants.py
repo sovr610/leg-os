@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 VARIANTS = ROOT / "configs" / "tournament"
 ARMS = ("residual_block_attnres", "residual_gated_r128", "residual_mhc4", "gatednorm", "moe_fine_128x192_top4", "moe_latent_a4",
         "moe_latent_a2", "moe_total_1p5x", "moe_total_2x", "first_block_dense", "ngram_l2", "ngram_l2_multibranch",
-        "loop_smelt", "trust_aside_rotate", "trust_additive")
+        "loop_smelt", "trust_aside_rotate", "trust_additive", "loop_smelt_control", "residual_gated_r64")
 
 
 def test_every_arm_loads_on_its_own_base_and_maps_onto_tiny():
@@ -26,6 +26,7 @@ def test_every_arm_loads_on_its_own_base_and_maps_onto_tiny():
     assert by["ngram_l2"].ngram.enabled and by["ngram_l2"].ngram.layer == 2 and by["ngram_l2"].ngram.orders == (2, 3)
     assert by["loop_smelt"].loop_always and by["trust_aside_rotate"].model.trust_conditioning == "aside_rotate"
     assert by["trust_additive"].model.trust_conditioning == "additive" and by["first_block_dense"].moe.first_dense_layers == 1
+    assert not by["loop_smelt_control"].loop.enabled and by["residual_gated_r64"].model.residual_rank == 64
     for n in ARMS:  # each also validates on the base its comment names (extends)
         load_config(VARIANTS / f"{n}.yaml")
 

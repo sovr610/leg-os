@@ -1,12 +1,13 @@
 # Always-on SMELT-style loop (§4.5, Track G G3), the compute-matched alternative to the optional loop: the middle
-# 50% of layers (5-12 of 16) always run twice with looped residual updates scaled by 1/2. Matched on the proxy by
-# halving expert width and doubling experts (32 x 512 instead of 16 x 1024) and halving KV heads. SMELT narrows the
-# hidden size instead; this runner keeps the base shape. On proxy_1b3: total parameters -2.4%, 6ND training FLOPs
-# -0.3%, KV per token -25% (6 attention executions x 1 KV head vs 4 x 2), recurrent state +50%; the extra
-# attention and recurrent-mixer executions put total training compute +6.4%. Memory is off: anchor 8 is inside
-# the loop. Adopt only with a >= 5% compute saving at proxy scale and a funded engine port.
+# 50% of layers (5-12 of 16) always run twice with looped residual updates scaled by 1/2. Compute is matched by
+# halving expert width and doubling experts and halving KV heads (SMELT narrows the hidden size instead; this
+# runner keeps the base shape). Those changes are confounds: the loop's own effect is this arm vs
+# loop_smelt_control (the same moe / attention / memory overrides, no loop). Memory stays on with its anchor
+# outside the loop. Written as ratios of the base (scale:). On proxy_1b3, vs the control: total parameters equal,
+# 6ND training FLOPs +27%, KV per token +50%, recurrent state +50%, total training compute +21%; vs proxy_1b3:
+# total -2.4%, 6ND -0.1%, KV -25%, total compute +6.5%. Adopt only if it beats the control and matches proxy_1b3
+# with a >= 5% compute saving at proxy scale, and with a funded engine port.
 extends: ../proxy_1b3.yaml
-memory: {enabled: false}
+memory: {anchors: [16]}
 loop: {enabled: true, mode: always, first_layer: 5, last_layer: 12, max_passes: 2, residual_scale: 0.5}
-moe: {routed_experts: 32, expert_hidden: 512}
-attention: {kv_heads: 1}
+scale: {moe: {routed_experts: 2, expert_hidden: 0.5, experts_per_node: 2}, attention: {kv_heads: 0.5}}

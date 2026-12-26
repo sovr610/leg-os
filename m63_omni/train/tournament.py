@@ -10,7 +10,12 @@ Variant files (``configs/tournament/*.yaml``) are small overrides of the proxy
 config. The runner applies each variant's overrides to a chosen *base* (the
 1.3B proxy on real hardware, ``configs/tiny.yaml`` for a CPU smoke run), and
 re-fits memory anchors so they always sit on attention layers of the variant's
-hybrid pattern.
+hybrid pattern. A variant's ``scale:`` section is applied to that base too, so
+shape changes written as ratios (``moe.routed_experts: 2``) keep their meaning on
+every base. Absolute values do not: when a variant changes backbone or active
+parameters, KV bytes or recurrent state by a clearly different amount on the run
+base than on the base it ``extends`` (:func:`candidate_calibration`), the report
+notes it, because the same overrides are then a different experiment.
 
 The runner trains on text batches with the multimodal front end disabled, so a
 variant that only changes ``multimodal`` settings (timestamp mode, AV window)
@@ -46,11 +51,12 @@ from typing import Any, Callable, Optional, Sequence
 import numpy as np
 import torch
 
-from ..config import GATED_GQA, M63Config, _deep_merge, _read, from_dict
+from ..config import GATED_GQA, ConfigError, M63Config, _read, from_dict, load_config, merge_overrides
 from ..eval.efficiency import measure
 from ..eval.harness import bootstrap_ci
 from ..model.m63 import M63Omni
 from ..model.manifest import build_manifest
+from ..runtime.capacity import gdn_state_bytes, kv_bytes_per_token
 from .trainer import Trainer, as_batch, synthetic_batch
 
 BatchFn = Callable[[M63Config, int, int, int, int], Any]  # (cfg, cursor, batch, seq_len, seed) -> batch
@@ -61,6 +67,8 @@ class Candidate:
     name: str
     cfg: M63Config
     overrides: dict
+    extends: Optional[str] = None  # the base the variant file was written for (its resolved ``extends``)
+    base: Optional[M63Config] = None  # the base it was applied to (build_candidates)
 
 
 @dataclass
@@ -153,7 +161,7 @@ class TournamentReport:
             lines += [f"- {r.name}: " + ", ".join(f"{p} pass(es) {v:.4f}" for p, v in sorted(r.loop_eval.items()))
                       for r in looped]
         if self.notes:
-            lines += ["", "Not exercised by this run:"]
+            lines += ["", "Not exercised as intended by this run:"]
             lines += [f"- {name}: {'; '.join(n)}" for name, n in sorted(self.notes.items())]
         lines += ["", "Small-scale results select candidates for the pilot; they are not capability claims."]
         return "\n".join(lines)
@@ -191,12 +199,73 @@ def fit_loop(cfg_dict: dict) -> dict:
     return cfg_dict
 
 
+#: A variant's effect on the footprint (relative change vs its base) may differ by this much, in absolute terms
+#: and relative to the intended effect, between the run base and the base the variant was written for before the
+#: report notes that the same overrides are a different experiment there (:func:`candidate_calibration`).
+CALIBRATION_ABS_TOLERANCE = 0.05
+CALIBRATION_REL_TOLERANCE = 0.5
+
+
+def _footprint(cfg: M63Config, manifest=None) -> dict[str, float]:
+    """Backbone parameters (embedding / head and encoders excluded: vocabulary and front-end shares differ by base),
+    active parameters per token, KV bytes per token and recurrent state."""
+    man = manifest if manifest is not None else build_manifest(cfg)
+    return {"backbone parameters": float(man.total - man.resident["embedding"] - man.resident["multimodal"]),
+            "active parameters per token": man.per_token_active(cfg, include_head=False),
+            "KV bytes per token": kv_bytes_per_token(cfg), "recurrent state bytes": gdn_state_bytes(cfg)}
+
+
+def _change(new: float, old: float) -> float:
+    return new / old - 1.0 if old else (0.0 if new == old else math.inf)
+
+
+def candidate_calibration(c: Candidate, cache: Optional[dict] = None, manifest=None) -> list[str]:
+    """Where candidate ``c`` (a variant applied to the run base) changes the footprint differently from the same
+    variant on the base it ``extends``: one note, or none when the bases are the same config, the variant is
+    expressed as ratios that carry over (``scale:``), or every change agrees within the tolerances.
+
+    Example: ``residual_gated_r128`` (rank 128, written for d = 1024) on the tiny base (d = 64) adds 454% active
+    parameters instead of 16.5%.
+    """
+    if c.base is None:
+        return []
+    cache = {} if cache is None else cache
+    where = Path(c.extends).name if c.extends else "the reference config"
+    try:
+        intended_base = load_config(c.extends) if c.extends else from_dict({})
+        intended = from_dict(merge_overrides(intended_base.to_dict(), c.overrides, where=f"{c.name}: scale"))
+    except ConfigError as e:
+        return [f"does not validate on {where}, the base it was written for ({e})"]
+    if intended_base.fingerprint() == c.base.fingerprint():
+        return []
+
+    def fp(cfg: M63Config, man=None) -> dict[str, float]:
+        key = cfg.fingerprint()
+        if key not in cache:
+            cache[key] = _footprint(cfg, man)
+        return cache[key]
+
+    want_b, want_v, got_b, got_v = fp(intended_base), fp(intended), fp(c.base), fp(c.cfg, manifest)
+    diff = []
+    for k in want_b:
+        dw, dg = _change(want_v[k], want_b[k]), _change(got_v[k], got_b[k])
+        gap = abs(dg - dw) if math.isfinite(dw) and math.isfinite(dg) else (0.0 if dw == dg else math.inf)
+        if gap > CALIBRATION_ABS_TOLERANCE and gap > CALIBRATION_REL_TOLERANCE * abs(dw):
+            diff.append(f"{k} {100 * dg:+.1f}% here vs {100 * dw:+.1f}% there")
+    if not diff:
+        return []
+    return [f"written for {where}, where its effect differs: " + "; ".join(diff) + ". Its absolute values make a "
+            "different experiment on this base; rank it on its own base (--base)"]
+
+
 def build_candidates(base: M63Config, variants: Sequence[str | Path]) -> list[Candidate]:
     out = []
     for v in variants:
-        ov = variant_overrides(v)
-        merged = fit_loop(fit_anchors(_deep_merge(base.to_dict(), ov)))
-        out.append(Candidate(Path(v).stem, from_dict(merged), ov))
+        ov = _read(Path(v))
+        parent = ov.pop("extends", None)
+        merged = fit_loop(fit_anchors(merge_overrides(base.to_dict(), ov, where=f"{Path(v).name}: scale")))
+        out.append(Candidate(Path(v).stem, from_dict(merged), ov,
+                             extends=str((Path(v).parent / parent).resolve()) if parent else None, base=base))
     return out
 
 
@@ -206,11 +275,20 @@ TEXT_INERT_SECTIONS = frozenset({"multimodal"})
 PACKED_INERT_MEMORY = frozenset({"decay_target", "max_eta", "max_theta", "max_alpha", "grad_clip", "update_segment_tokens"})
 
 
+def _touched(overrides: dict) -> dict[str, set]:
+    """Section -> keys a variant changes, explicitly or through its ``scale:`` section."""
+    out: dict[str, set] = {}
+    for sec, keys in [(k, v) for k, v in overrides.items() if k != "scale"] + list((overrides.get("scale") or {}).items()):
+        out.setdefault(sec, set()).update(keys if isinstance(keys, dict) else ())
+    return out
+
+
 def _unexercised(overrides: dict, segmented_memory: bool) -> list[str]:
-    out = [f"{sec} overrides (needs media data)" for sec in sorted(TEXT_INERT_SECTIONS & set(overrides))]
-    mem = overrides.get("memory") or {}
-    if not segmented_memory and isinstance(mem, dict) and PACKED_INERT_MEMORY & set(mem):
-        out.append(f"memory.{', memory.'.join(sorted(PACKED_INERT_MEMORY & set(mem)))} (needs --segmented-memory)")
+    touched = _touched(overrides)
+    out = [f"{sec} overrides (needs media data)" for sec in sorted(TEXT_INERT_SECTIONS & set(touched))]
+    mem = touched.get("memory", set())
+    if not segmented_memory and PACKED_INERT_MEMORY & mem:
+        out.append(f"memory.{', memory.'.join(sorted(PACKED_INERT_MEMORY & mem))} (needs --segmented-memory)")
     return out
 
 
@@ -276,9 +354,9 @@ def run_tournament(
     notes: dict[str, list[str]] = {}
     runnable = []
     for c in candidates:
-        if c.overrides and set(c.overrides) <= TEXT_INERT_SECTIONS:
-            skipped[c.name] = ("only changes " + ", ".join(sorted(c.overrides)) + "; this runner trains text with the "
-                               "front end disabled, so it would tie its base. Score it on media data.")
+        if c.overrides and set(_touched(c.overrides)) <= TEXT_INERT_SECTIONS:
+            skipped[c.name] = ("only changes " + ", ".join(sorted(_touched(c.overrides))) + "; this runner trains text "
+                               "with the front end disabled, so it would tie its base. Score it on media data.")
             continue
         unexercised = _unexercised(c.overrides, segmented_memory)
         if unexercised:
@@ -291,6 +369,11 @@ def run_tournament(
     if len(vocab) != 1:
         raise ValueError("candidates must share a vocabulary (matched tokenizer)")
     manifests = {c.name: build_manifest(c.cfg) for c in candidates}
+    footprints: dict = {}
+    for c in candidates:  # variants written for another base whose absolute values change the experiment here
+        calibration = candidate_calibration(c, footprints, manifests[c.name])
+        if calibration:
+            notes[c.name] = notes.get(c.name, []) + calibration
 
     def train_active(c: Candidate) -> float:  # expected active parameters per position, extra loop passes included
         return manifests[c.name].active_excl_head + (c.cfg.expected_train_passes() - 1) * manifests[c.name].loop_extra_active(c.cfg)

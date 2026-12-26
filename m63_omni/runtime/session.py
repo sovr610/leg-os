@@ -603,6 +603,7 @@ class Session:
             "kv": 0 if self.cache is None else self.cache.kv_bytes(),
             "recurrent": 0 if self.cache is None else self.cache.recurrent_bytes(),
             "memory": mem,
+            "ngram": 0 if self.cache is None else self.cache.ngram_bytes(),  # token + conv history (n-gram embedding)
         }
 
 

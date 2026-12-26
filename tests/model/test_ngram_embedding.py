@@ -189,3 +189,17 @@ def test_speculative_decoding_rolls_back_the_ngram_state(rand_ids):
         spec, cache, stats = speculative.generate(model, prompt, 7, draft_tokens=2)
     assert plain.tolist() == spec.tolist() and stats.drafted > 0
     assert cache.ngram.ids[0].tolist() == (prompt[0].tolist() + plain.tolist())[-2:]
+
+
+def test_session_state_bytes_report_the_ngram_state(rand_ids):
+    cfg, model = _model()
+    s = Session(model, "t", "s")
+    s.ingest(rand_ids(cfg, 1, 12)[0].tolist())
+    sb = s.state_bytes()
+    assert set(sb) == {"kv", "recurrent", "memory", "ngram"}
+    assert sb["ngram"] == s.cache.ngram_bytes() > 0  # token history + dilated conv history, raw token IDs included
+    s.delete()
+    assert s.state_bytes()["ngram"] == 0
+    off = Session(_model(ngram={"enabled": False})[1], "t", "s2")
+    off.ingest([5, 6, 7])
+    assert off.state_bytes()["ngram"] == 0 and off.state_bytes()["kv"] > 0

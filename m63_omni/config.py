@@ -113,9 +113,13 @@ class MoEConfig:
     # hidden_size / latent_ratio behind shared down/up projections; the router and shared experts stay at hidden_size.
     # 0 = off. A ratio (not a width) so a tournament variant keeps its compression on every base shape.
     latent_ratio: int = 0
-    latent_norm: str = "none"  # "rmsnorm": Kimi K3's Stable LatentMoE norm on the latent aggregate before the up-projection
+    # "rmsnorm": Kimi K3's Stable LatentMoE norm on the latent aggregate before the up-projection. The norm is
+    # scale-invariant, so routed_scaling_factor then only acts while eps dominates the aggregate (e.g. at init).
+    latent_norm: str = "none"
     first_dense_layers: int = 0  # the first N layers use a dense SwiGLU FFN instead of MoE (Kimi Linear / K3, Ling)
-    dense_ffn_hidden: int = 0  # dense FFN width; 0 = (top_k + shared_experts) * expert_hidden (matched active parameters)
+    # Dense FFN width; 0 = matched to an MoE layer's active FFN parameters (router excluded): (top_k + shared_experts)
+    # * expert_hidden, or with LatentMoE the latent routed experts + full-width shared experts + latent projections.
+    dense_ffn_hidden: int = 0
 
 
 @dataclass(frozen=True)
@@ -336,9 +340,22 @@ class M63Config:
         return self.model.hidden_size // self.moe.latent_ratio if self.moe.latent_ratio else 0
 
     def dense_ffn_hidden(self) -> int:
-        """Width of the dense FFN in the first ``moe.first_dense_layers`` layers."""
+        """Width of the dense FFN in the first ``moe.first_dense_layers`` layers.
+
+        Default (``moe.dense_ffn_hidden: 0``): the SwiGLU width ``3 d H`` whose parameters equal an MoE layer's
+        active FFN parameters (router excluded): ``top_k`` routed experts at their input width (the latent with
+        LatentMoE), the full-width shared experts and the latent down/up projections (+ norm), rounded to the
+        nearest integer. Without LatentMoE that is exactly ``(top_k + shared_experts) * expert_hidden``.
+        """
         moe = self.moe
-        return moe.dense_ffn_hidden or (moe.top_k + moe.shared_experts) * moe.expert_hidden
+        if moe.dense_ffn_hidden:
+            return moe.dense_ffn_hidden
+        d, h, latent = self.model.hidden_size, moe.expert_hidden, self.moe_latent_dim()
+        if not latent:
+            return (moe.top_k + moe.shared_experts) * h
+        active = (3 * moe.top_k * latent * h + 3 * moe.shared_experts * d * h + 2 * d * latent
+                  + (latent if moe.latent_norm == "rmsnorm" else 0))
+        return max(1, round(active / (3 * d)))
 
     def memory_anchor_indices(self) -> list[int]:
         """0-indexed layer indices that host a neural-memory anchor."""
@@ -420,7 +437,8 @@ def from_dict(data: Mapping[str, Any]) -> M63Config:
 def load_config(path: str | Path) -> M63Config:
     """Load a YAML/JSON config as a strict override of the reference defaults.
 
-    A top-level ``extends: other.yaml`` key (relative to the file) is applied first.
+    A top-level ``extends: other.yaml`` key (relative to the file) is applied first. A top-level ``scale:``
+    section multiplies values of that parent (:func:`apply_scale`) before the file's explicit keys are merged.
     """
     path = Path(path)
     data = _read(path)
@@ -428,7 +446,58 @@ def load_config(path: str | Path) -> M63Config:
     parent = data.pop("extends", None)
     if parent is not None:
         base = load_config(path.parent / parent).to_dict()
+    if "scale" in data:
+        return from_dict(merge_overrides(base or from_dict({}).to_dict(), data, where=f"{path.name}: scale"))
     return from_dict(_deep_merge(base, data))
+
+
+def apply_scale(base: dict, scale: Any, where: str = "scale") -> dict:
+    """Multiply numeric keys of the config dict ``base`` by ``scale`` (``{section: {key: factor}}``).
+
+    A config file's ``scale:`` section makes values relative to the config it extends (or to the reference
+    defaults), so a tournament variant keeps its intended ratios on whatever base it is applied to: e.g.
+    ``scale: {moe: {routed_experts: 2, expert_hidden: 0.5}}`` doubles the experts and halves their width.
+    Integer keys must stay integers (``33 x 0.5`` is an error, never rounded).
+    """
+    if not isinstance(scale, Mapping):
+        raise ConfigError(f"{where}: expected a mapping of sections to {{key: factor}}")
+    out = {k: dict(v) if isinstance(v, dict) else v for k, v in base.items()}
+    for sec, keys in scale.items():
+        if not isinstance(out.get(sec), dict) or not isinstance(keys, Mapping):
+            raise ConfigError(f"{where}.{sec}: not a config section with {{key: factor}} entries")
+        for key, f in keys.items():
+            if key not in out[sec]:
+                raise ConfigError(f"{where}.{sec}.{key}: unknown key")
+            v = out[sec][key]
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise ConfigError(f"{where}.{sec}.{key}: only numeric keys can be scaled")
+            if isinstance(f, bool) or not isinstance(f, (int, float)) or not 0 < f < float("inf"):
+                raise ConfigError(f"{where}.{sec}.{key}: the factor must be a positive number, got {f!r}")
+            new = v * f
+            if isinstance(v, int):
+                if abs(new - round(new)) > 1e-9 * max(1.0, abs(new)):
+                    raise ConfigError(f"{where}.{sec}.{key}: {v} x {f} = {new:g} is not an integer")
+                new = int(round(new))
+            out[sec][key] = new
+    return out
+
+
+def merge_overrides(base: dict, data: Mapping[str, Any], where: str = "scale") -> dict:
+    """Apply a config file's body (``extends`` already removed) to the config dict ``base``.
+
+    Its ``scale:`` section multiplies ``base``'s values first (:func:`apply_scale`), then the explicit keys are
+    merged on top. A key may be scaled or set explicitly, not both.
+    """
+    body = dict(data)
+    scale = body.pop("scale", None)
+    if scale is None:
+        return _deep_merge(base, body)
+    if isinstance(scale, Mapping):
+        both = sorted(f"{sec}.{k}" for sec, keys in scale.items() if isinstance(keys, Mapping)
+                      for k in keys if isinstance(body.get(sec), Mapping) and k in body[sec])
+        if both:
+            raise ConfigError(f"{where}: {', '.join(both)} both scaled and set explicitly; use one")
+    return _deep_merge(apply_scale(base, scale, where), body)
 
 
 def _read(path: Path) -> dict[str, Any]:
