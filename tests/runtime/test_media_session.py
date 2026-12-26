@@ -95,6 +95,25 @@ def test_delete_releases_media_but_not_other_sessions_copy(mm_model):
     assert b.verify_deleted() and not store.contains("t", image_hash)
 
 
+def test_forget_releases_the_media_no_surviving_event_uses(mm_model):
+    from m63_omni.data.tokenizer import train_bpe
+
+    tok = train_bpe(["trim clip c_17 then add a dissolve transition"] * 4, mm_model.cfg.model.vocab_size,
+                    mm_model.cfg.model.special_tokens)
+    s = Session(mm_model, "t", "s")
+    gone = s.ingest_media(_parts(mm_model))
+    s.ingest([9, 10, 11])
+    kept = s.ingest_media(_parts(mm_model)[1:2])  # the same image bytes, in an event that stays
+    image = kept.payload["multimodal"][0]["blob"]
+    assert image in gone.payload["asset_refs"]
+    s.forget([gone.event_id], "user request", tokenizer=tok)
+    assert s.log.verify_deleted(gone.event_id) and s.store.contains("t", image)
+    assert all(not s.store.contains("t", h) for h in gone.payload["asset_refs"] if h != image)
+    r = Session(mm_model, "t", "s", event_log=s.log, artifact_store=s.store)
+    r.replay()  # the compaction re-reads the surviving image from the store
+    torch.testing.assert_close(r.next_logits(), s.next_logits(), atol=1e-5, rtol=1e-5)
+
+
 def test_media_blobs_are_tenant_scoped(mm_model):
     s = Session(mm_model, "t", "s")
     ev = s.ingest_media(_parts(mm_model)[1:2])

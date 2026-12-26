@@ -73,3 +73,18 @@ def test_receipts_carry_trust():
     log = _log()
     ev = log.append_receipt({"status": "ok", "trust": "untrusted"})
     assert ev.trust == "untrusted" and json.loads(json.dumps(ev.to_dict()))["kind"] == "receipt"
+
+
+def test_a_compaction_citing_a_deleted_event_is_refused():
+    log = _log()
+    a = log.append_ingest(segment_hash="sha256:a", asset_refs=[], trust=Trust.USER)
+    b = log.append_ingest(segment_hash="sha256:b", asset_refs=[], trust=Trust.USER)
+    log.delete([a.event_id], "forget")
+    n = len(log)
+    # checked under the log's own lock, so a deletion cannot land between a caller's validity check and the append
+    with pytest.raises(EventLogError, match="deleted"):
+        log.append("context_compaction", {"covers": {"event_ids": [a.event_id]}, "point": b.event_id})
+    with pytest.raises(EventLogError, match="deleted"):
+        log.append("context_compaction", {"pinned": [b.event_id], "point": a.event_id})
+    assert len(log) == n
+    log.append("context_compaction", {"covers": {"event_ids": [b.event_id]}, "point": b.event_id})

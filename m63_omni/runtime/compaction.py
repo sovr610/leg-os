@@ -41,7 +41,9 @@ The result is recorded as a ``context_compaction`` event, a **derived view**:
   the compaction point; :func:`compaction_status` re-checks all of it;
 * nothing that folds the log for state (control-plane artifacts, taint,
   receipts) reads it, and deleting any cited event deletes the compaction with it
-  (``EventLog.delete`` cascades), after which replay falls back to the raw log;
+  (``EventLog.delete`` cascades), after which replay falls back to the raw log, or
+  asks for a re-compaction when the raw log no longer fits the model context
+  (``Session.forget`` deletes and re-compacts in one step);
 * it is branch-local: it sits on the branch where it was made, so a fork sees it
   only if the fork point comes after it;
 * trust only goes down: each summary item's label is the lowest label of the
@@ -1025,6 +1027,29 @@ def active_compaction(log: EventLog, lineage: Sequence[Event], *, tokenizer_vers
     return -1
 
 
+def rebuilt_positions(log: EventLog, lineage: Sequence[Event], *, tokenizer_version: Optional[str] = None,
+                      vocab: Optional[tuple[int, int]] = None) -> int:
+    """Positions the working context holds once rebuilt from ``lineage`` (root to head, deleted events excluded), as
+    the runtime session rebuilds it: the active compaction's recipe plus every context event after it, or every
+    context event when no compaction is valid."""
+    comp = -1
+    if any(e.kind == COMPACTION_KIND for e in lineage):
+        comp = active_compaction(log, lineage, tokenizer_version=tokenizer_version, vocab=vocab)
+    n = 0
+    if comp >= 0:
+        p = lineage[comp].payload
+        segments = p.get("segments") or []
+        for entry in p.get("context") or []:
+            if "segment" in entry:
+                n += len(segments[entry["segment"]].get("tokens") or [])
+            elif "span" in entry:
+                a, b = entry["span"]
+                n += len(list(log.get(entry["event"]).payload.get("tokens") or [])[a:b])
+            else:
+                n += context_positions(log.get(entry["event"]))
+    return n + sum(context_positions(e) for e in lineage[comp + 1:] if is_context_event(e))
+
+
 # ============================================================ session driver
 @dataclass(frozen=True)
 class CompactionBuild:
@@ -1103,11 +1128,18 @@ def compact_session(session, tokenizer, *, compactor: Optional[Compactor] = None
 
     See :func:`build_compaction` for the tiers and the summary budget. Nothing is logged when compaction would
     not shrink the context. Returns the ``context_compaction`` event, or ``None``.
+
+    A session without a working context (reclaimed, resumed, or reset because a deletion cascaded its compactions
+    and the raw log no longer fits) is measured by the size it will have once rebuilt (:func:`rebuilt_positions`),
+    so it is compacted before that rebuild overflows the model context.
     """
     policy = policy or CompactionPolicy.from_config(session.model.cfg)
     decode = _decoder(tokenizer)
     compactor = compactor or HeuristicCompactor(decode)
     before = session.tokens
+    if session.cache is None:
+        before = rebuilt_positions(session.log, list(session.log.replay(session.branch_id, tenant_id=session.tenant_id)),
+                                   tokenizer_version=session.tokenizer_version, vocab=session._vocab)
     if not force and before <= policy.trigger_tokens:
         return None
     session.commit_assistant()
@@ -1181,5 +1213,5 @@ __all__ = [
     "active_compaction", "compact_session", "export_compaction_pairs", "least_trusted", "rendered_trust",
     "constraint_sentences", "artifact_heads", "open_issues", "is_context_event", "pin_class", "is_reasoning",
     "MUST_CARRY", "CompactionBuild", "build_compaction", "compactor_entries", "runtime_summary", "user_constraints",
-    "must_carry_tokens", "rendered_items", "compaction_point", "role_openers",
+    "must_carry_tokens", "rendered_items", "compaction_point", "role_openers", "rebuilt_positions",
 ]

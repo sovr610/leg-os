@@ -20,14 +20,21 @@ Governance rules implemented here:
   the nearest checkpoint on the branch lineage and replays the remaining events
   from the log — it never invents a partial state;
 * delete removes all three forms (plus this session's media blobs) and is verifiable;
+  :meth:`Session.forget` deletes some events, drops every state form that saw
+  them and re-compacts the branch at once, so the session stays usable;
 * a model or tokenizer upgrade invalidates memory snapshots;
 * a ``context_compaction`` event (:mod:`runtime.compaction`) is a derived view:
   when the latest one on the lineage is still valid, the working context is
   rebuilt from its recipe (pinned events, summary tokens, recent events) plus
   everything after it; when it is invalid (a cited event was deleted, the
-  tokenizer changed) replay falls back to the raw events. A compaction resets
-  neural memory (the summary replaces it), and checkpoints are only restored
-  under the compaction they were taken with.
+  tokenizer changed) replay falls back to the raw events, or, when those no
+  longer fit the model context, raises :class:`CompactionError` until the branch
+  is compacted afresh. A compaction resets neural memory (the summary replaces
+  it; recipe positions short of a whole memory segment are dropped, never
+  written), and checkpoints are only restored under the compaction they were
+  taken with;
+* a memory segment is written only if every position in it was ingested with
+  ``allow_memory_write`` (and none of it is untrusted).
 
 The session can share its :class:`EventLog` with the agent control plane, so
 plans, receipts, ingests, and model output form one authoritative history; see
@@ -51,8 +58,16 @@ from ..model.interleave import AVPart, ImagePart, Part, TextPart, build_sequence
 from ..model.m63 import M63Omni
 from ..model.memory import MemoryState
 from ..model.trust import trust_ids_from_labels
-from .compaction import CompactionError, active_compaction, compaction_point, compaction_status
-from .event_log import COMPACTION_KIND, MAIN_BRANCH, Event, EventLog, TenantIsolationError
+from .compaction import (
+    CompactionError,
+    active_compaction,
+    compact_session,
+    compaction_point,
+    compaction_status,
+    context_positions,
+    is_context_event,
+)
+from .event_log import COMPACTION_KIND, MAIN_BRANCH, Event, EventLog, EventLogError, TenantIsolationError
 from .prefix_cache import PrefixKey, trust_digest
 
 
@@ -73,6 +88,7 @@ class Checkpoint:
     buffer_trust: list[str]
     last_logits: Optional[torch.Tensor]
     compaction: Optional[str] = None  # the context_compaction event this state was rebuilt from (None: raw replay)
+    buffer_write: list[bool] = field(default_factory=list)  # per buffered position: may it be written to memory
 
 
 @dataclass
@@ -85,6 +101,15 @@ class _MemoryUpdate:
 
 def _clone_mem(mem: Optional[dict[int, MemoryState]]) -> Optional[dict[int, MemoryState]]:
     return None if mem is None else {i: s.clone() for i, s in mem.items()}
+
+
+def _memory_digest(mem: Optional[dict[int, MemoryState]]) -> Optional[str]:
+    """Digest of every memory tensor the model reads or updates: fast weights, their momentum, the segment summary
+    (:meth:`Session.memory_hash` covers the fast weights only)."""
+    if mem is None:
+        return None
+    return content_hash([[i] + [content_hash(t.detach().float().cpu().contiguous().numpy().tobytes())
+                                for t in (s.W1, s.W2, s.S1, s.S2, s.summary)] for i, s in sorted(mem.items())])
 
 
 def tensor_to_bytes(t: torch.Tensor) -> bytes:
@@ -155,6 +180,7 @@ class Session:
         self.memory = self._fresh_memory() if self.memory_enabled else None
         self._buffer: dict[int, list[torch.Tensor]] = {i: [] for i in self.model.anchor_indices}
         self._buffer_trust: list[str] = []
+        self._buffer_write: list[bool] = []  # allow_memory_write of each buffered position (gates whole segments)
         self._last_logits: Optional[torch.Tensor] = None
         self._pending_assistant: list[int] = []
         self._compaction_id: Optional[str] = None
@@ -211,17 +237,20 @@ class Session:
         for i in self.model.anchor_indices:
             self._buffer[i].append(out.anchor_hidden[i][0])
         self._buffer_trust.extend(trust)
+        self._buffer_write.extend([allow_memory_write] * len(trust))
         S = self.model.cfg.memory.update_segment_tokens
         while len(self._buffer_trust) >= S:
-            seg_trust = self._buffer_trust[:S]
-            self._buffer_trust = self._buffer_trust[S:]
+            seg_trust, seg_write = self._buffer_trust[:S], self._buffer_write[:S]
+            self._buffer_trust, self._buffer_write = self._buffer_trust[S:], self._buffer_write[S:]
             segs = {}
             for i in self.model.anchor_indices:
                 h = torch.cat(self._buffer[i], dim=0)
                 segs[i], rest = h[:S], h[S:]
                 self._buffer[i] = [rest] if rest.shape[0] else []
             untrusted = any(not Trust(t).may_write_persistent_memory for t in seg_trust)
-            if not allow_memory_write or untrusted:
+            # a segment is written only if every position in it may be (positions buffered by an earlier call
+            # carry that call's allow_memory_write, not the one that completes the segment)
+            if not all(seg_write) or untrusted:
                 reason = "untrusted_content_quarantined" if untrusted else "write_not_allowed"
                 updates.append(_MemoryUpdate(list(segs), False, reason))
                 continue
@@ -411,6 +440,7 @@ class Session:
             list(self._buffer_trust),
             None if self._last_logits is None else self._last_logits.clone(),
             self._compaction_id,
+            list(self._buffer_write),
         )
 
     def _restore(self, cp: Checkpoint) -> None:
@@ -418,6 +448,7 @@ class Session:
         self.memory = _clone_mem(cp.memory)
         self._buffer = {i: [t.clone() for t in v] for i, v in cp.buffer.items()}
         self._buffer_trust = list(cp.buffer_trust)
+        self._buffer_write = list(cp.buffer_write)
         self._last_logits = None if cp.last_logits is None else cp.last_logits.clone()
         self._pending_assistant = []
         self._compaction_id = cp.compaction
@@ -452,16 +483,26 @@ class Session:
         The whole replay runs at the pass count of the last ``loop_passes`` note in
         the lineage (else the session default); checkpoints taken at another count
         are skipped.
+
+        Raises :class:`CompactionError` (state left empty) when no compaction is valid and the raw lineage is
+        longer than the model context, e.g. after a deletion cascaded every compaction: the branch must be
+        compacted afresh (:func:`runtime.compaction.compact_session`, or delete through :meth:`forget`).
         """
         lineage = list(self.log.replay(branch_id, tenant_id=self.tenant_id))
         notes = [e.payload["loop_passes"] for e in lineage if e.kind == "note" and "loop_passes" in e.payload]
         self.loop_passes = notes[-1] if notes else self._base_passes
-        comp = -1
-        if any(e.kind == COMPACTION_KIND for e in lineage):
-            comp = active_compaction(self.log, lineage, tokenizer_version=self.tokenizer_version, vocab=self._vocab)
+        comp = self._active_compaction(lineage)
         active = lineage[comp].event_id if comp >= 0 else None
         start = 0
         self._reset_state()
+        if comp < 0:
+            raw = sum(context_positions(e) for e in lineage if is_context_event(e))
+            limit = max(self.model.cfg.model.context_targets)
+            if raw > limit:
+                raise CompactionError(
+                    f"re-compaction required after deletion: branch {branch_id} has no valid compaction and its raw "
+                    f"log ({raw} positions) exceeds the model context ({limit}); compact it (compact_session) or "
+                    "delete through Session.forget")
         restored = False
         if use_checkpoints:
             # never restore state that saw deleted content. State under a compaction was rebuilt from its recipe
@@ -484,6 +525,12 @@ class Session:
     @property
     def _vocab(self) -> tuple[int, int]:
         return self.model.cfg.model.vocab_size, self.model.cfg.model.special_tokens
+
+    def _active_compaction(self, lineage: list[Event]) -> int:
+        """Index in ``lineage`` of the compaction the working context is rebuilt from, or -1 (raw replay)."""
+        if not any(e.kind == COMPACTION_KIND for e in lineage):
+            return -1
+        return active_compaction(self.log, lineage, tokenizer_version=self.tokenizer_version, vocab=self._vocab)
 
     def _first_deleted_index(self, branch_id: str, lineage: list[Event], *, start: int = 0) -> int:
         """Index in ``lineage`` (deleted events excluded) of the first event after a deleted one; ``len`` if none.
@@ -522,15 +569,23 @@ class Session:
                     self._forward(toks, memory=self._frozen())
             else:
                 self._apply(src, memory_write=False)
+        # recipe positions short of a whole segment must not be written by the next ingest's segment
+        self._buffer = {i: [] for i in self.model.anchor_indices}
+        self._buffer_trust, self._buffer_write = [], []
         self._compaction_id = ev.event_id
 
     def compact(self, payload: dict) -> Event:
         """Log a ``context_compaction`` (a derived view of this branch) and rebuild the working context from it.
 
         Use :func:`runtime.compaction.compact_session` to build the payload. The payload is checked with
-        :func:`runtime.compaction.compaction_status` before anything is logged.
+        :func:`runtime.compaction.compaction_status` before anything is logged, and the event log refuses it if a
+        cited event is deleted in the meantime.
         """
-        self._alive()
+        if self.deleted:
+            raise SessionDeletedError(f"session {self.session_id} was deleted")
+        # no _alive(): the working context is rebuilt from the new compaction below, so the current one (possibly
+        # reclaimed, possibly a raw log too long for the context after a deletion) is never rebuilt first
+        self.last_active = self.clock()
         self.commit_assistant()
         lineage = list(self.log.replay(self.branch_id, tenant_id=self.tenant_id))
         if not lineage or payload.get("point") != compaction_point(lineage):
@@ -542,7 +597,10 @@ class Session:
                                    tokenizer_version=self.tokenizer_version, vocab=self._vocab)
         if status != "ok":
             raise CompactionError(f"invalid compaction: {status}")
-        ev = self.log.append(COMPACTION_KIND, payload, branch_id=self.branch_id, trust=trust)
+        try:
+            ev = self.log.append(COMPACTION_KIND, payload, branch_id=self.branch_id, trust=trust)
+        except EventLogError as exc:  # e.g. a cited event was deleted after the check above
+            raise CompactionError(f"invalid compaction: {exc}") from exc
         self._rebuild(self.branch_id, use_checkpoints=True)
         self._checkpoint()
         return ev
@@ -572,20 +630,40 @@ class Session:
         part's trust); ``trust_digest`` covers the per-event trust labels the model was given as ``trust_ids``.
         With ``model.trust_conditioning`` the same tokens under other trust labels give different state, so the
         two must never share a cache entry; the key also carries the loop pass count.
+
+        A valid ``context_compaction`` replaces the working context with its recipe, so the active one (the one
+        :meth:`_rebuild` honours; an ignored invalid compaction changes nothing) enters both hashes at its place in
+        the lineage: its payload hash (summary, segment tokens and trust, context recipe) in the prefix hash and its
+        summary segments' trust labels in ``trust_digest``. Neural memory is part of the state too: each ingest's
+        ``allow_memory_write``, ``memory_enabled`` and a digest of the memory state itself are hashed (the digest
+        covers what :meth:`load_memory_snapshot` changes without logging anything). Raises ``ValueError`` when the
+        working context was not rebuilt from the branch's current compaction view (e.g. a deletion cascaded it):
+        no key describes that state.
         """
         if self._pending_assistant:
             raise ValueError("prefix keys are taken at committed events: call commit_assistant() first")
+        lineage = list(self.log.replay(self.branch_id, tenant_id=self.tenant_id))
+        comp = self._active_compaction(lineage)
+        if (lineage[comp].event_id if comp >= 0 else None) != self._compaction_id:
+            raise ValueError("the working context was not rebuilt from this branch's current compaction view "
+                             "(a deletion cascaded it, or another writer compacted): rebuild it first "
+                             "(attach_branch / replay), or delete through forget()")
         content, labels = [], []
-        for e in self.log.replay(self.branch_id, tenant_id=self.tenant_id):
+        for i, e in enumerate(lineage):
             if e.kind == "ingest":
                 parts = [s.get("trust") for s in e.payload.get("multimodal", [])]
-                content.append(["ingest", e.payload.get("segment_hash"), e.payload.get("tokens"), parts])
+                content.append(["ingest", e.payload.get("segment_hash"), e.payload.get("tokens"), parts,
+                                bool(e.payload.get("allow_memory_write", True))])
                 labels.append([e.trust, parts])
             elif e.kind == "note" and e.payload.get("role") == "assistant":
                 content.append(["assistant", e.payload.get("tokens")])
                 labels.append("model_output")
             elif e.kind == "note" and (e.payload.get("memory_reset") or "loop_passes" in e.payload):
                 content.append(["note", {k: e.payload.get(k) for k in ("memory_reset", "loop_passes")}])
+            elif i == comp:
+                content.append(["compaction", e.payload_hash])
+                labels.append(["compaction", [s.get("trust") for s in e.payload.get("segments") or []]])
+        content.append(["memory", self.memory_enabled, _memory_digest(self.memory)])
         return PrefixKey(self.tenant_id, self.model_version, self.tokenizer_version, trust_policy, content_hash(content),
                          self.tokens, self.loop_passes, trust_digest(labels))
 
@@ -677,10 +755,44 @@ class Session:
         self.memory = None
         self._buffer = {i: [] for i in self.model.anchor_indices}
         self._buffer_trust = []
+        self._buffer_write = []
         self._last_logits = None
         for e in lineage:
             self.checkpoints.pop(e.event_id, None)
         self.deleted = True
+        return tomb
+
+    def forget(self, event_ids: Sequence[str], reason: str, *, tokenizer, compactor=None, policy=None) -> Event:
+        """Verified deletion of some events that keeps the session usable ("forget this tool result").
+
+        :meth:`EventLog.delete` purges the events and every compaction citing them, which in a long session is all
+        of them (each covers everything before its point), so the raw lineage left behind may no longer fit the
+        model context. ``forget`` therefore drops every state form that saw the deleted events (the working context,
+        neural memory, and the checkpoints after them on any branch), releases this session's media blobs that no
+        surviving ingest uses, and immediately logs a fresh compaction at the head
+        (:func:`runtime.compaction.compact_session`, forced), built from the surviving events only; the working
+        context is rebuilt from it. ``compactor`` and ``policy`` default as in ``compact_session``. Returns the
+        deletion tombstone.
+        """
+        if self.deleted:
+            raise SessionDeletedError(f"session {self.session_id} was deleted")
+        self.commit_assistant()
+        ids = list(event_ids)
+        blobs = {h for e in (self.log.get(i, tenant_id=self.tenant_id) for i in ids) if e.kind == "ingest"
+                 for s in e.payload.get("multimodal", []) for h in _spec_blobs(s)}
+        tomb = self.log.delete(ids, reason, tenant_id=self.tenant_id)
+        used = {h for e in self.log.events(tenant_id=self.tenant_id) if e.kind == "ingest"
+                for s in e.payload.get("multimodal", []) for h in _spec_blobs(s)}
+        for h in blobs - used:
+            self._released[h] = self.store.release(self.tenant_id, h, self.session_id)
+        self._reset_state()
+        saw = set(tomb.payload["deleted_events"]) | set(tomb.payload.get("cascaded", []))
+        for e in self.log.events(include_deleted=True, tenant_id=self.tenant_id):  # parents come before children
+            if e.parent_id in saw:
+                saw.add(e.event_id)
+        for eid in saw & set(self.checkpoints):
+            del self.checkpoints[eid]
+        compact_session(self, tokenizer, compactor=compactor, policy=policy, force=True)
         return tomb
 
     def verify_deleted(self) -> bool:
