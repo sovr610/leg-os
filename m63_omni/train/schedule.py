@@ -97,6 +97,19 @@ def lr_at(positions: float, total_positions: float, cfg: TrainingConfig, *, peak
     return start + (end - start) * decay_progress_shape(frac, cfg.decay_shape)
 
 
+def decay_begins(total_positions: float, cfg: TrainingConfig, *, decay_start: Optional[float] = None) -> float:
+    """First position at which :func:`lr_at` follows the decay rather than the warmup or the plateau.
+
+    A step's learning rate is set at its start, so a step taken there trains at the rate the decay starts from: a
+    k-step decay trains at progress 0, 1/k, ..., (k-1)/k and reaches the floor only after its last step.
+    """
+    if cfg.schedule == "cosine":
+        return cfg.warmup_positions
+    if decay_start is not None:
+        return decay_start
+    return max(cfg.warmup_positions, total_positions * (1.0 - cfg.decay_fraction))
+
+
 def batch_tokens(positions: float, cfg: TrainingConfig) -> int:
     """Global batch size in positions, rounded down to a multiple of ``seq_len``."""
     start, end = cfg.batch_ramp_start_tokens, cfg.global_batch_tokens

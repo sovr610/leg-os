@@ -26,7 +26,7 @@ import torch
 from ..eval.bpb import BPBItem, fit_item
 from ..model.m63 import IGNORE_INDEX
 from .objectives import compute_loss
-from .trainer import Batch, build_optimizer
+from .trainer import Batch, build_optimizer, clip_gradients, clip_groups
 
 
 def sft_batch(items: Sequence[BPBItem], max_len: int) -> Batch:
@@ -55,6 +55,7 @@ def make_sft_readout(items: Sequence[BPBItem], *, steps: int = 20, batch_size: i
         cfg = m.cfg
         L = max_len or max(cfg.model.context_targets)
         opt = build_optimizer(m, cfg)
+        groups = clip_groups(m)  # QSA indexers under their own norm, as in Trainer.train_step
         step_lr = lr if lr is not None else lr_scale * cfg.training.peak_lr
         for g in opt.param_groups:
             g["lr"] = step_lr * g.get("lr_mult", 1.0)
@@ -71,7 +72,7 @@ def make_sft_readout(items: Sequence[BPBItem], *, steps: int = 20, batch_size: i
             loss = compute_loss(cfg, out).total
             opt.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(m.parameters(), cfg.training.clip_grad_norm)
+            clip_gradients(groups, cfg.training.clip_grad_norm)
             opt.step()
             m.update_router_biases(out.router_stats)
         return m.eval()

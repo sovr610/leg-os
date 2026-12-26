@@ -3,9 +3,12 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from m63_omni.cli import main
 from m63_omni.config import tiny
-from m63_omni.train.tournament import _only_decode_time, _unexercised, build_candidates, run_tournament
+from m63_omni.train import tournament as tmod
+from m63_omni.train.tournament import Candidate, _only_decode_time, _unexercised, build_candidates, run_tournament
 
 VARIANTS = Path(__file__).resolve().parents[2] / "configs" / "tournament"
 
@@ -28,6 +31,22 @@ def test_decode_only_variants_are_skipped_with_a_reason():
     assert {r.name for r in rep.results} == {"ratio_3to1"}
     assert set(rep.skipped) == {"reasoning_128", "compaction_heuristic"}
     assert "decode-time" in rep.skipped["reasoning_128"] and "runtime.reasoning_budget_tokens" in rep.skipped["reasoning_128"]
+
+
+def test_a_reference_the_runner_cannot_rank_is_rejected_before_training(monkeypatch):
+    """The reference sets the FLOPs budget and the non-inferiority floors, so it must be a ranked candidate: a skipped
+    (decode-only, multimodal-only) or unknown reference is a ValueError saying why, raised before any training."""
+
+    class NoTraining:
+        def __init__(self, *a, **k):
+            raise AssertionError("trained before the reference was checked")
+
+    monkeypatch.setattr(tmod, "Trainer", NoTraining)
+    cands = _cands("ratio_3to1", "reasoning_128") + [Candidate("media_only", tiny(), {"multimodal": {"timestamp_mode": "text"}})]
+    for ref, why in (("reasoning_128", "skipped: only changes decode-time settings"),
+                     ("media_only", "skipped: only changes multimodal"), ("nope", "not among the candidates")):
+        with pytest.raises(ValueError, match=f"reference {ref!r} is not a ranked candidate .{why}"):
+            run_tournament(cands, steps=1, batch=2, eval_batches=1, budget="flops", reference=ref)
 
 
 def test_mixed_variants_run_with_a_note():

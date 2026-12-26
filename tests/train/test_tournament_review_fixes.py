@@ -16,7 +16,7 @@ from m63_omni.model.m63 import M63Omni
 from m63_omni.train import muon, trainer as trainer_mod
 from m63_omni.train import tournament as tmod
 from m63_omni.train.schedule import lr_at
-from m63_omni.train.tournament import _unexercised, build_candidates, run_tournament, write_report
+from m63_omni.train.tournament import Candidate, _unexercised, build_candidates, run_tournament, write_report
 from m63_omni.train.trainer import Trainer, build_optimizer, synthetic_batch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -115,14 +115,16 @@ def test_batch_arms_at_few_steps_keep_a_stable_phase_and_matched_checkpoint_wind
     # 0.9 of 4 steps would leave no stable phase: the cooldown is capped so one stable step remains
     sq = by["schedule_minus_sqrt"]
     assert sq.schedule["stable_steps"] == 1 and sq.schedule["cooldown_steps"] == 3
-    assert by["batch_16m_lr3e4"].schedule["stable_steps"] == 1 and by["batch_16m_lr3e4"].schedule["cooldown_steps"] == 1
-    for name in ("schedule_minus_sqrt", "batch_16m_lr3e4"):
-        s = by[name].schedule
-        assert s["end_of_decay"] and s["final_lr"] == pytest.approx(0.1 * s["peak_lr"])
+    s = sq.schedule
+    assert s["end_of_decay"] and s["final_lr"] == pytest.approx(0.1 * s["peak_lr"])
+    # the 2x arm's 2 steps cannot hold a stable step and a cooldown of >= 2 steps (a 1-step cooldown trains at the peak)
+    s = by["batch_16m_lr3e4"].schedule
+    assert s["stable_steps"] == 2 and s["cooldown_steps"] == 0 and not s["end_of_decay"]
+    assert any("cooldown_fraction (2 steps cannot hold" in n for n in rep.notes["batch_16m_lr3e4"])
     # the 4x arm trains a single step at this budget: no cooldown is possible, and the report says so
     m32 = by["optimizer_muon_32m"]
     assert m32.steps == 1 and m32.batch_rows == 8 and m32.schedule["cooldown_steps"] == 0
-    assert not m32.schedule["end_of_decay"] and rep.not_end_of_decay == ["optimizer_muon_32m"]
+    assert not m32.schedule["end_of_decay"] and rep.not_end_of_decay == ["batch_16m_lr3e4", "optimizer_muon_32m"]
     assert any("no stable phase" in n for n in rep.notes["optimizer_muon_32m"])
     # a window the base can hold does not abort the run: the short arm evaluates what it has, with a note
     assert m32.checkpoint_steps == [1] and any("checkpoint window: 1 of 2" in n for n in rep.notes["optimizer_muon_32m"])
@@ -153,24 +155,64 @@ def test_batch_arms_at_few_steps_keep_a_stable_phase_and_matched_checkpoint_wind
 def test_unmatched_budget_and_a_cooldown_inside_the_warmup_are_reported(monkeypatch):
     calls = _record_score_suite(monkeypatch)
     suite = BPBSuite(synthetic_progression_items(tiny(), 2), name="prog")
-    base = tiny(training={"warmup_positions": 1024})
-    # steps x batch = 6 rows is not a multiple of the 2x arm's 4 rows
-    rep = run_tournament(_cands("ratio_3to1", "batch_16m_lr3e4", base=base), steps=3, cooldown_fraction=0.5,
+    base = tiny(training={"warmup_positions": 2048})
+    # steps x batch = 14 rows is not a multiple of the 2x arm's 4 rows (it trains 4 steps, each cooldown >= 2 steps)
+    rep = run_tournament(_cands("ratio_3to1", "batch_16m_lr3e4", base=base), steps=7, cooldown_fraction=0.5,
                          bpb_suite=suite, **FAST)
     assert calls and not any(calls)  # packed mode scores packed
     by = {r.name: r for r in rep.results}
     b16 = by["batch_16m_lr3e4"]
-    assert b16.steps == 2 and b16.positions == 2 * 4 * 32 and by["ratio_3to1"].positions == 3 * 2 * 32
-    assert rep.budget_mismatch == {"batch_16m_lr3e4": pytest.approx(1 / 3)}
-    assert any("position budget not matched" in g and "batch_16m_lr3e4 +33%" in g for g in rep.protocol_gaps)
+    assert b16.steps == 4 and b16.positions == 4 * 4 * 32 and by["ratio_3to1"].positions == 7 * 2 * 32
+    assert rep.budget_mismatch == {"batch_16m_lr3e4": pytest.approx(1 / 7)}
+    assert any("position budget not matched" in g and "batch_16m_lr3e4 +14%" in g for g in rep.protocol_gaps)
     assert any("use steps divisible by 2" in n for n in rep.notes["batch_16m_lr3e4"])
-    assert rep.to_dict()["budget_mismatch"] == {"batch_16m_lr3e4": pytest.approx(1 / 3)}
-    # the base's cooldown starts after 1 step (64 positions), at 65/1024 of the peak (below the 10% floor): held, not
-    # raised, so its readout is not at the end of a decay; the 2x arm's starts at 129/1024 and does reach the floor
+    assert rep.to_dict()["budget_mismatch"] == {"batch_16m_lr3e4": pytest.approx(1 / 7)}
+    # the base's cooldown starts after 3 steps (192 positions), at 193/2048 of the peak (below the 10% floor): held,
+    # not raised, so its readout is not at the end of a decay; the 2x arm's starts at 257/2048 and does reach the floor
     r = by["ratio_3to1"].schedule
-    assert r["stable_steps"] == 1 and r["final_lr"] == pytest.approx(r["peak_lr"] * 65 / 1024)
+    assert r["stable_steps"] == 3 and r["final_lr"] == pytest.approx(r["peak_lr"] * 193 / 2048)
     assert not r["end_of_decay"] and rep.not_end_of_decay == ["ratio_3to1"]
-    assert b16.schedule["end_of_decay"]
+    assert b16.schedule["stable_steps"] == 2 and b16.schedule["end_of_decay"]
+
+
+def test_end_of_decay_needs_two_steps_trained_in_the_decay(monkeypatch):
+    """A k-step decay trains at progress 0, 1/k, ..., (k-1)/k (the LR is set before each step), so a 1-step cooldown,
+    or a decay_fraction window holding one step, trains entirely at the peak: not an end-of-decay readout."""
+    lrs: list = []
+    real = trainer_mod.Trainer.train_step
+
+    def spy(self):
+        out = real(self)
+        lrs.append(out["lr"])
+        return out
+
+    monkeypatch.setattr(trainer_mod.Trainer, "train_step", spy)
+    base = tiny(multimodal={"enabled": False}, training={"warmup_positions": 1})
+    peak = base.training.peak_lr
+
+    def run(cand, steps, cooldown_fraction=0.0):
+        lrs.clear()
+        rep = run_tournament([cand], steps=steps, cooldown_fraction=cooldown_fraction, **FAST)
+        return rep, rep.results[0].schedule
+
+    # 4 steps at 0.2 used to give a 1-step cooldown at the peak; a cooldown now has >= 2 steps, the last below the peak
+    rep, s = run(Candidate("a", base, {}), 4, 0.2)
+    assert (s["stable_steps"], s["cooldown_steps"], s["decay_steps"]) == (2, 2, 2)
+    assert lrs[-2] == pytest.approx(peak) and lrs[-1] < peak and s["end_of_decay"] and not rep.not_end_of_decay
+    # 2 steps cannot hold a stable step and a 2-step cooldown
+    rep, s = run(Candidate("a", base, {}), 2, 0.5)
+    assert s["cooldown_steps"] == 0 and not s["end_of_decay"] and rep.not_end_of_decay == ["a"]
+    assert any("cooldown_fraction (2 steps" in n and "not an end-of-decay readout" in n for n in rep.notes["a"])
+    # the plain schedule: tiny's 10% decay window of 4 steps holds no step, so every step trained at the peak (the LR
+    # after the last step is the floor, which is all the old check looked at)
+    rep, s = run(Candidate("a", base, {}), 4)
+    assert lrs == pytest.approx([peak] * 4) and s["final_lr"] == pytest.approx(0.1 * peak)
+    assert s["decay_steps"] == 0 and not s["end_of_decay"] and rep.not_end_of_decay == ["a"]
+    assert any("0 of its 4 steps" in n for n in rep.notes["a"])
+    # 10 steps with a 20% window: 2 steps in the decay (the first at the peak, where the decay starts)
+    rep, s = run(Candidate("a", base.replace(training={"decay_fraction": 0.2}), {}), 10)
+    assert lrs[-2] == pytest.approx(peak) and lrs[-1] < peak
+    assert s["decay_steps"] == 2 and s["end_of_decay"] and not rep.not_end_of_decay and "a" not in rep.notes
 
 
 # ------------------------------------------------------------------ notes, relative keys, optimizer rule

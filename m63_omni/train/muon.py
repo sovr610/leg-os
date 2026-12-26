@@ -18,12 +18,12 @@ specifics in Track B §1.3):
   routed-expert stacks ``[E, in, out]`` are orthogonalised **per expert**
   (``muon.per_expert``); Q/K/V projections are orthogonalised **per head**
   (``muon.per_head_qkv``, Kimi K3 / GLM-5).
-* **AdamW**: embeddings and the LM head, every norm gain, bias and other 1-D
-  parameter (``A_log``, ``dt_bias``), the MoE router, GDN/KDA conv1d weights
-  (AdamW is better for conv1d, NVIDIA), the per-head decay/beta gate
-  projections (``a_proj``, ``b_proj``), learned positional tables and queries,
-  convolutional encoder stems, the CTC head, and the whole neural-memory
-  module. No-decay rules for these are the AdamW path's (``build_optimizer``).
+* **AdamW**: embeddings and the LM head, every norm gain, bias (mHC's 2-D
+  ``b_res`` included) and other 1-D parameter (``A_log``, ``dt_bias``), the
+  MoE router, GDN/KDA conv1d weights (AdamW is better for conv1d, NVIDIA), the
+  per-head decay/beta gate projections (``a_proj``, ``b_proj``), learned
+  positional tables and queries, convolutional encoder stems, the CTC head, and
+  the whole neural-memory module. No-decay rules for these are the AdamW path's (``build_optimizer``).
 
 QK-clip is not implemented: gated attention has QK-norm and GDN/KDA q/k are
 L2-normalised, which DeepSeek-V4 reports makes it unnecessary.
@@ -83,9 +83,10 @@ class Route:
 
 #: Parameters that stay on AdamW whatever their shape (matched against the full name).
 _ADAMW_PREFIXES = ("embed.", "lm_head.", "memory.", "ngram.table.", "trust_embed.")
+#: ``.b_res`` is mHC's [n, n] static stream-mixing bias (model/residual.py), a bias like its 1-D siblings b_pre / b_post.
 _ADAMW_SUFFIXES = ("conv_weight", "router.weight", "a_proj.weight", "b_proj.weight", "row_pos", "col_pos", "queries",
-                   "modality_embed.weight", "ctc_head.weight")
-_NO_DECAY_SUFFIXES = ("A_log", "dt_bias", "W1_0", "W2_0", "slots")
+                   "modality_embed.weight", "ctc_head.weight", ".b_res")
+_NO_DECAY_SUFFIXES = ("A_log", "dt_bias", "W1_0", "W2_0", "slots", ".b_res")
 _NO_DECAY_PREFIXES = ("embed", "ngram.table", "trust_embed")
 _EXPERT_STACK = re.compile(r"\.moe\.w_(gate|up|down)$")
 _BLOCK_QKV = re.compile(r"^blocks\.(\d+)\.mixer\.([qkv])_proj\.weight$")
@@ -93,8 +94,8 @@ _MTP_QKV = re.compile(r"^mtp\.depths\.\d+\.attn\.([qkv])_proj\.weight$")
 
 
 def no_weight_decay(name: str, p: torch.Tensor) -> bool:
-    """The AdamW path's rule: no decay on norms, biases, embeddings (token, n-gram tables, additive trust offsets),
-    decay parameters, memory initial state."""
+    """The AdamW path's rule: no decay on norms, biases (mHC's 2-D ``b_res`` too), embeddings (token, n-gram tables,
+    additive trust offsets), decay parameters, memory initial state."""
     return p.dim() < 2 or name.startswith(_NO_DECAY_PREFIXES) or name.endswith(_NO_DECAY_SUFFIXES)
 
 

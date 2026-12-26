@@ -13,7 +13,7 @@ re-fits memory anchors so they always sit on attention layers of the variant's
 hybrid pattern. A variant with ``tournament: {match_active: <variant>}`` has its
 expert width re-solved on the chosen base so its active parameters match that
 variant's (iso-active arms stay iso-active on any base), and a candidate whose
-re-fitted config is identical to an earlier one is skipped as a duplicate.
+re-fitted config and rows per step are identical to an earlier one's is skipped as a duplicate.
 A variant's ``scale:`` section is applied to that base too, so shape changes
 written as ratios (``moe.routed_experts: 2``) keep their meaning on every base.
 Absolute values do not: when a variant changes backbone or active parameters, KV
@@ -65,8 +65,10 @@ their outputs are unchanged:
   compared there; cosine candidates decay over the whole run. The cooldown length replaces each WSD
   candidate's own ``training.decay_fraction`` (the report notes candidates that override it); without
   ``cooldown_fraction`` the plain schedule decays over each candidate's ``decay_fraction`` and also ends at the
-  floor once the run outlasts the warmup. A candidate needs >= 2 steps for a stable phase plus a cooldown;
-  a 1-step candidate is reported as not compared at the end of a decay. Readouts can be a checkpoint merge
+  floor once the run outlasts the warmup. A step's learning rate is set at its start, so a k-step decay trains at
+  progress 0, 1/k, ..., (k-1)/k: a cooldown takes >= 2 steps after >= 1 stable step, and a readout counts as the
+  end of a decay only when >= 2 of its trained steps fell in the decay (a shorter candidate, or a plain run whose
+  ``decay_fraction`` window holds fewer than 2 steps, is reported as not compared there). Readouts can be a checkpoint merge
   (``readout="merge"``, :mod:`m63_omni.train.merge`) over the evaluated checkpoints.
 * **Post-SFT readout** (``post_sft``): a hook applied to every evaluated model before scoring
   (:func:`~m63_omni.train.sft_readout.make_sft_readout`).
@@ -75,8 +77,8 @@ their outputs are unchanged:
 * **Training variants**: a variant may override ``training`` (optimizer, schedule, decay shape, Muon
   settings). Scale-dependent keys (``SCALE_RELATIVE_TRAINING``: peak LR, batch tokens, ramp and warmup
   lengths) are read relative to the config the variant extends and that ratio is applied to the base, so "2x batch,
-  1.5x LR" means the same on the proxy and on ``tiny``; a batch ratio changes the rows per step at a
-  matched position budget. (Before December 2026 these keys were absolute values; each result records the
+  1.5x LR" means the same on the proxy and on ``tiny`` (a factor in a ``scale: {training: ...}`` section is such a
+  ratio already); a batch ratio changes the rows per step at a matched position budget. (Before December 2026 these keys were absolute values; each result records the
   ratios applied, ``scales``, and the values used, ``training_effective``.) When ``steps x batch`` is not a
   multiple of a batch arm's rows, its position budget cannot be matched exactly: the report records the
   difference (``budget_mismatch``, a protocol gap). ``checkpoint_every`` counts *base* steps (steps of
@@ -101,7 +103,8 @@ from typing import Any, Callable, Optional, Sequence
 import numpy as np
 import torch
 
-from ..config import GATED_GQA, ConfigError, M63Config, _deep_merge, _read, from_dict, load_config, merge_overrides
+from ..config import (GATED_GQA, ConfigError, M63Config, _deep_merge, _read, from_dict, load_config, match_active_reference,
+                      merge_overrides, tournament_directives)
 from ..eval.bpb import BPBScores, BPBSuite, score_suite
 from ..eval.efficiency import measure
 from ..eval.harness import bootstrap_ci
@@ -110,6 +113,7 @@ from ..model.m63 import M63Omni
 from ..model.manifest import build_manifest
 from ..runtime.capacity import gdn_state_bytes, kv_bytes_per_token
 from .merge import MERGE_METHODS, merge_state_dicts, merge_weights
+from .schedule import decay_begins
 from .trainer import Trainer, as_batch, synthetic_batch
 
 BatchFn = Callable[[M63Config, int, int, int, int], Any]  # (cfg, cursor, batch, seq_len, seed) -> batch
@@ -166,7 +170,7 @@ class CandidateResult:
     checkpoint_metrics: list = field(default_factory=list)  # their metrics (first seed)
     batch_rows: int = 0  # sequences per step (the runner's batch times the variant's batch ratio)
     schedule: dict = field(default_factory=dict)  # stable/cooldown steps, peak and final LR, end_of_decay
-    scales: dict = field(default_factory=dict)  # scale-relative training key -> ratio read from the variant's parent
+    scales: dict = field(default_factory=dict)  # scale-relative training key -> ratio (to its parent, or its scale: factor)
     training_effective: dict = field(default_factory=dict)  # those keys' values as trained (the ratio times the base)
     pending_gates: list = field(default_factory=list)  # post-SFT gates loss cannot decide (e.g. NoPE termination)
 
@@ -335,10 +339,6 @@ class TournamentReport:
 
 
 # ----------------------------------------------------------------- candidates
-#: Keys of a variant's top-level ``tournament:`` mapping (runner directives; ``load_config`` ignores the mapping).
-#: ``match_active: <variant>`` re-fits ``moe.expert_hidden`` on the current base so the candidate's active parameters
-#: (excluding the head) match that sibling variant's on the same base (:func:`fit_isoactive`).
-TOURNAMENT_DIRECTIVES = frozenset({"match_active"})
 #: A re-fitted iso-active arm further than this from its reference is reported as not iso-active.
 ISOACTIVE_TOLERANCE = 0.01
 
@@ -351,13 +351,10 @@ def variant_overrides(path: str | Path) -> dict:
 
 
 def variant_directives(path: str | Path) -> dict:
-    """The variant's ``tournament:`` directives (validated; ``{}`` when it has none)."""
-    d = _read(Path(path)).get("tournament") or {}
-    if not isinstance(d, dict) or set(d) - TOURNAMENT_DIRECTIVES:
-        raise ValueError(f"{path}: tournament directives must be a mapping with keys in {sorted(TOURNAMENT_DIRECTIVES)}")
-    if "match_active" in d and not (isinstance(d["match_active"], str) and d["match_active"]):
-        raise ValueError(f"{path}: tournament.match_active must name a sibling variant file (without .yaml)")
-    return d
+    """The variant's ``tournament:`` directives (``config.TOURNAMENT_DIRECTIVES``, validated by
+    :func:`~m63_omni.config.tournament_directives` as ``load_config`` does; ``{}`` when it has none).
+    ``match_active: <variant>`` re-fits the expert width (:func:`fit_isoactive`)."""
+    return tournament_directives(_read(Path(path)), path)
 
 
 def fit_anchors(cfg_dict: dict) -> dict:
@@ -437,10 +434,12 @@ def fit_recurrent_width(cfg_dict: dict) -> dict:
 def fit_mtp_rotary(cfg_dict: dict, base: M63Config, overrides: dict) -> dict:
     """Position-encoding variants ablate the backbone's global layers only.
 
-    A variant that sets ``attention.rotary_dims`` (e.g. ``nope_globals``) without naming ``mtp.rotary_dims`` keeps
-    the MTP draft layer's RoPE as it is on the base, so the arm's MTP loss and draft acceptance are not confounded.
+    A variant that changes ``attention.rotary_dims`` (e.g. ``nope_globals``), explicitly or through its ``scale:``
+    section, without naming ``mtp.rotary_dims`` keeps the MTP draft layer's RoPE as it is on the base, so the arm's
+    MTP loss and draft acceptance are not confounded (and both spellings of an arm build the same config).
     """
-    if "rotary_dims" not in (overrides.get("attention") or {}) or "rotary_dims" in (overrides.get("mtp") or {}):
+    touched = _touched(overrides)
+    if "rotary_dims" not in touched.get("attention", set()) or "rotary_dims" in touched.get("mtp", set()):
         return cfg_dict
     keep = base.mtp.attention_rotary_dims(base.attention)
     cfg_dict["mtp"]["rotary_dims"] = -1 if keep == cfg_dict["attention"]["rotary_dims"] else keep
@@ -562,18 +561,20 @@ def build_candidates(base: M63Config, variants: Sequence[str | Path]) -> list[Ca
         where = f"{Path(v).name}: scale"
         eff, scales = _relative_training(Path(v), ov, base)
         merged = _fit(base, eff, where)
+        # a scale: section's training factors are ratios to this base already (_fit applied the section to it), so a
+        # batch ratio written there sets the rows per step like one read relative to the parent
+        scales.update({k: float(f) for k, f in (((ov.get("scale") or {}).get("training")) or {}).items()
+                       if k in SCALE_RELATIVE_TRAINING})
         fits: list[str] = []
-        asked, g = (ov.get("gdn") or {}).get("value_heads"), merged["gdn"]
+        asked, g = None, merged["gdn"]
+        if "value_heads" in _touched(ov).get("gdn", set()):  # explicitly or through the scale: section
+            asked = merge_overrides(base.to_dict(), eff, where=where)["gdn"]["value_heads"]
         if asked and (g["value_heads"] or g["heads"]) != asked:
             fits.append(f"gdn.value_heads {asked} -> {g['value_heads'] or g['heads']} (a multiple of this base's "
                         f"{g['heads']} key heads)")
         ref_name = variant_directives(v).get("match_active")
         if ref_name:
-            ref_path = Path(v).parent / f"{ref_name}.yaml"
-            if not ref_path.is_file():
-                raise ValueError(f"{v}: tournament.match_active names {ref_name!r}, but {ref_path} does not exist")
-            if variant_directives(ref_path).get("match_active"):
-                raise ValueError(f"{v}: match_active reference {ref_name!r} must not itself use match_active")
+            ref_path = match_active_reference(v)  # exists and is not itself an iso-active arm (as validate-configs checks)
             if ref_name not in targets:
                 targets[ref_name] = _active(_fit(base, variant_overrides(ref_path)))
             target = targets[ref_name]
@@ -790,7 +791,7 @@ def run_tournament(
     skipped: dict[str, str] = {}
     notes: dict[str, list[str]] = {}
     runnable = []
-    seen: dict[str, str] = {}  # config fingerprint -> first candidate with it
+    seen: dict[tuple, str] = {}  # (config fingerprint, rows per step) -> first candidate with it
     twin: dict[str, str] = {}  # skipped duplicate -> the candidate that runs in its place
     for c in candidates:
         if c.overrides and set(_touched(c.overrides)) <= TEXT_INERT_SECTIONS:
@@ -802,7 +803,7 @@ def run_tournament(
                                "training and held-out loss would tie its base. Score it on the agent and session "
                                "suites (eval.compaction, reasoning-budget arms, eval.verbosity).")
             continue
-        fp = c.cfg.fingerprint()
+        fp = (c.cfg.fingerprint(), max(1, round(batch * c.batch_scale)))  # equal configs at other rows train differently
         if fp in seen:  # e.g. kda_width_half on proxy_faithful, whose base already runs 0.5x recurrent width
             skipped[c.name] = (f"identical to {seen[fp]} on this base (same configuration after re-fitting), so "
                                "ranking both would only measure noise")
@@ -816,6 +817,13 @@ def run_tournament(
     candidates = runnable
     if not candidates:
         raise ValueError("no candidates" + (f" this runner can distinguish (skipped: {sorted(skipped)})" if skipped else ""))
+    # the reference sets the FLOPs budget and the non-inferiority floors, so it must be ranked: a duplicate falls back to
+    # its twin, any other skipped or unknown name is an error before any training
+    ref = twin.get(reference, reference) if reference else None
+    if ref is not None and ref not in {c.name for c in candidates}:
+        raise ValueError(f"reference {reference!r} is not a ranked candidate "
+                         + (f"(skipped: {skipped[reference]})" if reference in skipped
+                            else f"(not among the candidates: {', '.join(sorted({c.name for c in candidates} | set(skipped)))})"))
     per_candidate_suite = callable(bpb_suite)  # cfg -> BPBSuite: each candidate tokenizes the same gold texts
     vocab = {c.cfg.model.vocab_size for c in candidates}
     if len(vocab) != 1 and not per_candidate_suite:
@@ -849,7 +857,7 @@ def run_tournament(
     def train_active(c: Candidate) -> float:  # expected active parameters per position, extra loop passes included
         return manifests[c.name].active_excl_head + (c.cfg.expected_train_passes() - 1) * manifests[c.name].loop_extra_active(c.cfg)
 
-    ref = twin.get(reference, reference) or candidates[0].name
+    ref = ref or candidates[0].name
     ref_active = train_active(next(c for c in candidates if c.name == ref))
     results: list[CandidateResult] = []
     not_end_of_decay: list[str] = []
@@ -878,12 +886,16 @@ def run_tournament(
             cand_notes.append(f"position budget: {n_steps} steps x {rows} rows = {n_steps * rows * S} positions, "
                               f"{budget_mismatch[c.name]:+.0%} vs the matched {target_rows * S:.0f}{hint}")
         n_cool = 0
-        no_room_for_cooldown = cooldown_fraction > 0 and not cosine and n_steps < 2
-        if cooldown_fraction > 0 and not cosine and n_steps >= 2:  # keep >= 1 stable step before the branch
-            n_cool = min(n_steps - 1, max(1, round(cooldown_fraction * n_steps)))
+        # >= 1 stable step before the branch and >= 2 cooldown steps: a k-step decay trains at progress 0, 1/k, ...
+        # (decay_begins), so a 1-step cooldown would train at the peak
+        no_room_for_cooldown = cooldown_fraction > 0 and not cosine and n_steps < 3
+        if cooldown_fraction > 0 and not cosine and n_steps >= 3:
+            n_cool = min(n_steps - 1, max(2, round(cooldown_fraction * n_steps)))
         if no_room_for_cooldown:
-            cand_notes.append("cooldown_fraction (1 step leaves no stable phase to branch from; not an end-of-decay "
-                              "readout)")
+            why = ("1 step leaves no stable phase to branch from" if n_steps == 1 else
+                   f"{n_steps} steps cannot hold a stable step and a cooldown of >= 2 steps, and a 1-step cooldown "
+                   "would train at the peak learning rate")
+            cand_notes.append(f"cooldown_fraction ({why}; not an end-of-decay readout)")
         n_stable = n_steps - n_cool
         # checkpoint_every counts base steps (steps of `batch` rows): convert so windows cover the same positions
         spacing_exact = checkpoint_every * batch / rows
@@ -1022,8 +1034,17 @@ def run_tournament(
         eff = sorted(effs, key=lambda e: e.tpot_ms)[len(effs) // 2]
         alarms = sorted(alarm_set)
         peak = tcfg.peak_lr
-        end_lr = trainer.lr_at(trainer.state.positions)
-        end_of_decay = abs(end_lr - peak * tcfg.min_lr_ratio) <= 1e-9 * max(peak, 1e-12) and not no_room_for_cooldown
+        end_lr = trainer.lr_at(trainer.state.positions)  # the rate a next step would use: the floor after any decay
+        # what was trained: the steps taken in the decay (decay_begins; the first trains at the rate it starts from).
+        # end_lr is the floor even when that was one step or none (a 1-step cooldown or decay_fraction window)
+        begins = decay_begins(trainer.total_positions, tcfg, decay_start=trainer.decay_start_positions)
+        decay_steps = sum(1 for start in [0] + [h["positions"] for h in hist[:-1]] if start >= begins)
+        at_floor = abs(end_lr - peak * tcfg.min_lr_ratio) <= 1e-9 * max(peak, 1e-12) and not no_room_for_cooldown
+        end_of_decay = at_floor and decay_steps >= 2
+        if at_floor and not end_of_decay:
+            notes.setdefault(c.name, []).append(
+                f"{decay_steps} of its {n_steps} steps trained in the learning-rate decay, which needs >= 2 (a decay's "
+                "first step trains at the rate it starts from); not an end-of-decay readout")
         if not end_of_decay:
             not_end_of_decay.append(c.name)
         r = CandidateResult(
@@ -1041,8 +1062,8 @@ def run_tournament(
             checkpoint_steps=snap_steps if checkpoint_window > 1 else [], checkpoint_metrics=ckpt_per_seed[0],
             batch_rows=rows,
             schedule={"schedule": tcfg.schedule, "decay_shape": tcfg.decay_shape, "stable_steps": n_stable,
-                      "cooldown_steps": n_cool, "peak_lr": peak, "final_lr": end_lr, "end_of_decay": end_of_decay,
-                      "optimizer": tcfg.optimizer},
+                      "cooldown_steps": n_cool, "decay_steps": decay_steps, "peak_lr": peak, "final_lr": end_lr,
+                      "end_of_decay": end_of_decay, "optimizer": tcfg.optimizer},
             scales=dict(c.scales), training_effective={k: getattr(tcfg, k) for k in c.scales},
             pending_gates=required_post_sft_gates(c.cfg),
         )
