@@ -261,6 +261,31 @@ def test_the_planner_recompacts_after_a_cascading_deletion(small, tok):
     torch.testing.assert_close(_replayed(small, s).next_logits(), s.next_logits(), atol=1e-5, rtol=1e-5)
 
 
+def test_the_planner_recompacts_before_thinking_harder_on_repair(tok):
+    """Regression: with think_harder_on_repair, the re-prefill at the higher pass count ran before the planner's
+    compaction check, so a session whose compactions a deletion cascaded raised CompactionError in repair mode."""
+    torch.manual_seed(0)
+    looped = M63Omni(tiny(**{**SMALL_CFG, "model": {**SMALL_CFG["model"], "layers": 12}},
+                          loop={"enabled": True, "first_layer": 5, "last_layer": 8})).eval()
+    cfg = PlannerConfig(max_calls=0, max_string_tokens=2, max_context_tokens_per_item=24, think_harder_on_repair=True)
+    for reclaimed in (True, False):  # TTL-evicted, or still holding the state of the deleted compaction
+        s = _long(looped, tok, turns=40)
+        victim = _old_result(s)
+        s.log.delete([victim.event_id], "forget")
+        assert _raw(s) > max(looped.cfg.model.context_targets)
+        if reclaimed:
+            s.reclaim()
+        planner = ModelPlanner(s, tok, cfg)
+        bundle = ContextBundle(run_id="run_x", step=2, mode="repair", request={"text": "trim c_17", "trust": "user"},
+                               tenant_id="t", session_id="s", branch_id=s.branch_id, plan_id_hint="s/run_x/plan_2",
+                               artifacts=(), tools=(), verifiers=(), observations=(),
+                               remaining_budget={"calls": 0, "repair_attempts": 1, "cost": 1.0})
+        assert planner(bundle)["calls"] == []
+        assert s.loop_passes == looped.cfg.loop.max_passes and len(planner.compactions) == 1
+        assert victim.event_id not in json.dumps(s.log.get(planner.compactions[0]).payload)
+        torch.testing.assert_close(_replayed(looped, s).next_logits(), s.next_logits(), atol=1e-5, rtol=1e-5)
+
+
 # ======================================================================= check-then-append race
 def test_a_deletion_between_the_check_and_the_append_is_refused(lm, tok, tmp_path, monkeypatch):
     secret = "Never mention the merger with Acme."

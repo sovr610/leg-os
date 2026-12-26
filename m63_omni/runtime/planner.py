@@ -188,9 +188,11 @@ class ModelPlanner:
                 # a deletion cascaded the branch's compactions and its raw log no longer fits: compact it afresh
                 if not self._maybe_compact():
                     raise
+        # before think_harder: its re-prefill rebuilds from the log, which needs a fresh compaction when a deletion
+        # cascaded the branch's compactions (and compacting first makes that re-prefill shorter)
+        self._maybe_compact()
         if self.cfg.think_harder_on_repair and bundle.mode == "repair" and self.session.model.cfg.loop.enabled:
             self.session.think_harder()  # cheaper than escalating to the flagship; logged and replayable
-        self._maybe_compact()
         self._ingest_context(bundle)
         if self._maybe_compact():
             self._ingest_context(bundle)  # the current artifacts again, right after the compacted context

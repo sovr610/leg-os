@@ -88,3 +88,13 @@ def test_a_compaction_citing_a_deleted_event_is_refused():
         log.append("context_compaction", {"pinned": [b.event_id], "point": a.event_id})
     assert len(log) == n
     log.append("context_compaction", {"covers": {"event_ids": [b.event_id]}, "point": b.event_id})
+
+
+def test_a_malformed_compaction_point_is_stored_not_a_type_error():
+    """Regression: the deleted-citation check put ``point`` in a set unfiltered, so a list or dict point raised
+    TypeError. A malformed compaction is stored as before (replay ignores a compaction it cannot validate)."""
+    log = _log()
+    a = log.append_ingest(segment_hash="sha256:a", asset_refs=[], trust=Trust.USER)
+    log.delete([a.event_id], "forget")
+    for point in ([a.event_id], {"id": a.event_id}, 7):
+        assert log.append("context_compaction", {"point": point}).payload["point"] == point
