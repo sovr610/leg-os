@@ -44,6 +44,11 @@ CATEGORIES = (
     "multimodal",
     "mtp",
     "routers_memory",
+    # December 2026 research options (zero, and hidden from the table, unless enabled)
+    "dense_ffn",  # moe.first_dense_layers
+    "moe_latent",  # LatentMoE down/up projections (+ latent norm); routed experts stay in routed_experts
+    "residual",  # model.residual: AttnRes pseudo-queries, gated-residual gates, mHC mixing
+    "ngram",  # n-gram embedding: tables (resident, not active) + key/value projections, norms, conv
 )
 
 
@@ -55,6 +60,10 @@ class ParameterManifest:
     head: int
     tensors: dict[str, list[int]] = field(default_factory=dict)
     layer_active: list[float] = field(default_factory=list)  # active per text token, per backbone layer
+
+    def per_token_active(self, cfg: M63Config, include_head: bool = True) -> float:
+        """Active parameters per text token at the model's default pass count (the always-on loop included)."""
+        return self.active_with_passes(cfg, cfg.default_loop_passes(), include_head)
 
     def loop_extra_active(self, cfg: M63Config) -> float:
         """Active parameters one extra pass over the looped block adds per token (0 without a loop)."""
@@ -108,8 +117,12 @@ class ParameterManifest:
 
 def categorize(name: str, cfg: M63Config) -> str:
     parts = name.split(".")
-    if parts[0] == "embed" or parts[0] == "lm_head":
+    if parts[0] in ("embed", "lm_head", "trust_embed"):
         return "embedding"
+    if parts[0] == "residual_out":
+        return "residual"
+    if parts[0] == "ngram":
+        return "ngram"
     if parts[0] == "final_norm":
         return "norms"
     if parts[0] == "memory":
@@ -122,7 +135,11 @@ def categorize(name: str, cfg: M63Config) -> str:
         layer = int(parts[1])
         sub = parts[2]
         if sub in ("mixer_norm", "moe_norm"):
-            return "norms"
+            return "residual" if len(parts) > 4 else "norms"  # GatedNorm's gate projections compute like a sublayer
+        if sub in ("res_mixer", "res_moe"):
+            return "residual"
+        if sub == "ffn":
+            return "dense_ffn"
         if sub == "mixer":
             kind = cfg.layer_kinds()[layer]
             return "gdn_mixers" if kind == GDN else "kda_mixers" if kind == KDA else "gqa_mixers"
@@ -131,6 +148,8 @@ def categorize(name: str, cfg: M63Config) -> str:
                 return "routers_memory"
             if parts[3] == "shared":
                 return "shared_experts"
+            if parts[3].startswith("latent_"):
+                return "moe_latent"
             return "routed_experts"
     raise ValueError(f"uncategorised parameter {name}")
 
@@ -156,6 +175,10 @@ def build_manifest(cfg: M63Config, model: Optional[torch.nn.Module] = None) -> P
     active["embedding"] = 0.0  # lookup, not compute; the tied head is reported separately
     active["multimodal"] = 0.0  # input-dependent
     active["mtp"] = 0.0  # zero during ordinary decoding
+    if cfg.ngram.enabled:  # table rows are lookups, like the embedding; the projections, norms and conv compute
+        from .ngram import table_parameters
+
+        active["ngram"] = float(resident["ngram"] - table_parameters(cfg))
     head = cfg.model.vocab_size * cfg.model.hidden_size
     return ParameterManifest(cfg.fingerprint(), resident, active, head, tensors, layer_active)
 
@@ -168,7 +191,11 @@ def analytic_backbone(cfg: M63Config) -> dict[str, int]:
     n_gdn = sum(k == GDN for k in kinds)
     n_kda = sum(k == KDA for k in kinds)
     n_gqa = L - n_gdn - n_kda
+    n_moe = len(cfg.moe_layer_indices())
+    n_dense = L - n_moe
+    latent = cfg.moe_latent_dim() or d
     expert = 3 * d * moe.expert_hidden
+    routed_expert = 3 * latent * moe.expert_hidden
     gdn = (2 * d * g.heads * g.key_dim + d * g.inner_width  # q, k, v
            + 2 * d * g.heads  # a, b
            + (d * g.inner_width if g.output_gate else 0)  # output gate
@@ -186,11 +213,37 @@ def analytic_backbone(cfg: M63Config) -> dict[str, int]:
     qd, kvd = a.query_heads * a.head_dim, a.kv_heads * a.head_dim
     gqa = d * qd + 2 * d * kvd + qd * d + (d * qd if a.output_gate else 0) + (2 * a.head_dim if a.qk_norm else 0)
     return {
-        "routed_experts": L * moe.routed_experts * expert,
-        "shared_experts": L * moe.shared_experts * expert,
+        "routed_experts": n_moe * moe.routed_experts * routed_expert,
+        "shared_experts": n_moe * moe.shared_experts * expert,
         "gdn_mixers": n_gdn * gdn,
         "kda_mixers": n_kda * kda,
         "gqa_mixers": n_gqa * gqa,
-        "embedding": cfg.model.vocab_size * d * (1 if cfg.model.tie_embeddings else 2),
-        "routers": L * moe.routed_experts * d,
+        "embedding": cfg.model.vocab_size * d * (1 if cfg.model.tie_embeddings else 2)
+        + (5 * d if cfg.model.trust_conditioning == "additive" else 0),
+        "routers": n_moe * moe.routed_experts * d,
+        "dense_ffn": n_dense * 3 * d * cfg.dense_ffn_hidden(),
+        "moe_latent": n_moe * (2 * d * latent + (latent if moe.latent_norm == "rmsnorm" else 0)) if moe.latent_ratio else 0,
+        "residual": _residual_parameters(cfg),
+        "ngram": _ngram_parameters(cfg),
     }
+
+
+def _residual_parameters(cfg: M63Config) -> int:
+    m = cfg.model
+    d, L, n = m.hidden_size, m.layers, m.residual_branches
+    gated_norm = 2 * L * (2 * d * m.gated_norm_rank + d) if m.norm == "rmsnorm_gated" else 0  # GatedNorm gates
+    if m.residual == "block_attnres":
+        return gated_norm + 2 * L * d + d  # a pseudo-query per sublayer + the output query
+    if m.residual == "gated":
+        return gated_norm + 2 * L * (d * m.residual_rank + m.residual_rank * 2 * n * d + 2 * n * d) + n
+    if m.residual == "mhc":
+        return gated_norm + 2 * L * (n * d * (2 * n + n * n) + 3 + 2 * n + n * n) + n
+    return gated_norm
+
+
+def _ngram_parameters(cfg: M63Config) -> int:
+    if not cfg.ngram.enabled:
+        return 0
+    from .ngram import ngram_parameters
+
+    return ngram_parameters(cfg)

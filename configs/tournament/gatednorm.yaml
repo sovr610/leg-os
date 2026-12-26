@@ -1,0 +1,4 @@
+# GatedNorm (§4.2 sub-arm; Qwen): an elementwise low-rank sigmoid gate after each sublayer's RMSNorm. Qwen reports
+# 0.002-0.005 lower loss on every residual variant; combine it with the winning residual arm.
+extends: ../proxy_1b3.yaml
+model: {norm: rmsnorm_gated, gated_norm_rank: 16}

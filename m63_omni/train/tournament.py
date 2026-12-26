@@ -18,6 +18,12 @@ cannot differ from its base here: it is reported as *skipped* with the reason,
 never ranked as a tie. Mixed variants run, with a note that their multimodal
 overrides were not exercised; score those on media data. Likewise, memory
 overrides other than ``enabled`` only act in ``--segmented-memory`` mode.
+Trust-conditioning arms (``model.trust_conditioning``) see the per-document
+trust labels of the synthetic batches (15% untrusted), so they measure
+capability parity on rotated spans; a custom ``batch_fn`` must return
+``trust_ids`` for them to differ from their base. An always-on loop
+(``loop.mode: always``) is scored at its single pass count, and its FLOPs budget
+charges every pass.
 
 Noise and decision grade: with ``seeds > 1`` every candidate is trained once per
 seed (training seed and data order change, the held-out batches do not), and
@@ -315,10 +321,10 @@ def run_tournament(
                 for j in range(eval_batches):
                     b = as_batch(batch_fn(cfg, 10**7 + j, batch, S, eval_seed))
                     if segmented_memory:
-                        out = model.forward_segmented(b.input_ids, b.labels, loop_passes=passes)
+                        out = model.forward_segmented(b.input_ids, b.labels, loop_passes=passes, trust_ids=b.trust_ids)
                     else:
                         out = model(b.input_ids, labels=b.labels, segment_ids=b.segment_ids, position_ids=b.position_ids,
-                                    reset_mask=b.reset_mask, loop_passes=passes)
+                                    reset_mask=b.reset_mask, loop_passes=passes, trust_ids=b.trust_ids)
                     out_losses.append(float(out.lm_loss))
             return out_losses
 
@@ -334,7 +340,7 @@ def run_tournament(
             alarm_set |= {a for h in h2 for a in h["alarms"]}
         loop_eval = {}
         if cfg.loop.enabled:
-            loop_eval = {p: float(np.mean(eval_losses(model, p))) for p in range(1, cfg.loop.max_passes + 1)}
+            loop_eval = {p: float(np.mean(eval_losses(model, p))) for p in cfg.loop_pass_counts()}
         mean, lo, hi = bootstrap_ci(losses, seed=seed)
         if seeds > 1:
             mean = float(np.mean(seed_losses))  # each seed weighs the same
@@ -343,7 +349,8 @@ def run_tournament(
         eff = sorted(effs, key=lambda e: e.tpot_ms)[len(effs) // 2]
         alarms = sorted(alarm_set)
         r = CandidateResult(
-            name=c.name, overrides=c.overrides, resident_params=man.total, active_params=man.active_excl_head,
+            name=c.name, overrides=c.overrides, resident_params=man.total,
+            active_params=man.per_token_active(c.cfg, include_head=False),
             steps=n_steps, positions=trainer.state.positions, train_flops=6.0 * train_active(c) * trainer.state.positions,
             first_loss=hist[0]["lm"], final_loss=hist[-1]["lm"], eval_loss=mean, eval_ci=(min(lo, mean), max(hi, mean)),
             train_tokens_per_s=trainer.state.positions / max(train_s, 1e-9), prefill_tok_s=eff.prefill_tok_s,

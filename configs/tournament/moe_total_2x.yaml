@@ -1,0 +1,4 @@
+# MoE geometry (§5): 2x total parameters at the same active parameters and granularity (the analogue of 128 x 1536
+# top-2 + shared, ~120B; +40% compute-equivalent by Ling's law). Run with --base configs/proxy_faithful.yaml.
+extends: ../proxy_faithful.yaml
+moe: {routed_experts: 128}

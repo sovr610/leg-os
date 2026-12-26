@@ -1,0 +1,4 @@
+# Residual stream (§4.2): manifold-constrained hyper-connections, the DeepSeek-V4 / GLM-5.3 choice. 4 streams mixed
+# by Sinkhorn-projected doubly-stochastic matrices; few parameters, 4x residual memory traffic.
+extends: ../proxy_1b3.yaml
+model: {residual: mhc, residual_branches: 4, residual_sinkhorn_iters: 20}

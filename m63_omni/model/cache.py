@@ -9,7 +9,7 @@ and neural-memory state can never diverge (Appendix A).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import torch
 
@@ -58,6 +58,7 @@ class HybridCache:
     mtp: Optional["HybridCache"] = None  # MTP module's own attention cache
     meta: dict = field(default_factory=dict)
     loop_passes: int = 1  # passes over the looped block; one state slot per layer execution
+    ngram: Optional[Any] = None  # ``model.ngram.NgramState`` (token history + conv) when ``ngram.enabled``
 
     @classmethod
     def empty(cls, num_slots: int, loop_passes: int = 1) -> "HybridCache":
@@ -72,6 +73,7 @@ class HybridCache:
             mtp=None if self.mtp is None else self.mtp.clone(),
             meta=dict(self.meta),
             loop_passes=self.loop_passes,
+            ngram=None if self.ngram is None else self.ngram.clone(),
         )
 
     def detach_(self) -> "HybridCache":
@@ -80,6 +82,8 @@ class HybridCache:
                 self.layers[i] = GDNLayerState(s.conv.detach(), s.recurrent.detach())
             elif isinstance(s, KVLayerState):
                 self.layers[i] = KVLayerState(s.k.detach(), s.v.detach(), s.pos, s.seg)
+        if self.ngram is not None:
+            self.ngram = self.ngram.detach()
         return self
 
     def kv_bytes(self) -> int:
@@ -87,6 +91,10 @@ class HybridCache:
 
     def recurrent_bytes(self) -> int:
         return sum(s.nbytes() for s in self.layers if isinstance(s, GDNLayerState))
+
+    def ngram_bytes(self) -> int:
+        """Per-session n-gram embedding state (token history + convolution history); 0 when off."""
+        return 0 if self.ngram is None else self.ngram.nbytes()
 
     def __len__(self) -> int:
         return self.next_pos

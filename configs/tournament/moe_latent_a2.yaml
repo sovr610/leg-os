@@ -1,0 +1,5 @@
+# MoE geometry (§5): LatentMoE with compression 2 (Kimi K3's alpha): latent hidden/2, 2x the experts and top-k at the
+# same routed parameters and active FLOPs. On proxy_faithful: latent 512, 128 experts x 384, top-4.
+# Run with --base configs/proxy_faithful.yaml.
+extends: ../proxy_faithful.yaml
+moe: {latent_ratio: 2, latent_norm: rmsnorm, routed_experts: 128, top_k: 4, routed_scaling_factor: 2.5}

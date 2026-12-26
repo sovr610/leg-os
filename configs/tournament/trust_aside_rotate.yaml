@@ -1,0 +1,5 @@
+# Per-token trust signal (§9, Track F F3; ASIDE): untrusted input positions (text and projected media) are rotated by
+# a fixed 90 degrees, parameter-free. The text tournament's synthetic batches mark 15% of documents untrusted, so
+# this arm measures capability parity on rotated spans; injection robustness (SEP, ASR) needs the security evals.
+extends: ../proxy_1b3.yaml
+model: {trust_conditioning: aside_rotate}

@@ -34,7 +34,20 @@ def model_card(cfg: M63Config, manifest: ParameterManifest | None = None) -> dic
             "context_targets": list(cfg.model.context_targets),
         },
         "moe": {"routed": cfg.moe.routed_experts, "shared": cfg.moe.shared_experts, "top_k": cfg.moe.top_k,
-                "expert_hidden": cfg.moe.expert_hidden, "token_dropping": cfg.moe.token_dropping},
+                "expert_hidden": cfg.moe.expert_hidden, "token_dropping": cfg.moe.token_dropping,
+                "latent_dim": cfg.moe_latent_dim(), "latent_norm": cfg.moe.latent_norm,
+                "first_dense_layers": cfg.moe.first_dense_layers,
+                "dense_ffn_hidden": cfg.dense_ffn_hidden() if cfg.moe.first_dense_layers else 0},
+        "residual": {"kind": cfg.model.residual, "bytes_per_token_bf16": cap.residual_stream_bytes_per_token(cfg),
+                     **({"blocks": cfg.model.residual_blocks} if cfg.model.residual == "block_attnres" else {}),
+                     **({"branches": cfg.model.residual_branches} if cfg.model.residual in ("gated", "mhc") else {}),
+                     **({"rank": cfg.model.residual_rank} if cfg.model.residual == "gated" else {})},
+        "gated_norm_rank": cfg.model.gated_norm_rank if cfg.model.norm == "rmsnorm_gated" else 0,
+        "trust_conditioning": cfg.model.trust_conditioning,
+        "ngram": None if not cfg.ngram.enabled else {
+            "layer": cfg.ngram.layer, "orders": list(cfg.ngram.orders), "heads_per_order": cfg.ngram.heads_per_order,
+            "table_params": m.resident["ngram"] - int(m.active["ngram"]), "offload": cfg.ngram.offload,
+            "state_bytes_bf16": cap.ngram_state_bytes(cfg)},
         "memory": {"enabled": cfg.memory.enabled, "anchors": list(cfg.memory.anchors),
                    "read_tokens": cfg.memory.read_tokens_per_anchor, "segment_tokens": cfg.memory.update_segment_tokens},
         "parameters": m.to_dict(),
@@ -49,11 +62,12 @@ def model_card(cfg: M63Config, manifest: ParameterManifest | None = None) -> dic
                 "share_weights": cfg.mtp.share_weights},
         "loop": None if not cfg.loop.enabled else {
             "layers": [cfg.loop.first_layer, cfg.loop.last_layer], "max_passes": cfg.loop.max_passes,
-            "default_passes": cfg.loop.default_passes,
+            "default_passes": cfg.default_loop_passes(), "mode": cfg.loop.mode,
+            "residual_scale": cfg.loop.residual_scale,
             "active_per_pass_count": {p: m.active_with_passes(cfg, p, include_head=False)
-                                      for p in range(1, cfg.loop.max_passes + 1)},
+                                      for p in cfg.loop_pass_counts()},
             "kv_bytes_per_token_bf16": {p: cap.kv_bytes_per_token(cfg, loop_passes=p)
-                                        for p in range(1, cfg.loop.max_passes + 1)},
+                                        for p in cfg.loop_pass_counts()},
         },
     }
 
@@ -62,9 +76,34 @@ def _loop_lines(loop: dict | None) -> list[str]:
     if loop is None:
         return []
     a, kv = loop["active_per_pass_count"], loop["kv_bytes_per_token_bf16"]
+    if loop.get("mode") == "always":
+        p = loop["max_passes"]
+        return [f"- Always-on loop (SMELT-style): layers {loop['layers'][0]}-{loop['layers'][1]} run {p}x on every "
+                f"token, looped residual updates scaled by {loop['residual_scale']:g}; {a[p] / 1e9:.2f}B active, "
+                f"{kv[p] / 1024:.0f} KiB KV/token"]
     return [f"- Second-pass loop: layers {loop['layers'][0]}-{loop['layers'][1]} run up to {loop['max_passes']}x "
             f"(sessions start at {loop['default_passes']}); "
             + "; ".join(f"{p} pass(es): {a[p] / 1e9:.2f}B active, {kv[p] / 1024:.0f} KiB KV/token" for p in sorted(a))]
+
+
+def _research_lines(c: dict) -> list[str]:
+    """Backbone lines for the December 2026 research options (none for the reference configuration)."""
+    out = []
+    r = c["residual"]
+    if r["kind"] != "prenorm":
+        shape = ", ".join(f"{k} {v}" for k, v in r.items() if k not in ("kind", "bytes_per_token_bf16"))
+        out.append(f"- Residual stream: {r['kind']} ({shape}); {r['bytes_per_token_bf16'] / 1024:.0f} KiB of residual "
+                   "state per position (BF16, activations only, no cache)")
+    if c["gated_norm_rank"]:
+        out.append(f"- GatedNorm: rank-{c['gated_norm_rank']} sigmoid gates after the sublayer pre-norms")
+    if c["trust_conditioning"] != "none":
+        out.append(f"- Trust conditioning: {c['trust_conditioning']} on untrusted input positions (trust_ids)")
+    ng = c["ngram"]
+    if ng is not None:
+        out.append(f"- N-gram embedding at layer {ng['layer']}: orders {ng['orders']} x {ng['heads_per_order']} hash heads, "
+                   f"{ng['table_params'] / 1e9:.3f}B table parameters (resident, not active)"
+                   + (", served from host DRAM" if ng["offload"] == "host" else ""))
+    return out
 
 
 def _compute_lines(tc: dict) -> str:
@@ -103,7 +142,12 @@ def model_card_markdown(cfg: M63Config) -> str:
         f"({c['backbone']['gdn_layers']} GDN, "
         + (f"{c['backbone']['kda_layers']} KDA, " if c["backbone"]["kda_layers"] else "")
         + f"{c['backbone']['attention_layers']} gated GQA)",
-        f"- MoE: {c['moe']['routed']} routed + {c['moe']['shared']} shared, top-{c['moe']['top_k']}, dropless",
+        f"- MoE: {c['moe']['routed']} routed + {c['moe']['shared']} shared, top-{c['moe']['top_k']}, dropless"
+        + (f"; routed experts in a {c['moe']['latent_dim']}-wide latent (LatentMoE"
+           + (", RMSNorm" if c["moe"]["latent_norm"] == "rmsnorm" else "") + ")" if c["moe"]["latent_dim"] else "")
+        + (f"; first {c['moe']['first_dense_layers']} layer(s) dense (FFN {c['moe']['dense_ffn_hidden']})"
+           if c["moe"]["first_dense_layers"] else ""),
+        *_research_lines(c),
         f"- Neural memory: {'anchors ' + str(c['memory']['anchors']) if c['memory']['enabled'] else 'disabled'}",
         "",
         "## State and serving arithmetic (BF16)",

@@ -1,0 +1,6 @@
+# MoE geometry (§5): LatentMoE with compression 4 (Nemotron 3 Super's alpha). Routed experts run in a latent of
+# hidden/4 behind shared down/up projections: 4x the experts and 4x top-k at the same routed parameters, active
+# FLOPs and all-to-all bytes, plus Kimi K3's RMSNorm on the latent aggregate. On proxy_faithful: latent 256,
+# 256 experts x 384, top-8. Run with --base configs/proxy_faithful.yaml.
+extends: ../proxy_faithful.yaml
+moe: {latent_ratio: 4, latent_norm: rmsnorm, routed_experts: 256, top_k: 8, experts_per_node: 8, routed_scaling_factor: 2.5}

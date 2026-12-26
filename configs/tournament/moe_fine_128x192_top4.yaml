@@ -1,0 +1,6 @@
+# MoE geometry (§5, Track B §1.2): finer experts at fixed total and active parameters, the proxy analogue of the full
+# model's 128 x 768 top-4 (Ling granularity 5.3 -> 10.7, about +5.7% compute-equivalent by Ling's law). Two
+# 192-wide shared experts keep the shared width at 384; top-4 needs routed_scaling_factor ~2.5 (DeepSeek, Ling).
+# It doubles all-to-all bytes per token. Run on the faithful-sparsity base: --base configs/proxy_faithful.yaml.
+extends: ../proxy_faithful.yaml
+moe: {routed_experts: 128, expert_hidden: 192, top_k: 4, shared_experts: 2, routed_scaling_factor: 2.5}
