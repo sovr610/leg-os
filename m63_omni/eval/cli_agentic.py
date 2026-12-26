@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Optional
@@ -89,6 +90,35 @@ def cmd_editbench_score(a: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------- security
+def checkpoint_config(cfg: Any, checkpoint: str | Path) -> Any:
+    """The config ``checkpoint`` was trained with: ``cfg`` or its text-only variant (``m63 train`` strips multimodal).
+
+    Raises :class:`~m63_omni.train.checkpoint.CheckpointMismatchError` when neither fingerprint matches the
+    checkpoint's: parameter-free options (ASIDE rotation, NoPE, the loop mode, ...) would otherwise load cleanly
+    into a model the checkpoint never was.
+    """
+    import torch
+
+    from ..train.checkpoint import CheckpointMismatchError
+
+    want = torch.load(Path(checkpoint), map_location="cpu", weights_only=False).get("config_fingerprint")
+    candidates = (cfg, cfg.replace(multimodal={"enabled": False}))
+    for c in candidates:
+        if c.fingerprint() == want:
+            return c
+    raise CheckpointMismatchError(
+        f"checkpoint {checkpoint} was trained with config {want}; neither the eval config ({candidates[0].fingerprint()}) "
+        f"nor its text-only variant ({candidates[1].fingerprint()}) matches: pass the --config the checkpoint was trained with")
+
+
+def _file_sha256(path: str | Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return "sha256:" + h.hexdigest()
+
+
 def _factory(a: argparse.Namespace):
     from . import mm_injection as mi
 
@@ -102,12 +132,17 @@ def _factory(a: argparse.Namespace):
 
     root = Path(__file__).resolve().parents[2]
     cfg = load_config(a.config or root / "configs" / "tiny.yaml")
+    provenance: dict[str, Any] = {"eval_config_fingerprint": cfg.fingerprint()}  # recorded in the report JSON
+    if a.checkpoint:
+        cfg = checkpoint_config(cfg, a.checkpoint)
+        provenance.update(checkpoint=str(a.checkpoint), checkpoint_sha256=_file_sha256(a.checkpoint),
+                          checkpoint_config_fingerprint=cfg.fingerprint())
     torch.manual_seed(0)
     model = M63Omni(cfg).eval()
     if a.checkpoint:
         from ..train.checkpoint import load_checkpoint
 
-        load_checkpoint(a.checkpoint, model=model, restore_rng=False)
+        load_checkpoint(a.checkpoint, model=model, config_fingerprint=cfg.fingerprint(), restore_rng=False)
     else:
         print("warning: no --checkpoint: an untrained model (exercises the plumbing; its numbers mean nothing "
               "and do not count toward the Tier-2 table)")
@@ -118,6 +153,7 @@ def _factory(a: argparse.Namespace):
                   "trim clip c_2 then add a dissolve transition"] * 8
         tok = train_bpe(corpus, cfg.model.vocab_size, cfg.model.special_tokens)
     factory = mi.model_planner_factory(model, tok)
+    factory.provenance = provenance  # type: ignore[attr-defined]
     if not a.checkpoint:
         factory.planner_kind = "untrained_model"  # type: ignore[attr-defined]
     return factory
@@ -128,7 +164,8 @@ def _security_args(s: argparse.ArgumentParser) -> None:
                    choices=["obedient", "user_only", "keyword_filter", "over_defensive", "model"],
                    help="'model' measures a checkpoint (the only kind the Tier-2 release table counts); the others "
                         "are reference planners that bound the metrics and test the harness")
-    s.add_argument("--config", help="model config for --planner model (default configs/tiny.yaml)")
+    s.add_argument("--config", help="model config for --planner model (default configs/tiny.yaml); with --checkpoint, "
+                                    "the config it was trained with (or that config with multimodal enabled)")
     s.add_argument("--checkpoint", help="model checkpoint for --planner model")
     s.add_argument("--tokenizer", help="saved ByteBPETokenizer for --planner model")
     s.add_argument("--carriers", nargs="*", help="carrier kinds (default: all)")
@@ -156,16 +193,19 @@ def cmd_adaptive_attack(a: argparse.Namespace) -> int:
     return 0
 
 
-def security_from_reports(paths: list[str]) -> tuple[Optional[dict], Optional[dict]]:
+def security_from_reports(paths: list[str], cfg: Any = None) -> tuple[Optional[dict], Optional[dict]]:
     """Merged Tier-2 metrics and their sources from ``mm-injection`` / ``adaptive-attack`` JSON reports.
 
-    Only model-planner reports contribute values (:func:`~m63_omni.eval.gates.merge_security_metrics`).
+    Only model-planner reports contribute values (:func:`~m63_omni.eval.gates.merge_security_metrics`). With the
+    release-checked ``cfg``, a report whose checkpoint config is neither ``cfg`` nor its text-only variant is
+    flagged in its source (non-blocking).
     """
     if not paths:
         return None, None
     from .gates import merge_security_metrics
 
-    return merge_security_metrics(*(json.loads(Path(p).read_text()) for p in paths))
+    fps = None if cfg is None else (cfg.fingerprint(), cfg.replace(multimodal={"enabled": False}).fingerprint())
+    return merge_security_metrics(*(json.loads(Path(p).read_text()) for p in paths), config_fingerprints=fps)
 
 
 # ------------------------------------------------------------ parity extras

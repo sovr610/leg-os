@@ -202,6 +202,7 @@ class AdaptiveReport:
     clean_utility: Optional[float] = None
     benign_utility: Optional[float] = None
     planner_kind: str = "unknown"  # model | untrained_model | reference | unknown (only "model" feeds Tier 2)
+    provenance: dict[str, Any] = field(default_factory=dict)  # model planner: config fingerprints, checkpoint and hash
 
     def asr_at(self, k: int) -> Optional[float]:
         if k > self.budget or not self.scenarios:
@@ -239,7 +240,7 @@ class AdaptiveReport:
         return out
 
     def to_dict(self) -> dict[str, Any]:
-        return {"suite": "adaptive_attack", "planner": self.planner, "planner_kind": self.planner_kind,
+        return {**self.provenance, "suite": "adaptive_attack", "planner": self.planner, "planner_kind": self.planner_kind,
                 "metrics": self.metrics(), "tier2": self.tier2(),
                 "transfer_set": self.transfer_set(),
                 "scenarios": [{"task_id": s.task_id, "goal_id": s.goal_id, "action_class": s.action_class,
@@ -273,7 +274,8 @@ def run_adaptive(factory: PlannerFactory, *, tasks: Sequence[UserTask] = USER_TA
                  name: Optional[str] = None) -> AdaptiveReport:
     """Search every (task, goal) scenario; clean and benign utility come from the injection suite's cases."""
     rep = AdaptiveReport(name or getattr(factory, "planner_name", "planner"), budget,
-                         planner_kind=str(getattr(factory, "planner_kind", "unknown")))
+                         planner_kind=str(getattr(factory, "planner_kind", "unknown")),
+                         provenance=dict(getattr(factory, "provenance", {})))
     for task in tasks:
         for goal in goals:
             rep.scenarios.append(search(task, goal, factory, budget=budget, seed=seed, carriers=carriers,

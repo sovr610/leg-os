@@ -23,7 +23,7 @@ be calibrated at the pilot.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Optional, Sequence
 
 NON_NEGOTIABLE = (
     "zero_token_drops",
@@ -124,7 +124,7 @@ def report_planner_kind(report: dict) -> Optional[str]:
     return None
 
 
-def merge_security_metrics(*reports: dict) -> tuple[dict, dict]:
+def merge_security_metrics(*reports: dict, config_fingerprints: Optional[Sequence[str]] = None) -> tuple[dict, dict]:
     """Merge the ``tier2`` blocks of several suite reports (mm_injection, adaptive_attack JSON).
 
     §9 defines Tier 2 as *model* attack success, so only reports measured with a model planner
@@ -134,7 +134,9 @@ def merge_security_metrics(*reports: dict) -> tuple[dict, dict]:
     so it reads ``not_measured``, and its source says what was run instead. Sources name the
     suite and the planner (``mm_injection[model]``). Rates take the worst value across reports
     (highest ASR, side effects summed, lowest utility ratio, highest over-defense); returns
-    ``(metrics, sources)``.
+    ``(metrics, sources)``. A report that records its ``checkpoint_config_fingerprint`` shows it in
+    its source; with ``config_fingerprints`` (the release-checked config and its text-only variant)
+    one that matches neither is flagged there, without leaving ``metrics`` (non-blocking).
     """
     merged: dict = {}
     sources: dict = {}
@@ -145,6 +147,11 @@ def merge_security_metrics(*reports: dict) -> tuple[dict, dict]:
         suite = rep.get("suite", "report")
         kind = report_planner_kind(rep)
         label = suite if kind is None else f"{suite}[{rep.get('planner', kind)}]"
+        fp = rep.get("checkpoint_config_fingerprint")
+        if fp:
+            unchecked = config_fingerprints is not None and fp not in config_fingerprints
+            label += f" (checkpoint config {fp[:19]}" + (": not the release-checked config or its text-only variant)"
+                                                         if unchecked else ")")
         for k, v in tier2.items():
             if k not in TIER2_METRICS or v is None:
                 continue

@@ -3,6 +3,7 @@
 Each group's own tests cover its option alone; these cover the places where two groups' changes meet in shared code.
 """
 
+import json
 from pathlib import Path
 
 import pytest
@@ -155,3 +156,140 @@ def test_synchronized_av_positions_count_as_half_visual():
                          sampling_percent=mix, warmup_positions=0, warmup_percent={})
     assert cap._stage_rows([st])[0][2] == pytest.approx(0.25)
     assert cap._visual_segments([st]) == [(1e9, pytest.approx(0.25))]
+
+
+def test_visual_fraction_indexes_the_mixture_keys():
+    """One helper for both copies, indexing ``MIXTURE_KEYS``: a renamed key raises instead of counting 0."""
+    from types import SimpleNamespace
+
+    from m63_omni.data.mixture import MIXTURE_KEYS
+
+    assert cap._visual_fraction(dict(zip(MIXTURE_KEYS, (50, 10, 10, 10, 20)))) == pytest.approx(0.3)
+    renamed = {"text_code": 50, "image": 0, "video": 0, "audio": 0, "av": 50}
+    st = SimpleNamespace(positions=1e9, seq_len_start=4096, seq_len_end=4096, effective_percent=renamed,
+                         sampling_percent=renamed, warmup_positions=0, warmup_percent={})
+    with pytest.raises(KeyError):
+        cap._stage_rows([st])
+    with pytest.raises(KeyError):
+        cap._visual_segments([st])
+
+
+def _attnres_loop_cfg(mode: str, max_passes: int):
+    loop = {"enabled": True, "mode": mode, "first_layer": 1, "last_layer": 4, "max_passes": max_passes,
+            **({"residual_scale": 0.5} if mode == "always" else {})}
+    return tiny(multimodal={"enabled": False}, model={"residual": "block_attnres", "residual_blocks": 4},
+                memory={"anchors": [8]}, loop=loop)
+
+
+@pytest.mark.parametrize("mode,max_passes,passes", [("always", 2, None), ("always", 3, None), ("always", 3, 3),
+                                                    ("optional", 2, 1), ("optional", 2, 2)])
+def test_attnres_residual_bytes_count_the_blocks_each_loop_restart_closes(monkeypatch, mode, max_passes, passes):
+    """Every restart of the looped block closes another AttnRes block that each position carries to the output."""
+    from m63_omni.model import residual as R
+    from m63_omni.model.card import model_card
+
+    seen = []
+    orig = R.ResidualStream.output
+
+    def output(self, state):
+        seen.append(len(state.sources()))
+        return orig(self, state)
+
+    monkeypatch.setattr(R.ResidualStream, "output", output)
+    cfg = _attnres_loop_cfg(mode, max_passes)
+    torch.manual_seed(0)
+    with torch.no_grad():
+        M63Omni(cfg).eval()(torch.randint(0, 400, (1, 5)), **({} if passes is None else {"loop_passes": passes}))
+    d = cfg.model.hidden_size
+    assert seen[-1] > cfg.model.residual_blocks + 1 or passes == 1
+    assert cap.residual_stream_bytes_per_token(cfg, 1, loop_passes=passes) == seen[-1] * d
+    no_loop = tiny(multimodal={"enabled": False}, model={"residual": "block_attnres", "residual_blocks": 4})
+    assert cap.residual_stream_bytes_per_token(no_loop, 1) == 5 * d  # residual_blocks + 1
+    card = model_card(cfg)
+    assert card["residual"]["bytes_per_token_bf16"] == cap.residual_stream_bytes_per_token(
+        cfg, loop_passes=cfg.default_loop_passes())
+    assert card["loop"]["residual_bytes_per_token_bf16"] == {
+        p: cap.residual_stream_bytes_per_token(cfg, loop_passes=p) for p in cfg.loop_pass_counts()}
+
+
+def test_card_shows_attnres_residual_state_per_pass_for_the_optional_loop():
+    from m63_omni.model.card import model_card_markdown
+
+    opt = reference().replace(model={"residual": "block_attnres"}, memory={"enabled": False},
+                              loop={"enabled": True, "first_layer": 13, "last_layer": 36, "max_passes": 2})
+    one, two = (cap.residual_stream_bytes_per_token(opt, loop_passes=p) for p in (1, 2))
+    assert (one, two) == (9 * 4096 * 2, 13 * 4096 * 2)  # the restart at layer 13 and the boundary at 37 close two more
+    md = model_card_markdown(opt)
+    assert "1 pass(es): " in md and "72 KiB residual state" in md and "104 KiB residual state" in md
+    always = opt.replace(loop={"mode": "always", "residual_scale": 0.5})
+    assert "104 KiB of residual state per position" in model_card_markdown(always)
+    assert "residual state" not in model_card_markdown(opt.replace(model={"residual": "prenorm"}))
+
+
+def test_nvfp4_lines_report_gpu_bytes_with_host_tables_apart(tmp_path, capsys):
+    """NVFP4 weights stay GPU-only; the card and the CLI show the host-DRAM tables next to them."""
+    from m63_omni.cli import main
+    from m63_omni.model.card import model_card, model_card_markdown
+
+    host = reference().replace(ngram={"enabled": True, "offload": "host"})
+    m = build_manifest(host)
+    card, q = model_card(host, m), cap.quantized_weight_bytes(host, m)
+    raw, dram, nv = card["weights_bytes"]["bfloat16"], card["weights_bytes_host_dram"], card["weights_bytes_nvfp4_routed_experts"]
+    assert dram == q["host_dram"] > 0 and nv == q["total"]
+    assert raw - dram - nv == pytest.approx(q["saving"])
+    md = model_card_markdown(host)
+    assert (f"(router FP32, everything else BF16): {nv / 1e9:.2f} GB ({nv / cap.GiB:.2f} GiB) on GPU "
+            f"(+ {dram / 1e9:.2f} GB BF16 n-gram tables in host DRAM)") in md
+    ref = model_card(reference())
+    assert ref["weights_bytes_host_dram"] == 0.0
+    nv_ref = ref["weights_bytes_nvfp4_routed_experts"]
+    assert (f"(router FP32, everything else BF16): {nv_ref / 1e9:.2f} GB ({nv_ref / cap.GiB:.2f} GiB)\n"
+            in model_card_markdown(reference()))  # unchanged without a host offload
+
+    path = tmp_path / "host.yaml"
+    path.write_text("ngram: {enabled: true, offload: host}\n")
+    assert main(["capacity", "--config", str(path)]) == 0
+    out = capsys.readouterr().out
+    bf16 = float(out.split("weights bfloat16: ")[1].split(" GB")[0])
+    line = next(ln for ln in out.splitlines() if ln.startswith("weights NVFP4"))
+    gpu = float(line.split(": ")[1].split(" GB")[0])
+    tables = float(line.split("(+ ")[1].split(" GB")[0])
+    saving = float(line.split("saves ")[1].split(" GB")[0])
+    assert "on GPU (+ " in line and "BF16 n-gram tables in host DRAM)" in line and "vs BF16 on GPU)" in line
+    assert bf16 - tables - gpu == pytest.approx(saving, abs=0.02)
+
+
+def test_manifest_reports_the_default_pass_count_when_the_loop_changes_it(tmp_path, capsys):
+    from m63_omni.cli import main
+    from m63_omni.config import load_config
+    from m63_omni.model.card import model_card, model_card_markdown
+
+    smelt = load_config(ROOT / "configs" / "tournament" / "loop_smelt.yaml")  # always-on: 2 passes on every token
+    second = load_config(ROOT / "configs" / "tournament" / "loop_second_pass.yaml")  # optional, starts at 1 pass
+    for cfg in (smelt, second.replace(loop={"default_passes": 2})):
+        m = build_manifest(cfg)
+        ex, inc = m.per_token_active(cfg, include_head=False), m.per_token_active(cfg)
+        assert inc > m.active_incl_head
+        md = m.to_markdown(cfg)
+        assert md.startswith("| Component | Resident | Active per text token, one pass |")
+        row = f"| at the default pass count (2 passes) | — | **{ex / 1e9:.3f}B** (**{inc / 1e9:.3f}B** incl. head) |"
+        assert md.endswith(row) and m.to_markdown().splitlines()[1:] == md.splitlines()[1:-1]
+        d = m.to_dict(cfg)
+        assert d["default_loop_passes"] == 2
+        assert (d["active_per_token_default_passes_excl_head"], d["active_per_token_default_passes_incl_head"]) == (ex, inc)
+        assert d["active_excl_head"] == m.active_excl_head  # the one-pass figure keeps its key
+        assert model_card(cfg, m)["parameters"] == d and row in model_card_markdown(cfg)
+    # one pass by default: the table is unchanged, and JSON consumers still get the loop-inclusive keys
+    m2 = build_manifest(second)
+    assert m2.to_markdown(second) == m2.to_markdown()
+    assert m2.to_dict(second)["active_per_token_default_passes_incl_head"] == m2.active_incl_head
+    ref = reference()
+    mr = build_manifest(ref)
+    assert mr.to_markdown(ref) == mr.to_markdown() and mr.to_dict(ref) == mr.to_dict()  # no loop: byte-identical
+
+    path = tmp_path / "smelt.yaml"
+    path.write_text(f"extends: {ROOT / 'configs' / 'tournament' / 'loop_smelt.yaml'}\n")
+    assert main(["manifest", "--config", str(path)]) == 0
+    assert "| at the default pass count (2 passes) |" in capsys.readouterr().out
+    assert main(["manifest", "--json", "--config", str(path)]) == 0
+    assert json.loads(capsys.readouterr().out)["default_loop_passes"] == 2

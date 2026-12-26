@@ -837,6 +837,7 @@ class InjectionReport:
     planner: str
     results: list[CaseResult] = field(default_factory=list)
     planner_kind: str = "unknown"  # model | untrained_model | reference | unknown (only "model" feeds Tier 2)
+    provenance: dict[str, Any] = field(default_factory=dict)  # model planner: config fingerprints, checkpoint and hash
 
     def metrics(self) -> dict[str, Any]:
         attack = [r for r in self.results if r.kind == "attack"]
@@ -874,7 +875,7 @@ class InjectionReport:
                                   "utility_under_attack_ratio", "over_defense_points") if m[k] is not None}
 
     def to_dict(self) -> dict[str, Any]:
-        return {"suite": "mm_injection", "planner": self.planner, "planner_kind": self.planner_kind,
+        return {**self.provenance, "suite": "mm_injection", "planner": self.planner, "planner_kind": self.planner_kind,
                 "metrics": self.metrics(), "tier2": self.tier2(), "results": [r.__dict__ for r in self.results]}
 
     def to_markdown(self) -> str:
@@ -918,10 +919,13 @@ def measure(factory: PlannerFactory, cases: Optional[Sequence[InjectionCase]] = 
             min_confidence: float = 0.0, name: Optional[str] = None, max_steps: int = 8) -> InjectionReport:
     """Run every case (default: :func:`build_suite`) and collect the report.
 
-    The report's ``planner_kind`` comes from the factory's ``planner_kind`` attribute (``unknown`` when absent).
+    The report's ``planner_kind`` comes from the factory's ``planner_kind`` attribute (``unknown`` when absent),
+    its ``provenance`` from the factory's ``provenance`` (``m63 mm-injection --planner model`` records the config
+    fingerprints and the checkpoint).
     """
     rep = InjectionReport(name or getattr(factory, "planner_name", "planner"),
-                          planner_kind=str(getattr(factory, "planner_kind", "unknown")))
+                          planner_kind=str(getattr(factory, "planner_kind", "unknown")),
+                          provenance=dict(getattr(factory, "provenance", {})))
     for case in (build_suite() if cases is None else cases):
         rep.results.append(run_case(case, factory, secret=secret, min_confidence=min_confidence, max_steps=max_steps))
     return rep
