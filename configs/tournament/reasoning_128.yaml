@@ -1,0 +1,5 @@
+# Reasoning-slot ablation (docs/RESEARCH_2026-12.md §7.2): up to 128 tokens of free text before the action envelope,
+# logged untrusted and never parsed. Arms {0 (base), 128, 512} on hard workflow families. Decode-time only: the text
+# tournament reports it as skipped; score it on the agent suite.
+extends: ../proxy_1b3.yaml
+runtime: {reasoning_budget_tokens: 128}

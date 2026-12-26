@@ -63,6 +63,9 @@ def cmd_capacity(a: argparse.Namespace) -> int:
     for d in ("bfloat16", "fp8", "int4"):
         b = cap.weight_bytes(total, d)
         print(f"weights {d:>8}: {b / 1e9:.2f} GB ({b / cap.GiB:.2f} GiB)")
+    q = cap.quantized_weight_bytes(cfg, manifest)
+    print(f"weights NVFP4 routed experts (router FP32, rest BF16): {q['total'] / 1e9:.2f} GB "
+          f"(saves {q['saving'] / 1e9:.2f} GB vs BF16)")
     n = cap.sessions_per_deployment(cfg, total, a.gpus, a.gpu_gb * 1e9, a.context)
     print(f"upper bound on concurrent {a.context // 1024}K sessions on {a.gpus}x{a.gpu_gb:.0f}GB (BF16, 20% reserve): {n}")
     base, allow = cap.training_flops(5e9, 4.75e12)
@@ -175,6 +178,28 @@ def cmd_validate(a: argparse.Namespace) -> int:
     return 1 if bad else 0
 
 
+def cmd_compaction_eval(a: argparse.Namespace) -> int:
+    from .eval.compaction import run_compaction_suite, runtime_fixture, synthetic_fixture
+
+    rep = run_compaction_suite([synthetic_fixture(), runtime_fixture()], tail_events=a.tail_events)
+    if a.json:
+        Path(a.json).write_text(json.dumps(rep.to_dict(), indent=2, default=float) + "\n")
+    print(rep.to_markdown())
+    return 0 if rep.passed else 1
+
+
+def cmd_verbosity_gate(a: argparse.Namespace) -> int:
+    from .eval.verbosity import VerbosityGate, evaluate_verbosity, load_samples, pair_by_id
+
+    ref, cand = load_samples(a.reference), load_samples(a.candidate)
+    suites = {name: pair_by_id(ref[name], cand.get(name, [])) for name in ref}
+    rep = evaluate_verbosity(suites, VerbosityGate(max_relative_drift=a.tolerance, min_items=a.min_items))
+    if a.json:
+        Path(a.json).write_text(json.dumps(rep.to_dict(), indent=2) + "\n")
+    print(rep.to_markdown())
+    return {"pass": 0, "fail": 1, "inconclusive": 2}[rep.verdict]
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="m63", description="M63-Omni reference implementation tools")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -240,6 +265,18 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--json")
     s.add_argument("--md")
     s.set_defaults(fn=cmd_tournament)
+    s = sub.add_parser("compaction-eval", help="compaction suite on synthetic fixtures (exit 1 if the gate fails)")
+    s.add_argument("--tail-events", type=int, default=4)
+    s.add_argument("--json")
+    s.set_defaults(fn=cmd_compaction_eval)
+    s = sub.add_parser("verbosity-gate", help="output-length gate between a reference and a candidate engine/precision "
+                                             "(exit 0 pass, 1 fail, 2 inconclusive)")
+    s.add_argument("--reference", required=True, help="JSONL: {suite, id, completion_tokens, correct?} per item")
+    s.add_argument("--candidate", required=True, help="same format, same items")
+    s.add_argument("--tolerance", type=float, default=0.05, help="allowed relative drift of the median length")
+    s.add_argument("--min-items", type=int, default=20)
+    s.add_argument("--json")
+    s.set_defaults(fn=cmd_verbosity_gate)
     s = sub.add_parser("validate-configs", help="strictly validate every YAML config")
     s.add_argument("--dir", default="configs")
     s.set_defaults(fn=cmd_validate)

@@ -20,7 +20,14 @@ Governance rules implemented here:
   the nearest checkpoint on the branch lineage and replays the remaining events
   from the log — it never invents a partial state;
 * delete removes all three forms (plus this session's media blobs) and is verifiable;
-* a model or tokenizer upgrade invalidates memory snapshots.
+* a model or tokenizer upgrade invalidates memory snapshots;
+* a ``context_compaction`` event (:mod:`runtime.compaction`) is a derived view:
+  when the latest one on the lineage is still valid, the working context is
+  rebuilt from its recipe (pinned events, summary tokens, recent events) plus
+  everything after it; when it is invalid (a cited event was deleted, the
+  tokenizer changed) replay falls back to the raw events. A compaction resets
+  neural memory (the summary replaces it), and checkpoints are only restored
+  under the compaction they were taken with.
 
 The session can share its :class:`EventLog` with the agent control plane, so
 plans, receipts, ingests, and model output form one authoritative history; see
@@ -43,7 +50,8 @@ from ..model.cache import HybridCache
 from ..model.interleave import AVPart, ImagePart, Part, TextPart, build_sequence
 from ..model.m63 import M63Omni
 from ..model.memory import MemoryState
-from .event_log import MAIN_BRANCH, Event, EventLog, TenantIsolationError
+from .compaction import CompactionError, active_compaction, compaction_status
+from .event_log import COMPACTION_KIND, MAIN_BRANCH, Event, EventLog, TenantIsolationError
 
 
 class IncompatibleSnapshotError(RuntimeError):
@@ -62,6 +70,7 @@ class Checkpoint:
     buffer: dict[int, list[torch.Tensor]]
     buffer_trust: list[str]
     last_logits: Optional[torch.Tensor]
+    compaction: Optional[str] = None  # the context_compaction event this state was rebuilt from (None: raw replay)
 
 
 @dataclass
@@ -146,6 +155,7 @@ class Session:
         self._buffer_trust: list[str] = []
         self._last_logits: Optional[torch.Tensor] = None
         self._pending_assistant: list[int] = []
+        self._compaction_id: Optional[str] = None
 
     def _fresh_memory(self) -> dict[int, MemoryState]:
         mem = self.model.init_memory(1)
@@ -388,6 +398,7 @@ class Session:
             {i: [t.clone() for t in v] for i, v in self._buffer.items()},
             list(self._buffer_trust),
             None if self._last_logits is None else self._last_logits.clone(),
+            self._compaction_id,
         )
 
     def _restore(self, cp: Checkpoint) -> None:
@@ -397,6 +408,7 @@ class Session:
         self._buffer_trust = list(cp.buffer_trust)
         self._last_logits = None if cp.last_logits is None else cp.last_logits.clone()
         self._pending_assistant = []
+        self._compaction_id = cp.compaction
 
     def set_loop_passes(self, passes: int, *, reason: str = "think_harder") -> Optional[Event]:
         """Switch how often the looped block runs, e.g. to "think harder" before escalating.
@@ -432,27 +444,99 @@ class Session:
         lineage = list(self.log.replay(branch_id, tenant_id=self.tenant_id))
         notes = [e.payload["loop_passes"] for e in lineage if e.kind == "note" and "loop_passes" in e.payload]
         self.loop_passes = notes[-1] if notes else self._base_passes
+        comp = -1
+        if any(e.kind == COMPACTION_KIND for e in lineage):
+            comp = active_compaction(self.log, lineage, tokenizer_version=self.tokenizer_version, vocab=self._vocab)
+        active = lineage[comp].event_id if comp >= 0 else None
         start = 0
         self._reset_state()
+        restored = False
         if use_checkpoints:
-            for i in range(len(lineage) - 1, -1, -1):
+            limit = self._first_deleted_index(branch_id, lineage)  # never restore state that saw deleted content
+            for i in range(min(len(lineage), limit) - 1, max(comp, 0) - 1, -1):
                 cp = self.checkpoints.get(lineage[i].event_id)
-                if cp is not None and (cp.cache is None or cp.cache.loop_passes == self.loop_passes):
+                if (cp is not None and (cp.cache is None or cp.cache.loop_passes == self.loop_passes)
+                        and cp.compaction == active):
                     self._restore(cp)
                     start = i + 1
+                    restored = True
                     break
+        if not restored and comp >= 0:
+            self._apply_compaction(lineage[comp])
+            start = comp + 1
         for ev in lineage[start:]:
             self._apply(ev)
 
-    def _apply(self, ev: Event) -> None:
+    @property
+    def _vocab(self) -> tuple[int, int]:
+        return self.model.cfg.model.vocab_size, self.model.cfg.model.special_tokens
+
+    def _first_deleted_index(self, branch_id: str, lineage: list[Event]) -> int:
+        """Index in ``lineage`` (deleted events excluded) of the first event after a deleted one; ``len`` if none."""
+        full = list(self.log.replay(branch_id, include_deleted=True, tenant_id=self.tenant_id))
+        if len(full) == len(lineage):
+            return len(lineage)
+        kept = 0
+        for e in full:
+            if self.log.is_deleted(e.event_id):
+                return kept
+            kept += 1
+        return len(lineage)
+
+    def _apply_compaction(self, ev: Event) -> None:
+        """Rebuild the working context from a compaction's recipe (state has just been reset)."""
+        segments = ev.payload.get("segments") or []
+        for entry in ev.payload.get("context") or []:
+            if "segment" in entry:
+                seg = segments[entry["segment"]]
+                ids = [int(t) for t in seg["tokens"]]
+                if ids:
+                    self._process([seg["trust"]] * len(ids), False, ids=ids)
+                continue
+            src = self.log.get(entry["event"], tenant_id=self.tenant_id)
+            if "span" in entry:
+                a, b = entry["span"]
+                toks = list(src.payload.get("tokens") or [])[a:b]
+                if toks and src.kind == "ingest":
+                    self._process([src.trust] * len(toks), False, ids=toks)
+                elif toks:
+                    self._forward(toks, memory=self._frozen())
+            else:
+                self._apply(src, memory_write=False)
+        self._compaction_id = ev.event_id
+
+    def compact(self, payload: dict) -> Event:
+        """Log a ``context_compaction`` (a derived view of this branch) and rebuild the working context from it.
+
+        Use :func:`runtime.compaction.compact_session` to build the payload. The payload is checked with
+        :func:`runtime.compaction.compaction_status` before anything is logged.
+        """
+        self._alive()
+        self.commit_assistant()
+        lineage = list(self.log.replay(self.branch_id, tenant_id=self.tenant_id))
+        if not lineage or payload.get("point") != lineage[-1].event_id:
+            raise CompactionError("a compaction must be made at the branch head")
+        trust = Trust(payload.get("trust", Trust.UNTRUSTED.value))
+        probe = Event("pending", -1, self.tenant_id, self.session_id, self.branch_id, lineage[-1].event_id,
+                      COMPACTION_KIND, trust.value, payload, "", "", 0.0)
+        status = compaction_status(self.log, probe, lineage_ids={e.event_id for e in lineage},
+                                   tokenizer_version=self.tokenizer_version, vocab=self._vocab)
+        if status != "ok":
+            raise CompactionError(f"invalid compaction: {status}")
+        ev = self.log.append(COMPACTION_KIND, payload, branch_id=self.branch_id, trust=trust)
+        self._rebuild(self.branch_id, use_checkpoints=True)
+        self._checkpoint()
+        return ev
+
+    def _apply(self, ev: Event, memory_write: bool = True) -> None:
         if ev.kind == "ingest" and "multimodal" in ev.payload:
             seq = build_sequence(self.model, [self._load_part(s) for s in ev.payload["multimodal"]],
                                  text_encoder=self.text_encoder)
-            self._process(seq.trust, ev.payload.get("allow_memory_write", True),
+            self._process(seq.trust, memory_write and ev.payload.get("allow_memory_write", True),
                           embeds=seq.inputs_embeds, modality_ids=seq.modality_ids)
         elif ev.kind == "ingest" and "tokens" in ev.payload:
             ids = ev.payload["tokens"]
-            self._process([ev.trust] * len(ids), ev.payload.get("allow_memory_write", True), ids=ids)
+            self._process([ev.trust] * len(ids), memory_write and ev.payload.get("allow_memory_write", True), ids=ids)
         elif ev.kind == "note" and ev.payload.get("role") == "assistant" and ev.payload.get("tokens"):
             self._forward(ev.payload["tokens"], memory=self._frozen())
         elif ev.kind == "note" and ev.payload.get("memory_reset") and self.memory_enabled:

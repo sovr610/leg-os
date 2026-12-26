@@ -8,12 +8,21 @@ always available (``draft_tokens=0``) and must produce identical greedy output.
 
 Speed must be reported as completed-response latency under mixed traffic, not
 accepted tokens per step (§14); :class:`SpecStats` records both.
+
+**Adaptive draft length** (``docs/RESEARCH_2026-12.md`` §11, Track G G4): with an
+:class:`AdaptiveDraftPolicy` (or ``mtp.adaptive_draft``), each step drafts ``k`` tokens
+chosen from online, per-depth acceptance statistics and a cost model of the
+verification step, capped by ``draft_tokens``. ``k`` depends only on earlier steps,
+never on the current step's drafts, so greedy output is still identical to the
+target-only path and sampled output still has the target distribution (speculative
+sampling is exact for any draft length fixed before drafting).
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Callable, Optional, Sequence, Union
 
 import torch
 
@@ -31,10 +40,123 @@ class SpecStats:
     target_forwards: int = 0
     mtp_positions: int = 0  # MTP positions computed (the work the MTP cache removes)
     accept_history: list[int] = field(default_factory=list)
+    draft_history: list[int] = field(default_factory=list)  # drafts per verification step (varies when adaptive)
+
+    @property
+    def mean_acceptance_length(self) -> float:
+        """Tokens emitted per verification step (accepted drafts + the target's own token)."""
+        return (self.accepted + self.steps) / self.steps if self.steps else 0.0
 
     @property
     def acceptance_rate(self) -> float:
         return self.accepted / self.drafted if self.drafted else 0.0
+
+
+def expected_distinct_experts(routed: int, top_k: int, tokens: int) -> float:
+    """Expected distinct routed experts ``tokens`` tokens select under uniform routing: N(1 - (1 - k/N)^n) (MoESD)."""
+    if tokens <= 0:
+        return 0.0
+    return routed * (1.0 - (1.0 - top_k / routed) ** tokens)
+
+
+def moe_verify_cost(model: M63Omni, k: int, *, batch: int = 1, manifest=None) -> float:
+    """Weight bytes one verification step with ``k`` drafts reads, relative to plain decoding (1.0 at ``k = 0``).
+
+    Memory-bound decoding at small batch: the dense active weights and the LM head are read once per step,
+    each MoE layer reads every distinct routed expert the step's ``batch * (k + 1)`` tokens select, and each
+    draft runs one MTP depth plus the head. Uniform routing ignores expert reuse between neighbouring tokens,
+    so real costs are lower (``docs/RESEARCH_2026-12.md`` §11: k=1 ~ +35% bytes, k=3 ~ 2x at reference shape).
+    """
+    from ..model.manifest import build_manifest
+
+    cfg = model.cfg
+    m = manifest if manifest is not None else build_manifest(cfg, model)
+    N, top_k, L = cfg.moe.routed_experts, cfg.moe.top_k, cfg.model.layers
+    per_expert = m.resident["routed_experts"] / (L * N)
+    dense = m.active_incl_head - m.active["routed_experts"]
+    modules = 1 if cfg.mtp.share_weights else max(cfg.mtp.layers, 1)
+    draft = (m.resident["mtp"] / modules + m.head) if cfg.mtp.enabled else 0.0
+
+    def step(n_tokens: int) -> float:
+        return dense + L * per_expert * expected_distinct_experts(N, top_k, n_tokens)
+
+    return (step(batch * (k + 1)) + k * draft) / step(batch)
+
+
+@dataclass
+class AdaptiveDraftPolicy:
+    """Chooses each step's draft length from acceptance statistics (vLLM-style adaptive verification).
+
+    Per-depth conditional acceptance rates are tracked online (exponentially decayed counts with a Beta
+    prior). Draft ``j`` survives with ``s_j = a_1 ... a_j``, so a step with ``k`` drafts emits
+    ``E(k) = 1 + s_1 + ... + s_k`` tokens on average; the policy picks ``k`` in ``[min_draft, max_draft]``
+    maximising ``E(k) / step_cost(k)`` (ties to the smaller ``k``). Every ``explore_every`` steps it drafts
+    ``max_draft`` so deeper depths keep fresh statistics. Choices depend only on past steps.
+    """
+
+    max_draft: int
+    min_draft: int = 1
+    step_cost: Callable[[int], float] = lambda k: 1.0 + 0.25 * k
+    prior_accept: float = 0.6
+    prior_strength: float = 2.0
+    decay: float = 0.9
+    explore_every: int = 16
+    _succ: list[float] = field(default_factory=list, repr=False)
+    _trials: list[float] = field(default_factory=list, repr=False)
+    _steps: int = field(default=0, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.max_draft < 1 or not 0 <= self.min_draft <= self.max_draft:
+            raise ValueError("need max_draft >= 1 and 0 <= min_draft <= max_draft")
+        if not 0 < self.prior_accept < 1 or self.prior_strength <= 0 or not 0 < self.decay <= 1:
+            raise ValueError("prior_accept in (0, 1), prior_strength > 0 and decay in (0, 1] are required")
+        self._succ = [0.0] * self.max_draft
+        self._trials = [0.0] * self.max_draft
+
+    @classmethod
+    def for_model(cls, model: M63Omni, *, max_draft: Optional[int] = None, min_draft: Optional[int] = None,
+                  batch: int = 1, **kw) -> "AdaptiveDraftPolicy":
+        """A policy with the MoE expert-byte cost model of ``model`` (cap: ``mtp.draft_tokens``)."""
+        mtp = model.cfg.mtp
+        cap = mtp.draft_tokens if max_draft is None else max_draft
+        low = min(mtp.adaptive_min_draft, cap) if min_draft is None else min_draft
+        from ..model.manifest import build_manifest
+
+        man = build_manifest(model.cfg, model)
+        costs = [moe_verify_cost(model, k, batch=batch, manifest=man) for k in range(cap + 1)]
+        return cls(cap, low, step_cost=costs.__getitem__, **kw)
+
+    def acceptance(self) -> list[float]:
+        """Current conditional acceptance estimate per depth."""
+        a, n = self.prior_accept * self.prior_strength, self.prior_strength
+        return [(s + a) / (t + n) for s, t in zip(self._succ, self._trials)]
+
+    def survival(self) -> list[float]:
+        out, s = [], 1.0
+        for a in self.acceptance():
+            s *= a
+            out.append(s)
+        return out
+
+    def expected_tokens(self, k: int) -> float:
+        return 1.0 + sum(self.survival()[:k])
+
+    def choose(self) -> int:
+        self._steps += 1
+        if self.explore_every and self._steps % self.explore_every == 0:
+            return self.max_draft
+        best_k, best = self.min_draft, -math.inf
+        for k in range(self.min_draft, self.max_draft + 1):
+            v = self.expected_tokens(k) / self.step_cost(k)
+            if v > best + 1e-12:
+                best_k, best = k, v
+        return best_k
+
+    def update(self, drafted: int, accepted: int) -> None:
+        """Record a step: depths ``1..accepted`` were accepted, depth ``accepted + 1`` (if drafted) was rejected."""
+        for j in range(min(drafted, accepted + 1)):
+            self._succ[j] = self.decay * self._succ[j] + (1.0 if j < accepted else 0.0)
+            self._trials[j] = self.decay * self._trials[j] + 1.0
 
 
 def _sample(logits: torch.Tensor, temperature: float, gen: Optional[torch.Generator]) -> torch.Tensor:
@@ -138,11 +260,14 @@ def generate(
     eos_id: Optional[int] = None,
     use_mtp_cache: bool = True,
     loop_passes: Optional[int] = None,
+    adaptive: Union[None, bool, AdaptiveDraftPolicy] = None,
 ) -> tuple[torch.Tensor, HybridCache, SpecStats]:
     """Generate for a single sequence (B=1). Returns (new token IDs [n], final cache, stats).
 
     Neural memory is read-only throughout (states are marked frozen).
     ``use_mtp_cache=False`` selects the full-recompute drafter (the reference).
+    ``adaptive``: an :class:`AdaptiveDraftPolicy`, ``True`` for one built from the model, ``False`` for a fixed
+    ``draft_tokens``; ``None`` follows ``mtp.adaptive_draft``. ``draft_tokens`` caps the adaptive choice.
     """
     if prompt_ids.shape[0] != 1:
         raise ValueError("reference speculative decoder supports batch size 1")
@@ -150,6 +275,7 @@ def generate(
         raise ValueError("model has no MTP module")
     if model.mtp is not None and draft_tokens > model.mtp.depth:
         raise ValueError(f"draft_tokens={draft_tokens} exceeds the trained MTP depth {model.mtp.depth}")
+    policy = _resolve_policy(model, draft_tokens, adaptive)
     frozen = None
     if memory is not None:
         frozen = {i: MemoryState(**{**s.__dict__, "frozen": True}) for i, s in memory.items()}
@@ -177,6 +303,8 @@ def generate(
             hist_ids.append(int(next_tok))
             break
         k = min(draft_tokens, max_new_tokens - len(produced))
+        if policy is not None and k:
+            k = min(k, policy.choose())
         H = torch.cat(hist_h, 0)
         if k == 0:
             drafts, q_probs = [], []
@@ -196,6 +324,9 @@ def generate(
         n_acc, replacement = _verify(o.logits[0], drafts, q_probs, temperature, generator)
         stats.accepted += n_acc
         stats.accept_history.append(n_acc)
+        stats.draft_history.append(len(drafts))
+        if policy is not None and drafts:
+            policy.update(len(drafts), n_acc)
         accepted = [int(next_tok)] + drafts[:n_acc]
         if n_acc == len(drafts):
             cache = o.cache
@@ -216,6 +347,24 @@ def generate(
             break
     produced = produced[:max_new_tokens]
     return torch.tensor(produced, dtype=torch.long), cache, stats
+
+
+def _resolve_policy(model: M63Omni, draft_tokens: int,
+                    adaptive: Union[None, bool, AdaptiveDraftPolicy]) -> Optional[AdaptiveDraftPolicy]:
+    if adaptive is None:
+        adaptive = model.cfg.mtp.adaptive_draft
+    if isinstance(adaptive, AdaptiveDraftPolicy):
+        if model.mtp is None or adaptive.max_draft > model.mtp.depth:
+            raise ValueError(f"adaptive max_draft={adaptive.max_draft} exceeds the trained MTP depth")
+        return adaptive
+    if not adaptive or not draft_tokens:
+        return None
+    return AdaptiveDraftPolicy.for_model(model, max_draft=draft_tokens)
+
+
+def acceptance_lengths(stats: Sequence[SpecStats]) -> list[float]:
+    """Mean acceptance length per run (for the post-quantisation acceptance gate)."""
+    return [s.mean_acceptance_length for s in stats]
 
 
 def _draft(model: M63Omni, hidden: torch.Tensor, ids: list[int], k: int, temperature: float,

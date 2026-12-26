@@ -12,7 +12,11 @@ Properties enforced here:
   creates or restores a named branch instead of destructively reversing state;
 * tenant isolation: every read checks the caller's tenant;
 * verified deletion: payloads are purged, a tombstone event is appended, and
-  :meth:`EventLog.verify_deleted` proves the content is gone.
+  :meth:`EventLog.verify_deleted` proves the content is gone;
+* derived views: a ``context_compaction`` event (``runtime.compaction``) is never
+  a source of truth. It cites every event it summarises or keeps; nothing that
+  folds the log for state reads it, and deleting any cited event deletes the
+  compaction with it (the tombstone lists it under ``cascaded``).
 """
 
 from __future__ import annotations
@@ -42,8 +46,20 @@ EVENT_KINDS = frozenset(
         "final",
         "delete",
         "note",
+        "context_compaction",  # derived view of the working context (runtime.compaction); never authoritative
     }
 )
+COMPACTION_KIND = "context_compaction"
+
+
+def compaction_cited_ids(payload: dict) -> set[str]:
+    """Every event a ``context_compaction`` payload depends on: covered, pinned, kept and recent events."""
+    if not isinstance(payload, dict):
+        return set()
+    ids = set((payload.get("covers") or {}).get("event_ids") or [])
+    for key in ("pinned", "kept", "recent"):
+        ids.update(payload.get(key) or [])
+    return {i for i in ids if isinstance(i, str)}
 
 
 class TenantIsolationError(PermissionError):
@@ -306,10 +322,20 @@ class EventLog:
         ids = list(event_ids)
         with self._lock:
             for eid in ids:
-                ev = self.get(eid)
+                self.get(eid)  # unknown IDs fail before anything is purged
+            gone = set(ids) | self._deleted
+            # Derived views go with what they cite: a compaction that summarises or keeps a deleted event
+            # would otherwise carry its content forward (RESEARCH_2026-12.md §7.3 governance).
+            cascaded = [e for e in self._order if e not in gone and self._events[e].kind == COMPACTION_KIND
+                        and compaction_cited_ids(self._events[e].payload) & gone]
+            for eid in ids + cascaded:
+                ev = self._events[eid]
                 self._events[eid] = Event(**{**ev.to_dict(), "payload": dict(DELETED_PAYLOAD)})
                 self._deleted.add(eid)
-            tomb = self.append("delete", {"deleted_events": ids, "reason": reason})
+            payload: dict[str, Any] = {"deleted_events": ids, "reason": reason}
+            if cascaded:
+                payload["cascaded"] = cascaded
+            tomb = self.append("delete", payload)
             self._rewrite()
             return tomb
 

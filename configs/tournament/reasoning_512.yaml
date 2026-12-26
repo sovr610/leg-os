@@ -1,0 +1,4 @@
+# Reasoning-slot ablation (docs/RESEARCH_2026-12.md §7.2): the 512-token arm. Decode-time only: the text tournament
+# reports it as skipped; score it on the agent suite.
+extends: ../proxy_1b3.yaml
+runtime: {reasoning_budget_tokens: 512}

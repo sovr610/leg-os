@@ -43,10 +43,13 @@ def model_card(cfg: M63Config, manifest: ParameterManifest | None = None) -> dic
         "gdn_state_bytes_bf16": cap.gdn_state_bytes(cfg),
         "memory_state_bytes_bf16": cap.memory_state_bytes(cfg),
         "weights_bytes": {d: cap.weight_bytes(total, d) for d in ("bfloat16", "fp8", "int4")},
+        "weights_bytes_nvfp4_routed_experts": cap.quantized_weight_bytes(cfg, m)["total"],
         "training_flops_reference": {"dense_6ND": flops, "with_30pct_allowance": flops_allow},
         "training_compute": cap.training_compute(cfg, manifest=m).to_dict(),
         "mtp": {"depth": cfg.mtp.layers if cfg.mtp.enabled else 0, "draft_tokens": cfg.mtp.draft_tokens,
-                "share_weights": cfg.mtp.share_weights},
+                "share_weights": cfg.mtp.share_weights, "adaptive_draft": cfg.mtp.adaptive_draft},
+        "session": {"compaction": cfg.runtime.compaction, "compactor": cfg.runtime.compactor,
+                    "reasoning_budget_tokens": cfg.runtime.reasoning_budget_tokens},
         "loop": None if not cfg.loop.enabled else {
             "layers": [cfg.loop.first_layer, cfg.loop.last_layer], "max_passes": cfg.loop.max_passes,
             "default_passes": cfg.loop.default_passes,
@@ -65,6 +68,15 @@ def _loop_lines(loop: dict | None) -> list[str]:
     return [f"- Second-pass loop: layers {loop['layers'][0]}-{loop['layers'][1]} run up to {loop['max_passes']}x "
             f"(sessions start at {loop['default_passes']}); "
             + "; ".join(f"{p} pass(es): {a[p] / 1e9:.2f}B active, {kv[p] / 1024:.0f} KiB KV/token" for p in sorted(a))]
+
+
+def _session_lines(sess: dict) -> list[str]:
+    out = []
+    if sess["compaction"]:
+        out.append(f"- Long sessions: event-log-anchored compaction ({sess['compactor']} compactor), a derived view")
+    if sess["reasoning_budget_tokens"]:
+        out.append(f"- Reasoning slot: up to {sess['reasoning_budget_tokens']} untrusted, unparsed tokens before each envelope")
+    return out
 
 
 def _compute_lines(tc: dict) -> str:
@@ -113,7 +125,11 @@ def model_card_markdown(cfg: M63Config) -> str:
         f"- Recurrent (GDN/KDA) state: {c['gdn_state_bytes_bf16'] / cap.MiB:.1f} MiB per session",
         f"- Neural memory weights + momentum: {c['memory_state_bytes_bf16'] / cap.MiB:.1f} MiB per session",
         "- Raw weights: " + ", ".join(f"{k} {v / 1e9:.2f} GB ({_gib(v)})" for k, v in c["weights_bytes"].items()),
-        f"- MTP: depth {c['mtp']['depth']}, drafts up to {c['mtp']['draft_tokens']} token(s) per step",
+        f"- NVFP4 routed experts by PTQ (router FP32, everything else BF16): "
+        f"{c['weights_bytes_nvfp4_routed_experts'] / 1e9:.2f} GB ({_gib(c['weights_bytes_nvfp4_routed_experts'])})",
+        f"- MTP: depth {c['mtp']['depth']}, drafts up to {c['mtp']['draft_tokens']} token(s) per step"
+        + (" (adaptive: k chosen per step from acceptance statistics)" if c["mtp"]["adaptive_draft"] else ""),
+        *_session_lines(c["session"]),
         *_loop_lines(c["loop"]),
         "",
         "## Training compute (derived, §8 curriculum)",

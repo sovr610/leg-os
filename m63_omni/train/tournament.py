@@ -198,6 +198,23 @@ def build_candidates(base: M63Config, variants: Sequence[str | Path]) -> list[Ca
 TEXT_INERT_SECTIONS = frozenset({"multimodal"})
 #: Memory settings that only act when memory updates happen (``segmented_memory=True``).
 PACKED_INERT_MEMORY = frozenset({"decay_target", "max_eta", "max_theta", "max_alpha", "grad_clip", "update_segment_tokens"})
+#: Decode-time settings (planning, compaction, adaptive drafting): training and held-out loss cannot see them, so
+#: variants that change only these are scored on the agent and session suites (eval.compaction, eval.verbosity).
+DECODE_ONLY = {
+    "runtime": frozenset({"compaction", "compaction_context_tokens", "compaction_trigger_fraction",
+                          "compaction_target_fraction", "compaction_tail_events", "compactor", "reasoning_budget_tokens"}),
+    "mtp": frozenset({"adaptive_draft", "adaptive_min_draft"}),
+}
+
+
+def _decode_only_keys(overrides: dict) -> list[str]:
+    return [f"{sec}.{k}" for sec, keys in DECODE_ONLY.items() if isinstance(overrides.get(sec), dict)
+            for k in sorted(set(overrides[sec]) & keys)]
+
+
+def _only_decode_time(overrides: dict) -> bool:
+    return bool(overrides) and all(isinstance(v, dict) and sec in DECODE_ONLY and set(v) <= DECODE_ONLY[sec]
+                                   for sec, v in overrides.items())
 
 
 def _unexercised(overrides: dict, segmented_memory: bool) -> list[str]:
@@ -205,6 +222,9 @@ def _unexercised(overrides: dict, segmented_memory: bool) -> list[str]:
     mem = overrides.get("memory") or {}
     if not segmented_memory and isinstance(mem, dict) and PACKED_INERT_MEMORY & set(mem):
         out.append(f"memory.{', memory.'.join(sorted(PACKED_INERT_MEMORY & set(mem)))} (needs --segmented-memory)")
+    decode = _decode_only_keys(overrides)
+    if decode:
+        out.append(f"{', '.join(decode)} (decode-time: score on the agent/session suites)")
     return out
 
 
@@ -273,6 +293,11 @@ def run_tournament(
         if c.overrides and set(c.overrides) <= TEXT_INERT_SECTIONS:
             skipped[c.name] = ("only changes " + ", ".join(sorted(c.overrides)) + "; this runner trains text with the "
                                "front end disabled, so it would tie its base. Score it on media data.")
+            continue
+        if _only_decode_time(c.overrides):
+            skipped[c.name] = ("only changes decode-time settings (" + ", ".join(_decode_only_keys(c.overrides)) + "); "
+                               "training and held-out loss would tie its base. Score it on the agent and session "
+                               "suites (eval.compaction, reasoning-budget arms, eval.verbosity).")
             continue
         unexercised = _unexercised(c.overrides, segmented_memory)
         if unexercised:

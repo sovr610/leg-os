@@ -115,6 +115,11 @@ class MTPConfig:
     dense_ffn_hidden: int = 11008
     draft_tokens: int = 1  # <= layers: each draft uses the depth trained for it (blueprint §11 says 2; see IMPLEMENTATION.md)
     share_weights: bool = False  # one module reused at every depth (parameters shared, compute per depth)
+    # Adaptive speculation (docs/RESEARCH_2026-12.md §11): draft_tokens becomes the cap and each step drafts
+    # k in [adaptive_min_draft, draft_tokens], chosen from online acceptance statistics and the MoE verification
+    # cost (runtime.speculative.AdaptiveDraftPolicy). Exactness is unchanged: the target verifies every draft.
+    adaptive_draft: bool = False
+    adaptive_min_draft: int = 1
 
 
 @dataclass(frozen=True)
@@ -210,6 +215,14 @@ class RuntimeConfig:
     copy_on_write_branches: bool = True
     memory_off_fallback: bool = True
     session_ttl_seconds: int = 7200
+    # Long sessions and planning (docs/RESEARCH_2026-12.md §7.2-§7.3); all off by default.
+    compaction: bool = False  # event-log-anchored context compaction (runtime.compaction), a derived view
+    compaction_context_tokens: int = 0  # working-context budget for compaction; 0 = the largest context target
+    compaction_trigger_fraction: float = 0.65  # compact once the working context passes this share of the budget
+    compaction_target_fraction: float = 0.35  # tiers escalate (mask -> summary -> discard) until below this share
+    compaction_tail_events: int = 4  # most recent non-pinned context events kept verbatim (retained_tail_k)
+    compactor: str = "heuristic"  # "heuristic" (deterministic rules) | "trained" (model-written; supply the compactor)
+    reasoning_budget_tokens: int = 0  # bounded free-text reasoning before the action envelope (0 = off)
 
 
 @dataclass(frozen=True)
@@ -413,6 +426,31 @@ def validate(cfg: M63Config) -> None:
     if cfg.mtp.enabled and not 0 <= cfg.mtp.draft_tokens <= cfg.mtp.layers:
         errs.append(f"mtp.draft_tokens must be in [0, mtp.layers={cfg.mtp.layers}]: a depth-{cfg.mtp.layers} MTP "
                     "was never trained to draft further (raise mtp.layers, optionally with share_weights)")
+    mtp_cfg = cfg.mtp
+    if mtp_cfg.adaptive_min_draft < 0:
+        errs.append("mtp.adaptive_min_draft must be >= 0")
+    if mtp_cfg.adaptive_draft and (not mtp_cfg.enabled or mtp_cfg.draft_tokens < 1):
+        errs.append("mtp.adaptive_draft needs an enabled MTP with draft_tokens >= 1 (draft_tokens is the cap)")
+    elif mtp_cfg.adaptive_draft and mtp_cfg.adaptive_min_draft > mtp_cfg.draft_tokens:
+        errs.append("mtp.adaptive_min_draft must be <= mtp.draft_tokens (the adaptive cap)")
+    rt = cfg.runtime
+    max_ctx = max(m.context_targets) if m.context_targets else 0
+    if rt.compaction_context_tokens < 0:
+        errs.append("runtime.compaction_context_tokens must be >= 0 (0 = the largest context target)")
+    elif rt.compaction_context_tokens > max_ctx:
+        errs.append(f"runtime.compaction_context_tokens={rt.compaction_context_tokens} exceeds the largest context "
+                    f"target {max_ctx}: the model refuses streams past it, so compaction must trigger earlier")
+    if not 0 < rt.compaction_target_fraction < rt.compaction_trigger_fraction <= 1:
+        errs.append("runtime compaction fractions must satisfy 0 < compaction_target_fraction < "
+                    "compaction_trigger_fraction <= 1")
+    if rt.compaction_tail_events < 0:
+        errs.append("runtime.compaction_tail_events must be >= 0")
+    if rt.compactor not in ("heuristic", "trained"):
+        errs.append("runtime.compactor must be 'heuristic' or 'trained'")
+    if rt.reasoning_budget_tokens < 0:
+        errs.append("runtime.reasoning_budget_tokens must be >= 0 (0 = no reasoning slot)")
+    elif rt.reasoning_budget_tokens > max_ctx // 2:
+        errs.append(f"runtime.reasoning_budget_tokens must be <= half the largest context target ({max_ctx // 2})")
     lp = cfg.loop
     if lp.enabled:
         P = len(m.hybrid_pattern)

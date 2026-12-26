@@ -1,0 +1,5 @@
+# Long-session ablation (docs/RESEARCH_2026-12.md §7.3, roadmap #6): event-log-anchored compaction with the
+# deterministic heuristic compactor (tiers 0-2 at 65% of the window). Compare with compaction_trained on the
+# compaction suite (eval.compaction) and the 128K/256K session suite. Decode-time only: skipped by the text tournament.
+extends: ../proxy_1b3.yaml
+runtime: {compaction: true, compactor: heuristic}

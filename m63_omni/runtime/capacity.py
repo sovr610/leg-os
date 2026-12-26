@@ -26,7 +26,10 @@ from ..config import GATED_GQA, RECURRENT_KINDS, M63Config
 
 GiB = 1024**3
 MiB = 1024**2
-DTYPE_BYTES = {"float32": 4, "bfloat16": 2, "float16": 2, "fp8": 1, "int4": 0.5}
+DTYPE_BYTES = {"float32": 4, "bfloat16": 2, "float16": 2, "fp8": 1, "int4": 0.5,
+               # block-scaled FP4 with scales included: NVFP4 = E2M1 + one E4M3 scale per 16 elements (4.5 bits);
+               # MXFP4 = E2M1 + one E8M0 scale per 32 (4.25 bits). NVFP4's FP32 per-tensor scale is counted separately.
+               "nvfp4": 4.5 / 8, "mxfp4": 4.25 / 8}
 
 
 def kv_bytes_per_token(cfg: M63Config, dtype_bytes: float = 2, loop_passes: int = 1) -> float:
@@ -151,17 +154,44 @@ def serving_footprint(cfg: M63Config, context_tokens: int, *, kv_dtype: str = "f
     )
 
 
+def quantized_weight_bytes(cfg: M63Config, manifest=None, *, expert_dtype: str = "nvfp4", dtype: str = "bfloat16",
+                           router_dtype: str = "float32") -> dict[str, float]:
+    """Serving weight bytes with the routed experts in ``expert_dtype`` (``docs/RESEARCH_2026-12.md`` §11).
+
+    The research's PTQ recipe puts routed experts in NVFP4 and keeps the router in FP32 and attention,
+    recurrent mixers, shared experts, embeddings, the LM head and MTP in higher precision (``dtype``). NVFP4
+    adds one FP32 scale per expert matrix. Returns the bytes per part, the total, and the saving against
+    storing everything in ``dtype``. Activations, KV and recurrent state are not weights (see
+    :func:`serving_footprint`). The PTQ itself is simulated in :mod:`m63_omni.kernels.nvfp4`.
+    """
+    from ..model.manifest import build_manifest
+
+    m = manifest if manifest is not None else build_manifest(cfg)
+    L, E, d = cfg.model.layers, cfg.moe.routed_experts, cfg.model.hidden_size
+    routed = m.resident["routed_experts"]
+    routers = L * E * d
+    other = m.total - routed - routers
+    tensor_scales = 4 * 3 * L * E if expert_dtype == "nvfp4" else 0  # one FP32 scale per gate/up/down matrix
+    parts = {"routed_experts": routed * DTYPE_BYTES[expert_dtype] + tensor_scales,
+             "routers": routers * DTYPE_BYTES[router_dtype], "other": other * DTYPE_BYTES[dtype]}
+    total = sum(parts.values())
+    return {**parts, "total": total, "saving": m.total * DTYPE_BYTES[dtype] - total}
+
+
 def sessions_per_deployment(
     cfg: M63Config, total_params: float, gpus: int, gpu_bytes: float, context_tokens: int,
     weight_dtype: str = "bfloat16", reserve_fraction: float = 0.2, footprint: Optional[SessionFootprint] = None,
+    weights: Optional[float] = None,
 ) -> int:
     """Upper bound on concurrent full-context sessions after weights and a scratch reserve.
 
     Uses the blueprint lower-bound footprint unless ``footprint`` is given (e.g.
-    :func:`serving_footprint`). Ignores encoder buffers, activations, and
+    :func:`serving_footprint`). ``weights`` overrides the weight bytes (e.g. the ``total`` of
+    :func:`quantized_weight_bytes` for NVFP4 experts). Ignores encoder buffers, activations, and
     fragmentation; real capacity must be measured (§14).
     """
-    usable = gpus * gpu_bytes * (1 - reserve_fraction) - weight_bytes(total_params, weight_dtype)
+    w = weight_bytes(total_params, weight_dtype) if weights is None else weights
+    usable = gpus * gpu_bytes * (1 - reserve_fraction) - w
     if usable <= 0:
         return 0
     per = footprint if footprint is not None else session_footprint(cfg, context_tokens)
