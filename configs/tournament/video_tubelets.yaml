@@ -1,0 +1,5 @@
+# Video tubelets (docs/RESEARCH_2026-12.md §6, Track E F7): a Conv3d patch embed fuses 2 frames into one tubelet,
+# halving video positions (Nemotron 3 Nano Omni: -47% tokens at -0.08 to -0.17 points). Frames are grouped inside
+# each AV window, so windows stay causal. Multimodal-only: the text tournament reports it as skipped.
+extends: ../proxy_1b3.yaml
+multimodal: {temporal_patch_size: 2}

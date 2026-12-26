@@ -12,6 +12,12 @@ become failed results; they never propagate.
 Requested verification is *fail-closed*: a verifier that finds nothing to
 check (e.g. ``render_probe`` on a call that produced no timeline) fails rather
 than passing vacuously.
+
+Anchored edits (``timeline.apply_edit@3``): ``timeline_schema`` replays the batch after resolving its time
+references from the call's own inputs (timeline and media index), and ``anchor_snap`` re-resolves every
+reference independently and checks that it landed on an anchor of the media index inside the requested
+window (or on a frame), frame-aligned, that the tool reported exactly those cut points, and that the
+committed clips carry them.
 """
 
 from __future__ import annotations
@@ -20,9 +26,19 @@ import dataclasses
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping, Optional
 
+from .anchors import MEDIA_INDEX_KIND, AnchorIndex, frame_time
 from .jsonschema_lite import validate
 from .schemas import ToolReceipt, VerificationRequest, VerificationResult
-from .timeline import TIMELINE_JSON_SCHEMA, TIMELINE_KIND, render_probe, schema_probe, transition_probe
+from .timeline import (
+    TIMELINE_JSON_SCHEMA,
+    TIMELINE_KIND,
+    Timeline,
+    TimelineError,
+    render_probe,
+    resolve_anchored_operations,
+    schema_probe,
+    transition_probe,
+)
 from .tools import ToolSpec
 
 __all__ = [
@@ -198,9 +214,42 @@ def _per_timeline(
     return ok, evidence
 
 
+def _anchored_inputs(ctx: VerificationContext) -> tuple[Optional[Timeline], Optional[AnchorIndex], list[str]]:
+    """The edit's input timeline and media index, read from the call's own inputs (never from its output)."""
+    problems: list[str] = []
+    tid = ctx.arguments.get("timeline_id")
+    before = ctx.inputs.get(tid) if ctx.input_kinds.get(tid) == TIMELINE_KIND else None
+    tl = None
+    if before is None:
+        problems.append("no input timeline")
+    else:
+        try:
+            tl = Timeline.from_dict(before)
+        except TimelineError:
+            problems.append("input timeline is invalid")
+    index = None
+    mid = ctx.arguments.get("media_index_id")
+    if mid is not None:
+        if ctx.input_kinds.get(mid) != MEDIA_INDEX_KIND:
+            problems.append("media_index_id is not a media index input")
+        else:
+            try:
+                index = AnchorIndex.from_content(ctx.inputs[mid])
+            except ValueError:
+                problems.append("media index is invalid")
+    return tl, index, problems
+
+
 def _edit_operations(ctx: VerificationContext) -> Optional[list[Any]]:
     if ctx.spec.name == _EDIT_TOOL and isinstance(ctx.arguments.get("operations"), list):
-        return list(ctx.arguments["operations"])
+        ops = list(ctx.arguments["operations"])
+        if ctx.spec.version >= 3:  # resolve anchored references from the inputs; unresolvable -> replay fails
+            tl, index, problems = _anchored_inputs(ctx)
+            if tl is not None and not problems:
+                concrete, _, _ = resolve_anchored_operations(tl, ops, index)
+                if concrete is not None:
+                    return concrete
+        return ops
     return None
 
 
@@ -223,8 +272,73 @@ def _transition_probe(ctx: VerificationContext) -> tuple[bool, dict[str, Any]]:
     return _per_timeline(ctx, lambda aid, content: transition_probe(content, ops))
 
 
+def _anchor_snap(ctx: VerificationContext) -> tuple[bool, dict[str, Any]]:
+    if ctx.spec.name != _EDIT_TOOL or ctx.spec.version < 3:
+        return False, {"reason": "not an anchored edit (timeline.apply_edit@3)"}
+    tid = ctx.arguments.get("timeline_id")
+    after = ctx.outputs.get(tid) if ctx.output_kinds.get(tid) == TIMELINE_KIND else None
+    if after is None:
+        return False, {"reason": "no timeline output to verify"}
+    tl, index, problems = _anchored_inputs(ctx)
+    if problems or tl is None:
+        return False, {"problems": problems}
+    ops = list(ctx.arguments.get("operations") or [])
+    concrete, resolved, errors = resolve_anchored_operations(tl, ops, index)
+    if concrete is None:
+        return False, {"problems": errors[:10]}
+    issues: list[str] = []
+    clip_assets = {c.clip_id: c.asset_id for c in tl.clips}
+    op_assets: list[Optional[str]] = []
+    for op in ops:  # the asset each operation edits, as the resolver sees it (inserts earlier in the batch count)
+        op_assets.append(op.get("asset_id") if op["op"] in ("insert", "insert_at") else clip_assets.get(op.get("clip_id")))
+        if op["op"] in ("insert", "insert_at"):
+            clip_assets.setdefault(op["clip_id"], op["asset_id"])
+    for r in resolved:
+        i, fld, t = r["operation"], r["field"], r["t_ms"]
+        op = ops[i]
+        asset = op_assets[i]
+        where = f"operations[{i}].{fld}"
+        if r["anchor_id"] is not None:
+            a = index.get(r["anchor_id"]) if index is not None else None
+            if a is None or a.asset_id != asset or a.t_ms != t:
+                issues.append(f"{where}: not an anchor of the clip's asset at the resolved time")
+        if r["requested_ms"] is not None and r["by"] in ("anchor", "snap"):
+            ref = op[fld]
+            limit = ref["window_ms"] if r["by"] == "anchor" else ref["tolerance_ms"]
+            if r["anchor_id"] is not None and abs(t - r["requested_ms"]) > limit:
+                issues.append(f"{where}: resolved {abs(t - r['requested_ms'])} ms away, beyond the {limit} ms window")
+        rate = index.frame_rate(asset) if index is not None and asset in index else None
+        if rate is not None and r["frame"] is not None:
+            dur = index.duration(asset) or t
+            if t != min(frame_time(r["frame"], rate), dur):
+                issues.append(f"{where}: resolved time is not on frame {r['frame']}")
+        elif rate is not None:
+            issues.append(f"{where}: resolved without a frame although the asset has a frame rate")
+    reported = ctx.output_data.get("resolved")
+    report_matches = reported == resolved
+    if not report_matches:
+        issues.append("the tool's reported cut points differ from the independent resolution")
+    committed = {c["clip_id"]: c for c in after.get("clips", []) if isinstance(c, Mapping)}
+    touched_later: dict[str, int] = {}  # last operation that sets or removes each clip's in/out points
+    for i, op in enumerate(ops):
+        if op["op"] != "transition" and isinstance(op.get("clip_id"), str):
+            touched_later[op["clip_id"]] = i
+    for r in resolved:
+        op = ops[r["operation"]]
+        if touched_later.get(op["clip_id"]) != r["operation"]:
+            continue  # a later operation in the batch changes the clip; the replay check covers the end state
+        clip = committed.get(op["clip_id"])
+        key = "start_ms" if r["field"] == "start" else "end_ms"
+        if clip is None or clip.get(key) != r["t_ms"]:
+            issues.append(f"operations[{r['operation']}].{r['field']}: committed clip does not carry the resolved time")
+    deltas = [abs(r["delta_ms"]) for r in resolved if r["delta_ms"] is not None]
+    return not issues, {"references": len(resolved), "anchored": sum(r["anchor_id"] is not None for r in resolved),
+                        "max_shift_ms": max(deltas) if deltas else 0, "report_matches": report_matches,
+                        "issues": issues[:20]}
+
+
 def default_verifier_registry() -> VerifierRegistry:
-    """Registry with ``json_schema``, ``timeline_schema``, ``render_probe``, ``transition_probe``."""
+    """Registry with ``json_schema``, ``timeline_schema``, ``render_probe``, ``transition_probe``, ``anchor_snap``."""
     reg = VerifierRegistry()
     reg.register("json_schema", _json_schema, acceptance_predicate="outputs validate against their declared schemas")
     reg.register(
@@ -241,5 +355,11 @@ def default_verifier_registry() -> VerifierRegistry:
         "transition_probe",
         _transition_probe,
         acceptance_predicate="every transition fits both adjacent clips and requested transitions are present",
+    )
+    reg.register(
+        "anchor_snap",
+        _anchor_snap,
+        acceptance_predicate="every anchored edit point resolves to a media-index anchor inside its window (or a frame), "
+                             "frame-aligned, reported truthfully and carried by the committed clips",
     )
     return reg

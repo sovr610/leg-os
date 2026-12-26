@@ -21,6 +21,12 @@ Visual frames are sampled at times ``j / fps`` and audio representations start
 at ``j / rate``; each belongs to the window containing its start time. Hence a
 window ``[s, e)`` holds ``ceil(e*r) - ceil(s*r)`` samples (exact rational
 arithmetic), and a partial final window is counted, never dropped.
+
+December 2026 options (``docs/RESEARCH_2026-12.md`` §6): ``temporal_patch_size``
+counts video as ``ceil(frames / T)`` tubelets per window; text timestamps can use
+one-decimal seconds (``timestamp_format="decimal_s"``), stamp every frame group
+(``timestamp_every="frame_group"``), and stamp audio-only assets at random gaps
+(``audio_timestamp_interval_ms``, counted as an upper bound).
 """
 
 from __future__ import annotations
@@ -51,6 +57,10 @@ __all__ = [
     "AV_MARKERS",
     "FALLBACKS",
     "with_tokens_per_frame",
+    "timestamp_text",
+    "timestamp_positions",
+    "TIMESTAMP_FORMATS",
+    "TIMESTAMP_EVERY",
 ]
 
 
@@ -98,22 +108,45 @@ POLICIES: dict[str, SamplingPolicy] = {p.name: p for p in (LONG_PROXY, HIGH_FIDE
 #: Two marker tokens per AV window (§5: "Two marker tokens every four seconds").
 AV_MARKERS: tuple[str, ...] = ("<|av_chunk|>", "<|ts|>")
 TIMESTAMP_MODES = ("embedding", "text")
+TIMESTAMP_FORMATS = ("plain", "decimal_s")
+TIMESTAMP_EVERY = ("window", "frame_group")
 
 
-def timestamp_text(ms: int) -> str:
-    """A window start written as seconds for text timestamps: 0 -> "0", 12000 -> "12", 2500 -> "2.5"."""
+def timestamp_text(ms: int, fmt: str = "plain") -> str:
+    """A time written as seconds for text timestamps.
+
+    ``plain``: 0 -> "0", 12000 -> "12", 2500 -> "2.5". ``decimal_s`` (Qwen3.5-Omni, TimeLens): one decimal and
+    a unit, floored to the tenth so a stamp never names a time after the content it precedes:
+    734250 -> "734.2s", 0 -> "0.0s".
+    """
+    if fmt == "decimal_s":
+        tenths = int(ms) // 100
+        return f"{tenths // 10}.{tenths % 10}s"
+    if fmt != "plain":
+        raise ValueError(f"timestamp format must be one of {TIMESTAMP_FORMATS}")
     return f"{ms / 1000:.3f}".rstrip("0").rstrip(".")
 
 
-def timestamp_positions(start_ms: int) -> int:
-    """Positions a text timestamp occupies: one per pretokenizer digit group (``\\d{1,3}``) plus the point.
+def timestamp_positions(start_ms: int, fmt: str = "plain") -> int:
+    """Positions a text timestamp occupies: one per pretokenizer digit group (``\\d{1,3}``) plus the point
+    (and, for ``decimal_s``, the unit letter).
 
     Exact when the tokenizer holds every 1-3 digit string as a single token (true of
     GPT-4-style BPE vocabularies at this size); pass an exact counter built from the
     tokenizer to :func:`estimate_session_tokens` otherwise.
     """
-    whole, _, frac = timestamp_text(start_ms).partition(".")
-    return -(-len(whole) // 3) + ((1 + -(-len(frac) // 3)) if frac else 0)
+    text = timestamp_text(start_ms, fmt)
+    unit = 1 if text.endswith("s") else 0
+    whole, _, frac = text.rstrip("s").partition(".")
+    return -(-len(whole) // 3) + ((1 + -(-len(frac) // 3)) if frac else 0) + unit
+
+
+def _group_starts(start_ms: int, end_ms: int, rate: Fraction, temporal_patch_size: int) -> list[int]:
+    """Start times (ms) of the frame groups of window ``[start_ms, end_ms)``: frames sampled at ``j / rate``
+    (rounded to ms, as :func:`plan_av_chunks` does), every ``temporal_patch_size``-th one opening a group."""
+    j0, j1 = _ceil(Fraction(start_ms, 1000) * rate), _ceil(Fraction(end_ms, 1000) * rate)
+    times = [int(round(float(Fraction(j * 1000) / rate))) for j in range(j0, j1)]
+    return times[::temporal_patch_size]
 
 
 # ------------------------------------------------------------------ counting
@@ -188,6 +221,10 @@ def estimate_session_tokens(
     n_assets: int = 1,
     timestamp_mode: str = "embedding",
     timestamp_tokens=None,
+    temporal_patch_size: int = 1,
+    timestamp_format: str = "plain",
+    timestamp_every: str = "window",
+    audio_timestamp_interval_ms: Sequence[int] = (),
 ) -> TokenEstimate:
     """Estimate positions for a session BEFORE encoding (§5).
 
@@ -198,7 +235,13 @@ def estimate_session_tokens(
 
     ``timestamp_mode="text"`` replaces the ``<|ts|>`` marker with the window start
     written in seconds: each window costs ``<|av_chunk|>`` plus
-    ``timestamp_tokens(start_ms)`` positions (default :func:`timestamp_positions`).
+    ``timestamp_tokens(start_ms)`` positions (default :func:`timestamp_positions`
+    in ``timestamp_format``). ``timestamp_every="frame_group"`` adds a stamp per frame
+    group whose text differs from the previous stamp of its window (as
+    ``model.interleave`` writes them). ``temporal_patch_size`` counts each window's
+    video as ``ceil(frames / T)`` tubelets. ``audio_timestamp_interval_ms`` (audio-only
+    sessions) charges at most one window stamp per ``lo`` ms, each at the longest
+    stamp of the session: an upper bound, since the gaps are drawn at encode time.
     """
     if chunk_seconds <= 0:
         raise ValueError("chunk_seconds must be positive")
@@ -206,16 +249,34 @@ def estimate_session_tokens(
         raise ValueError("markers_per_chunk and text_allowance must be >= 0, n_assets >= 1")
     if timestamp_mode not in TIMESTAMP_MODES:
         raise ValueError(f"timestamp_mode must be one of {TIMESTAMP_MODES}")
+    if timestamp_format not in TIMESTAMP_FORMATS or timestamp_every not in TIMESTAMP_EVERY:
+        raise ValueError(f"timestamp_format must be one of {TIMESTAMP_FORMATS}, timestamp_every one of {TIMESTAMP_EVERY}")
+    if temporal_patch_size < 1:
+        raise ValueError("temporal_patch_size must be >= 1")
     duration_ms = _to_ms(duration_s)
     windows = _windows(duration_ms, _to_ms(chunk_seconds))
     vr, ar = _frac(policy.video_fps), _frac(policy.audio_tokens_per_second)
-    video = sum(_samples_in(s, e, vr) for s, e in windows) * policy.tokens_per_frame if has_video else 0
+    T = temporal_patch_size
+    video = sum(-(-_samples_in(s, e, vr) // T) for s, e in windows) * policy.tokens_per_frame if has_video else 0
     audio = sum(_samples_in(s, e, ar) for s, e in windows) if has_audio else 0
     if not (has_video or has_audio):
         markers = 0
     elif timestamp_mode == "text":
-        count = timestamp_tokens or timestamp_positions
-        markers = sum(1 + count(s) for s, _ in windows)
+        count = timestamp_tokens or (lambda ms: timestamp_positions(ms, timestamp_format))
+        if audio_timestamp_interval_ms and not has_video:
+            gap = int(audio_timestamp_interval_ms[0])
+            stamps = min(len(windows), -(-duration_ms // gap) + 1)
+            markers = min(len(windows) + stamps * max(count(s) for s, _ in windows), sum(1 + count(s) for s, _ in windows))
+        else:
+            markers = sum(1 + count(s) for s, _ in windows)
+        if has_video and timestamp_every == "frame_group":
+            for s, e in windows:
+                last = timestamp_text(s, timestamp_format)
+                for g in _group_starts(s, e, vr, T):
+                    text = timestamp_text(g, timestamp_format)
+                    if text != last:
+                        markers += count(g)
+                        last = text
     else:
         markers = len(windows) * markers_per_chunk
     return TokenEstimate(
@@ -282,6 +343,10 @@ def select_policy(
     has_audio: bool = True,
     n_assets: int = 1,
     timestamp_mode: str = "embedding",
+    temporal_patch_size: int = 1,
+    timestamp_format: str = "plain",
+    timestamp_every: str = "window",
+    audio_timestamp_interval_ms: Sequence[int] = (),
 ) -> PolicyDecision:
     """Choose a sampling policy explicitly, in a defined order (§5).
 
@@ -306,6 +371,10 @@ def select_policy(
         has_video=has_video,
         has_audio=has_audio,
         n_assets=n_assets,
+        temporal_patch_size=temporal_patch_size,
+        timestamp_format=timestamp_format,
+        timestamp_every=timestamp_every,
+        audio_timestamp_interval_ms=tuple(audio_timestamp_interval_ms),
     )
     estimates = [estimate_session_tokens(duration_s, p, chunk_seconds, **kw) for p in policies]  # type: ignore[arg-type]
     considered = tuple((e.policy, e.total) for e in estimates)
@@ -395,6 +464,7 @@ def plan_av_chunks(
     start_s: float = 0.0,
     source_fps: float | None = None,
     frame_times_ms: Sequence[int] | None = None,
+    temporal_patch_size: int = 1,
 ) -> list[AVChunk]:
     """Plan interleaved AV chunks in timestamp order (§5).
 
@@ -407,7 +477,12 @@ def plan_av_chunks(
       frames than exist);
     * variable rate (``frame_times_ms`` given): the first source frame in each
       policy sampling cell, so gaps and bursts are handled faithfully.
+
+    With ``temporal_patch_size`` T > 1 a video chunk holds ``ceil(frames / T)`` tubelets of
+    ``tokens_per_frame`` tokens each (frames are grouped within the window).
     """
+    if temporal_patch_size < 1:
+        raise ValueError("temporal_patch_size must be >= 1")
     if not (has_video or has_audio):
         raise ValueError(f"asset {asset_id!r} has neither video nor audio")
     if chunk_seconds <= 0:
@@ -438,8 +513,9 @@ def plan_av_chunks(
                 j0, j1 = _ceil(Fraction(s, 1000) * rate), _ceil(Fraction(e, 1000) * rate)
                 times = [int(round(float(Fraction(j * 1000) / rate))) for j in range(j0, j1)]
             if times:
+                groups = -(-len(times) // temporal_patch_size)
                 chunks.append(
-                    AVChunk(asset_id, Modality.VIDEO, s, e, len(times) * policy.tokens_per_frame, w, len(times), tuple(times))
+                    AVChunk(asset_id, Modality.VIDEO, s, e, groups * policy.tokens_per_frame, w, len(times), tuple(times))
                 )
         if has_audio:
             n = _samples_in(s, e, arate)

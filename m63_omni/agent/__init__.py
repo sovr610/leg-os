@@ -11,13 +11,29 @@ repair/branch → finalize`` and consults the calibrated :class:`EscalationRoute
 that makes the loop testable end to end. :mod:`.provenance` implements the
 control plane's argument-provenance gate (``docs/RESEARCH_2026-12.md`` §9):
 tool action classes, argument roles, signed manifest pins, delegation and
-provenance-showing confirmations.
+provenance-showing confirmations. :mod:`.anchors` resolves anchored edit points
+(word, shot, beat, silence, sound anchors from a ``media_index``) for
+``timeline.apply_edit@3``, and :mod:`.media_tools` holds the ``media.inspect``
+zoom tool and :func:`default_tool_registry` (``docs/RESEARCH_2026-12.md`` §6).
 
 This package depends only on the standard library and numpy.
 """
 
 from __future__ import annotations
 
+from .anchors import (
+    ANCHOR_KINDS,
+    MEDIA_INDEX_KIND,
+    Anchor,
+    AnchorError,
+    AnchorIndex,
+    Resolution,
+    analyze_media,
+    build_media_index_entry,
+    detect_anchors,
+    resolve_time_ref,
+    validate_media_index,
+)
 from .artifacts import USER_DEFAULT_KINDS, ArtifactNotFound, ArtifactRef, ArtifactStore
 from .control_plane import (
     DEFAULT_TIMEOUT_CLASSES,
@@ -90,8 +106,11 @@ from .timeline import (
     Timeline,
     TimelineError,
     Transition,
+    anchored_edit_tool,
+    apply_anchored_operations,
     apply_edit_tool,
     apply_operations,
+    resolve_anchored_operations,
     find_conflicts,
     render_probe,
     schema_probe,
@@ -101,6 +120,7 @@ from .timeline import (
     validate_timeline,
 )
 from .provenance import ArgumentProvenance, ProvenanceReport, TextCorpus, assess_arguments
+from .media_tools import default_tool_registry, inspect_media, media_inspect_tool
 from .tools import (
     ACTION_CLASSES,
     ARGUMENT_ROLES,
@@ -147,6 +167,11 @@ __all__ = [
     "Clip", "Transition", "Timeline", "TimelineError", "validate_timeline", "find_conflicts",
     "validate_operations", "apply_operations", "apply_edit_tool", "summarize_timeline", "schema_probe",
     "render_probe", "transition_probe",
+    # anchored edits and media inspection (docs/RESEARCH_2026-12.md §6)
+    "ANCHOR_KINDS", "MEDIA_INDEX_KIND", "Anchor", "AnchorError", "AnchorIndex", "Resolution", "analyze_media",
+    "build_media_index_entry", "detect_anchors", "resolve_time_ref", "validate_media_index", "anchored_edit_tool",
+    "apply_anchored_operations", "resolve_anchored_operations", "media_inspect_tool", "inspect_media",
+    "default_tool_registry",
     # verifiers
     "VerificationContext", "Verifier", "VerifierRegistry", "UnknownVerifierError", "default_verifier_registry",
     # control plane

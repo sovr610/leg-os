@@ -1,0 +1,11 @@
+# AuT audio-encoder preset (docs/RESEARCH_2026-12.md §6, Track E F5): the audio tower takes the exact shape of the
+# Qwen3-ASR-1.7B audio encoder (Apache-2.0): 24 layers x 1024, 16 heads, FFN 4096, 128 mel bins, 25/10 ms framing,
+# Conv2d front end with 480 channels (8x, 12.5 tokens/s). audio_downsample stays 16: a learned causal 2x pool gives
+# the 6.25 tokens/s default and high-fidelity audio is the native 12.5 Hz AuT rate. Load the weights with
+# m63_omni.model.aut_init.load_aut_audio_encoder (strict shape checks); no weights ship with this repository.
+extends: full.yaml
+multimodal:
+  audio_layers: 24
+  audio_frontend: conv2d
+  audio_frontend_channels: 480
+  audio_init: aut

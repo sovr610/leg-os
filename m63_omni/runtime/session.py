@@ -284,7 +284,7 @@ class Session:
             return {"type": "image", "blob": self._put("image", p.image), "n_tokens": p.n_tokens,
                     "asset_id": p.asset_id, "trust": p.trust.value}
         if isinstance(p, AVPart):
-            return {
+            spec = {
                 "type": "av", "asset_id": p.asset_id,
                 "frames": None if p.frames is None else self._put("video_frames", p.frames),
                 "frame_times_ms": None if p.frame_times_ms is None else [int(x) for x in p.frame_times_ms.tolist()],
@@ -292,6 +292,9 @@ class Session:
                 "tokens_per_frame": p.tokens_per_frame, "window_ms": p.window_ms,
                 "hifi": p.high_fidelity_audio, "trust": p.trust.value,
             }
+            if p.start_ms:  # inspected sub-spans (media.inspect) sit on the asset clock
+                spec["start_ms"] = int(p.start_ms)
+            return spec
         raise TypeError(f"unknown part {type(p).__name__}")
 
     def _load_part(self, s: dict) -> Part:
@@ -307,7 +310,7 @@ class Session:
             frame_times_ms=None if s["frame_times_ms"] is None else torch.tensor(s["frame_times_ms"]),
             audio=None if s["audio"] is None else get(s["audio"]),
             tokens_per_frame=s["tokens_per_frame"], window_ms=s["window_ms"],
-            high_fidelity_audio=s["hifi"], trust=trust,
+            high_fidelity_audio=s["hifi"], trust=trust, start_ms=int(s.get("start_ms", 0)),
         )
 
     # ------------------------------------------------- assistant-side decoding

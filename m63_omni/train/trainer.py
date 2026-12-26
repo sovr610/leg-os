@@ -20,6 +20,7 @@ import torch
 from ..config import M63Config
 from ..model.m63 import IGNORE_INDEX, M63Omni
 from .checkpoint import CheckpointManager, load_checkpoint
+from .encoder_schedule import EncoderSchedule, encoder_lr_multipliers
 from .monitor import RouterMonitor, SpikeDetector, check_finite
 from .objectives import compute_loss
 from .schedule import wsd_lr
@@ -42,20 +43,29 @@ def as_batch(obj: Any) -> Batch:
 
 
 def build_optimizer(model: torch.nn.Module, cfg: M63Config) -> torch.optim.AdamW:
-    """AdamW; no weight decay on norms, biases, embeddings, decay parameters, or memory initial state."""
+    """AdamW; no weight decay on norms, biases, embeddings, decay parameters, or memory initial state.
+
+    With an encoder schedule (``multimodal.encoder_lr_mult`` / ``encoder_layer_decay``, see
+    :mod:`.encoder_schedule`) encoder parameters go to extra groups carrying an ``lr_mult``.
+    """
+    mult = encoder_lr_multipliers(model, cfg)
     decay, no_decay = [], []
+    extra: dict[tuple[float, bool], list] = {}
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if p.dim() < 2 or name.startswith("embed") or name.endswith(("A_log", "dt_bias", "W1_0", "W2_0", "slots")):
+        nd = p.dim() < 2 or name.startswith("embed") or name.endswith(("A_log", "dt_bias", "W1_0", "W2_0", "slots"))
+        if name in mult:
+            extra.setdefault((mult[name], nd), []).append(p)
+        elif nd:
             no_decay.append(p)
         else:
             decay.append(p)
     t = cfg.training
-    return torch.optim.AdamW(
-        [{"params": decay, "weight_decay": t.weight_decay}, {"params": no_decay, "weight_decay": 0.0}],
-        lr=t.peak_lr, betas=tuple(t.betas), eps=t.eps,
-    )
+    groups = [{"params": decay, "weight_decay": t.weight_decay}, {"params": no_decay, "weight_decay": 0.0}]
+    for (m, nd), ps in sorted(extra.items(), key=lambda kv: (-kv[0][0], kv[0][1])):
+        groups.append({"params": ps, "weight_decay": 0.0 if nd else t.weight_decay, "lr_mult": m})
+    return torch.optim.AdamW(groups, lr=t.peak_lr, betas=tuple(t.betas), eps=t.eps)
 
 
 def synthetic_batch(cfg: M63Config, cursor: int, batch_size: int, seq_len: int, seed: int = 0) -> Batch:
@@ -120,6 +130,7 @@ class Trainer:
         self.autocast = (device.type == "cuda" and self.cfg.training.precision == "bf16") if autocast is None else autocast
         self.monitor = RouterMonitor(len(model.blocks), self.cfg.moe.routed_experts, window_tokens=10**12)
         self.spikes = SpikeDetector()
+        self.encoder_schedule = EncoderSchedule(self.cfg) if EncoderSchedule.active(self.cfg) else None
 
     def _ctx(self):
         if not self.autocast:
@@ -142,7 +153,8 @@ class Trainer:
         passes = self.loop_passes(self.state.step)
         lr = wsd_lr(self.state.positions, self.total_positions, self.cfg.training)
         for group in self.opt.param_groups:
-            group["lr"] = lr
+            group["lr"] = lr * group.get("lr_mult", 1.0)
+        phase = self.encoder_schedule.apply(self.model, self.state.positions) if self.encoder_schedule else None
         t0 = time.perf_counter()
         use_mtp = self.cfg.mtp.enabled
         with self._ctx():
@@ -168,6 +180,8 @@ class Trainer:
                    "loop_passes": passes,
                    "tokens_per_s": n_pos / max(time.perf_counter() - t0, 1e-9), **losses.terms,
                    **RouterMonitor.load_summary(out.router_stats)}
+        if phase is not None:
+            metrics["encoder_phase"] = phase.name
         metrics["loss_spike"] = self.spikes.update(self.state.step, losses.terms["lm"])
         metrics["alarms"] = [a.kind for a in alarms]
         self.state.history.append(metrics)
