@@ -53,6 +53,35 @@ def test_every_shipped_config_validates():
         load_config(p)
 
 
+def test_the_loader_validates_tournament_directives(tmp_path):
+    """``tournament:`` directives are ignored by the loader but not unchecked: a typo cannot pass validate-configs."""
+    p = tmp_path / "v.yaml"
+    for body, message in (("tournament: {match_actve: kda}\n", "tournament directives must be a mapping"),
+                          ("tournament: 5\n", "tournament directives must be a mapping"),
+                          ("tournament: {match_active: ''}\n", "tournament.match_active must name a sibling")):
+        p.write_text(body)
+        with pytest.raises(ConfigError, match=message):
+            load_config(p)
+    p.write_text("tournament: {match_active: kda}\n")  # the loader does not resolve the reference: the runner does
+    assert load_config(p) == reference()
+
+
+def test_validate_configs_checks_match_active_references(tmp_path, capsys):
+    from m63_omni.cli import main
+
+    files = {"kda.yaml": "training: {seed: 1}\n", "good.yaml": "tournament: {match_active: kda}\n",
+             "missing.yaml": "tournament: {match_active: no_such_variant}\n",
+             "chained.yaml": "tournament: {match_active: good}\n", "typo.yaml": "tournament: {match_actve: kda}\n"}
+    for name, body in files.items():
+        (tmp_path / name).write_text(body)
+    assert main(["validate-configs", "--dir", str(tmp_path)]) == 1
+    out = capsys.readouterr().out
+    status = {Path(line.split()[1].rstrip(":")).name: line.split()[0] for line in out.splitlines()}
+    assert status == {"kda.yaml": "ok", "good.yaml": "ok", "missing.yaml": "FAIL", "chained.yaml": "FAIL", "typo.yaml": "FAIL"}
+    assert "no_such_variant.yaml does not exist" in out and "'good' must not itself use match_active" in out
+    assert main(["validate-configs", "--dir", str(ROOT / "configs")]) == 0  # the shipped iso-active arms
+
+
 def test_extends_applies_parent_first():
     c = load_config(ROOT / "configs" / "tournament" / "ratio_7to1.yaml")
     assert c.model.hidden_size == 1024  # from proxy_1b3

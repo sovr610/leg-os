@@ -521,17 +521,51 @@ def from_dict(data: Mapping[str, Any]) -> M63Config:
     return M63Config(**kwargs)
 
 
+#: Keys of a config's top-level ``tournament:`` mapping: proxy-tournament runner directives (``train/tournament.py``)
+#: that :func:`load_config` validates and then ignores. ``match_active: <variant>`` re-fits ``moe.expert_hidden`` on the
+#: current base so the candidate's active parameters (excluding the head) match that sibling variant's on the same base.
+TOURNAMENT_DIRECTIVES = frozenset({"match_active"})
+
+
+def tournament_directives(data: Mapping[str, Any], where: Any) -> dict[str, Any]:
+    """The validated ``tournament:`` mapping of a config file's top-level ``data`` (``{}`` when it has none)."""
+    d = data.get("tournament")
+    if d is None:
+        return {}
+    if not isinstance(d, Mapping) or set(d) - TOURNAMENT_DIRECTIVES:
+        raise ConfigError(f"{where}: tournament directives must be a mapping with keys in {sorted(TOURNAMENT_DIRECTIVES)}")
+    if "match_active" in d and not (isinstance(d["match_active"], str) and d["match_active"]):
+        raise ConfigError(f"{where}: tournament.match_active must name a sibling variant file (without .yaml)")
+    return dict(d)
+
+
+def match_active_reference(path: str | Path) -> Path | None:
+    """The sibling variant file a config's ``tournament.match_active`` names (``None`` when it names none), checked as
+    the tournament runner uses it: the file must exist and must not use ``match_active`` itself."""
+    path = Path(path)
+    name = tournament_directives(_read(path), path).get("match_active")
+    if not name:
+        return None
+    ref = path.parent / f"{name}.yaml"
+    if not ref.is_file():
+        raise ConfigError(f"{path}: tournament.match_active names {name!r}, but {ref} does not exist")
+    if tournament_directives(_read(ref), ref).get("match_active"):
+        raise ConfigError(f"{path}: match_active reference {name!r} must not itself use match_active")
+    return ref
+
+
 def load_config(path: str | Path) -> M63Config:
     """Load a YAML/JSON config as a strict override of the reference defaults.
 
     A top-level ``extends: other.yaml`` key (relative to the file) is applied first. A top-level ``scale:``
     section multiplies values of that parent (:func:`apply_scale`) before the file's explicit keys are merged.
     A top-level ``tournament:`` mapping holds proxy-tournament directives (``train/tournament.py``, e.g.
-    ``match_active``) and is ignored here.
+    ``match_active``): it is validated (:func:`tournament_directives`) and otherwise ignored here.
     """
     path = Path(path)
     data = _read(path)
     base: dict[str, Any] = {}
+    tournament_directives(data, path)
     data.pop("tournament", None)
     parent = data.pop("extends", None)
     if parent is not None:

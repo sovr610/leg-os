@@ -68,7 +68,8 @@ def test_bpb_vector_noise_model_cooldown_and_merge_readout(tmp_path):
             assert nz["band"] == max(nz["bootstrap_half"], nz["checkpoint_std"], nz["seed_std"]) and nz["seed_std"] == 0
             assert r.metric_ci[m] == pytest.approx((r.metrics[m] - nz["band"], r.metrics[m] + nz["band"]))
         assert any(r.noise[m]["checkpoint_std"] > 0 for m in names)  # two checkpoints differ
-        assert r.schedule["end_of_decay"] and r.schedule["final_lr"] == pytest.approx(0.1 * r.schedule["peak_lr"])
+        if r.name != "batch_16m_lr3e4":  # its 2 steps cannot hold a stable step and a cooldown of >= 2 steps
+            assert r.schedule["end_of_decay"] and r.schedule["final_lr"] == pytest.approx(0.1 * r.schedule["peak_lr"])
         assert len(r.checkpoint_metrics) == 2
     assert by["ratio_3to1"].schedule["stable_steps"] == 2 and by["ratio_3to1"].schedule["cooldown_steps"] == 2
     assert by["ratio_3to1"].checkpoint_steps == [3, 4]
@@ -82,10 +83,11 @@ def test_bpb_vector_noise_model_cooldown_and_merge_readout(tmp_path):
                                         for k in ("bootstrap_half", "checkpoint_std", "seed_std"))
     assert rep.tolerances["checkpoint_std_median"]["bpb/synthetic/recall"] >= 0
     assert set(rep.snr) == set(names)
-    assert rep.window_outside_decay == ["batch_16m_lr3e4"]  # its 2 checkpoints are steps 1-2 and the decay is step 2
-    assert not rep.not_end_of_decay
+    assert rep.window_outside_decay == ["batch_16m_lr3e4"]  # its 2 checkpoints are steps 1-2, before any decay
+    assert rep.not_end_of_decay == ["batch_16m_lr3e4"] and b16.schedule["cooldown_steps"] == 0
     gaps = " ".join(rep.protocol_gaps)
-    assert "synthetic fixtures" in gaps and "start before the decay" in gaps and "end of a learning-rate decay" not in gaps
+    assert "synthetic fixtures" in gaps and "start before the decay" in gaps
+    assert "end of a learning-rate decay: batch_16m_lr3e4 " in gaps
     flags = [r.pareto for r in rep.results]
     _pareto(rep.results, rep.tolerances["eval_loss"], rep.tolerances["tpot_relative"], {m: rep.tolerances[m] for m in names})
     assert [r.pareto for r in rep.results] == flags  # the front was computed on the BPB vector
@@ -151,7 +153,8 @@ def test_cosine_and_short_cooldowns_end_at_the_floor():
     rep = run_tournament(_cands("ratio_3to1", "schedule_cosine", "schedule_minus_sqrt", base=base), steps=3,
                          cooldown_fraction=0.34, **FAST)
     by = {r.name: r for r in rep.results}
-    assert by["ratio_3to1"].schedule["cooldown_steps"] == 1 and by["schedule_minus_sqrt"].schedule["decay_shape"] == "minus_sqrt"
+    # 0.34 x 3 steps rounds to 1, but a cooldown takes >= 2 steps (a 1-step cooldown would train at the peak)
+    assert by["ratio_3to1"].schedule["cooldown_steps"] == 2 and by["schedule_minus_sqrt"].schedule["decay_shape"] == "minus_sqrt"
     assert by["schedule_cosine"].schedule["cooldown_steps"] == 0  # cosine decays throughout: no branch
     assert all(r.schedule["end_of_decay"] for r in rep.results) and not rep.not_end_of_decay
 

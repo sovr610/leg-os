@@ -181,12 +181,13 @@ def cmd_tournament(a: argparse.Namespace) -> int:
 
 
 def cmd_validate(a: argparse.Namespace) -> int:
-    from .config import load_config
+    from .config import load_config, match_active_reference
 
     bad = 0
     for p in sorted(Path(a.dir).rglob("*.yaml")):
         try:
             load_config(p)
+            match_active_reference(p)  # a tournament iso-active arm names an existing, non-iso-active sibling
             print(f"ok    {p}")
         except Exception as e:  # report every bad file
             bad += 1

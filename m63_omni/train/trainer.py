@@ -116,6 +116,27 @@ def synthetic_batch(cfg: M63Config, cursor: int, batch_size: int, seq_len: int, 
     return Batch(ids, labels, seg, pos, reset, None, trust)
 
 
+def clip_groups(model: torch.nn.Module) -> list[list[torch.nn.Parameter]]:
+    """``[non-indexer parameters, QSA indexer parameters]`` of ``model``, for :func:`clip_gradients`."""
+    idx = {id(p) for p in indexer_parameters(model)}
+    return [[p for p in model.parameters() if id(p) not in idx], [p for p in model.parameters() if id(p) in idx]]
+
+
+def clip_gradients(groups: list[list[torch.nn.Parameter]], max_norm: float) -> dict[str, float]:
+    """Clip gradients by norm, QSA indexers under their own norm (``groups`` from :func:`clip_groups`).
+
+    The indexers train on their own detached KL, so a large indexer gradient (right after dense -> sparse conversion)
+    must not shrink the LM update, nor the reverse. Used by :meth:`Trainer.train_step` and the post-SFT readout.
+    Returns both norms when there are indexers; without them it is one global clip, as before, and returns ``{}``.
+    """
+    backbone, indexers = groups
+    if not indexers:
+        torch.nn.utils.clip_grad_norm_(backbone, max_norm)
+        return {}
+    return {"backbone_grad_norm": float(torch.nn.utils.clip_grad_norm_(backbone, max_norm)),
+            "indexer_grad_norm": float(torch.nn.utils.clip_grad_norm_(indexers, max_norm))}
+
+
 @dataclass
 class TrainState:
     step: int = 0
@@ -160,10 +181,7 @@ class Trainer:
         self.media_start_positions = media_start_positions
         self.encoder_schedule = (EncoderSchedule(self.cfg, media_start_positions) if EncoderSchedule.active(self.cfg)
                                  else None)
-        # QSA indexers train on their own detached KL, so they are clipped under their own norm: a large indexer
-        # gradient (right after dense -> sparse conversion) must not shrink the LM update, nor the reverse.
-        idx = {id(p) for p in indexer_parameters(model)}
-        self._clip_groups = [[p for p in model.parameters() if id(p) not in idx], [p for p in model.parameters() if id(p) in idx]]
+        self._clip_groups = clip_groups(model)  # QSA indexers are clipped under their own norm (clip_gradients)
 
     def _ctx(self):
         if not self.autocast:
@@ -205,13 +223,7 @@ class Trainer:
         self.opt.zero_grad(set_to_none=True)
         losses.total.backward()
         grad_norm = check_finite(losses.total, self.model)
-        backbone, indexers = self._clip_groups
-        clip_norms = {}
-        if indexers:
-            clip_norms["backbone_grad_norm"] = float(torch.nn.utils.clip_grad_norm_(backbone, self.cfg.training.clip_grad_norm))
-            clip_norms["indexer_grad_norm"] = float(torch.nn.utils.clip_grad_norm_(indexers, self.cfg.training.clip_grad_norm))
-        else:
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.training.clip_grad_norm)
+        clip_norms = clip_gradients(self._clip_groups, self.cfg.training.clip_grad_norm)
         self.opt.step()
         self.model.update_router_biases(out.router_stats)  # global-batch load (all-reduced in distributed runs)
         alarms = self.monitor.update([s.detach() for s in out.router_stats])
@@ -263,16 +275,20 @@ class Trainer:
             positions_per_step = self.state.history[-1]["positions"] - prev
         start = self.state.positions
         model = copy.deepcopy(self.model)
-        # An encoder frozen by the schedule must still get its optimizer slots, or the state dict below cannot load;
-        # the branch's own schedule re-freezes it on its first step.
-        frozen = [p for p in model.parameters() if not p.requires_grad]
-        for p in frozen:
-            p.requires_grad_(True)
+        # The branch optimizer must hold exactly the parameters this one holds, or the state dict below cannot load: an
+        # encoder frozen by the schedule since this trainer was built keeps its slots (the branch's own schedule
+        # re-freezes it on its first step), and a parameter frozen before it was built (QSA warm-up's
+        # freeze_all_but_indexers) gets none. Each parameter's own flag is restored afterwards.
+        held = {id(p) for g in self.opt.param_groups for p in g["params"]}
+        pairs = list(zip(self.model.parameters(), model.parameters()))
+        flags = [q.requires_grad for _, q in pairs]
+        for p, q in pairs:
+            q.requires_grad_(id(p) in held)
         branch = Trainer(model, self.batch_fn, total_positions=start + steps * positions_per_step,
                          checkpoints=None, segmented_memory=self.segmented_memory, autocast=self.autocast,
                          decay_start_positions=start, media_start_positions=self.media_start_positions)
-        for p in frozen:
-            p.requires_grad_(False)
+        for (_, q), flag in zip(pairs, flags):
+            q.requires_grad_(flag)
         branch.opt.load_state_dict(copy.deepcopy(self.opt.state_dict()))  # no aliasing of moment buffers
         branch.state = copy.deepcopy(self.state)
         branch.monitor = copy.deepcopy(self.monitor)
