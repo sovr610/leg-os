@@ -28,7 +28,9 @@ Two optional behaviours, both off by default (``docs/RESEARCH_2026-12.md`` §7.2
 * **compaction** (``runtime.compaction`` / ``PlannerConfig.compaction``): before and after ingesting a bundle,
   a working context past ``runtime.compaction_trigger_fraction`` of its budget is compacted into a
   ``context_compaction`` derived view (:mod:`runtime.compaction`), heuristic by default or a supplied
-  ``compactor`` (``runtime.compactor: trained``).
+  ``compactor`` (``runtime.compactor: trained``). After a compaction the current artifact references and
+  summaries (the timeline) are rendered fresh from the bundle right after the compacted context, unless the
+  compaction re-reads them verbatim (Track C F3: system + pinned set + current timeline + summary + tail).
 
 :func:`open_model_session` opens the control-plane session and the runtime
 session on **one** :class:`EventLog`, so intake, plans, receipts, model input,
@@ -111,12 +113,13 @@ class ModelPlanner:
         self.reasoning: list[dict] = []  # decoded reasoning segments, for inspection (the log holds the tokens)
         self._reason_mask: Optional[torch.Tensor] = None
         self._compaction_retry: Optional[tuple[str, int]] = None
+        self._ctx_events: dict[str, str] = {}  # artifact reference/summary key -> ingest event ID
 
     # ----------------------------------------------------------- context
     def _special(self, name: str) -> int:
         return self.tok.special_id(name)
 
-    def _ingest_text(self, opener: str, text: str, trust: Trust, closer: Optional[str] = None) -> None:
+    def _ingest_text(self, opener: str, text: str, trust: Trust, closer: Optional[str] = None):
         ids = [self._special(opener)]
         untrusted = trust is Trust.UNTRUSTED
         if untrusted:
@@ -126,7 +129,7 @@ class ModelPlanner:
             ids.append(self._special(UNTRUSTED_CLOSE_TOKEN))
         if closer:
             ids.append(self._special(closer))
-        self.session.ingest(ids, trust=trust)
+        return self.session.ingest(ids, trust=trust)
 
     def _ingest_context(self, b: ContextBundle) -> None:
         if b.run_id not in self._runs:
@@ -156,7 +159,7 @@ class ModelPlanner:
         key = "artifacts:" + arts
         if key not in self._seen:
             self._seen.add(key)
-            self._ingest_text("<|tool_result|>", arts, Trust.TOOL_VERIFIED, "<|/tool_result|>")
+            self._ctx_events[key] = self._ingest_text("<|tool_result|>", arts, Trust.TOOL_VERIFIED, "<|/tool_result|>").event_id
         for a in b.artifacts:
             if "summary" not in a:
                 continue
@@ -165,7 +168,7 @@ class ModelPlanner:
             if k in self._seen:
                 continue
             self._seen.add(k)
-            self._ingest_text("<|tool_result|>", body, summary_trust(a), "<|/tool_result|>")
+            self._ctx_events[k] = self._ingest_text("<|tool_result|>", body, summary_trust(a), "<|/tool_result|>").event_id
         for o in b.observations:
             k = "obs:" + canonical_json(o)
             if k in self._seen:
@@ -184,24 +187,35 @@ class ModelPlanner:
             self.session.think_harder()  # cheaper than escalating to the flagship; logged and replayable
         self._maybe_compact()
         self._ingest_context(bundle)
-        self._maybe_compact()
+        if self._maybe_compact():
+            self._ingest_context(bundle)  # the current artifacts again, right after the compacted context
         env = self.decode(bundle)
         self.envelopes.append(env)
         return env
 
-    def _maybe_compact(self) -> None:
+    def _maybe_compact(self) -> bool:
+        """Compact when over budget; ``True`` when a compaction was logged."""
         if not self.compaction_enabled:
-            return
+            return False
         s, pol = self.session, self.compaction_policy
         retry = self._compaction_retry
         if retry is not None and retry[0] == s.branch_id and s.tokens < retry[1]:
-            return  # the last attempt could not shrink this context; wait until it has grown
+            return False  # the last attempt could not shrink this context; wait until it has grown
         ev = compact_session(s, self.tok, compactor=self.compactor, policy=pol)
-        if ev is not None:
-            self.compactions.append(ev.event_id)
-            self._compaction_retry = None
-        elif s.tokens > pol.trigger_tokens:
-            self._compaction_retry = (s.branch_id, s.tokens + pol.trigger_tokens - pol.target_tokens)
+        if ev is None:
+            if s.tokens > pol.trigger_tokens:
+                self._compaction_retry = (s.branch_id, s.tokens + pol.trigger_tokens - pol.target_tokens)
+            return False
+        self.compactions.append(ev.event_id)
+        self._compaction_retry = None
+        # artifact references and summaries the compaction does not re-read verbatim left the working context:
+        # forget them so the next ingest renders the current ones fresh from the bundle
+        reread = {c["event"] for c in ev.payload.get("context") or [] if "event" in c and "span" not in c}
+        for key, eid in list(self._ctx_events.items()):
+            if eid not in reread:
+                self._seen.discard(key)
+                del self._ctx_events[key]
+        return True
 
     def _reasoning_allowed(self, width: int) -> torch.Tensor:
         """Ordinary tokens plus the ``<|tool_call|>`` terminator; every other special token is masked."""

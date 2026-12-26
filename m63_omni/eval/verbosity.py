@@ -7,7 +7,9 @@ the candidate's median completion length must stay within ±5% of the FP32 refer
 (the action/JSON suite and a long-generation suite). :class:`VerbosityGate` is a paired test:
 
 * ``pass`` when the bootstrap confidence interval of the median-length drift lies inside ±tolerance;
-* ``fail`` when the point estimate is outside it (or accuracy dropped by more than ``max_accuracy_drop``);
+* ``fail`` when the point estimate is outside it (or accuracy dropped by more than ``max_accuracy_drop``), or
+  when the candidate returned fewer of the reference items than ``min_coverage`` (default: all of them). An
+  engine that times out or truncates exactly on the longest generations must not pass on the survivors;
 * ``inconclusive`` otherwise, or with fewer than ``min_items`` prompts: more prompts are needed.
 
 Lengths can come from any engine (:func:`load_samples` reads per-item JSONL); :func:`completion_lengths`
@@ -54,6 +56,12 @@ class VerbosityResult:
     accuracy_candidate: Optional[float]
     verdict: str  # pass | fail | inconclusive
     reasons: list[str] = field(default_factory=list)
+    missing: int = 0  # reference items the candidate did not return
+
+    @property
+    def coverage(self) -> float:
+        total = self.n + self.missing
+        return self.n / total if total else 1.0
 
     @property
     def equal_accuracy(self) -> Optional[bool]:
@@ -73,9 +81,18 @@ class VerbosityGate:
     confidence: float = 0.95
     bootstrap: int = 2000
     seed: int = 0
+    min_coverage: float = 1.0  # share of the reference items the candidate must return
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.min_coverage <= 1.0:
+            raise ValueError("min_coverage must be in [0, 1]")
 
     def evaluate(self, reference: Sequence[LengthSample], candidate: Sequence[LengthSample], *,
-                 suite: str = "default") -> VerbosityResult:
+                 suite: str = "default", missing: int = 0) -> VerbosityResult:
+        """Paired gate on aligned samples; ``missing`` counts reference items the candidate did not return
+        (see :func:`pair_samples`)."""
+        if missing < 0:
+            raise ValueError("missing must be >= 0")
         if len(reference) != len(candidate):
             raise ValueError("the verbosity gate is paired: reference and candidate need the same prompts")
         ids_r = [s.item_id for s in reference]
@@ -87,8 +104,13 @@ class VerbosityGate:
         n = len(r)
         acc_r = _accuracy(reference)
         acc_c = _accuracy(candidate)
+        coverage = n / (n + missing) if n + missing else 1.0
+        short = (f"candidate returned {n} of {n + missing} reference items (coverage {coverage:.1%} < "
+                 f"{self.min_coverage:.1%}); missing items may be the longest generations") if coverage < self.min_coverage else None
         if n == 0:
-            return VerbosityResult(suite, 0, 0.0, 0.0, 0.0, (0.0, 0.0), acc_r, acc_c, "inconclusive", ["no items"])
+            verdict = "fail" if short else "inconclusive"
+            return VerbosityResult(suite, 0, 0.0, 0.0, 0.0, (0.0, 0.0), acc_r, acc_c, verdict,
+                                   [short] if short else ["no items"], missing)
         mr, mc = float(np.median(r)), float(np.median(c))
         drift = _drift(mr, mc)
         rng = np.random.default_rng(self.seed)
@@ -115,7 +137,12 @@ class VerbosityGate:
                 reasons.append(f"accuracy {acc_r:.3f} -> {acc_c:.3f} drops more than {self.max_accuracy_drop:.3f}")
             elif abs(acc_r - acc_c) > 1e-12:
                 reasons.append(f"accuracy differs ({acc_r:.3f} vs {acc_c:.3f}): lengths are not compared at equal accuracy")
-        return VerbosityResult(suite, n, mr, mc, drift, (lo, hi), acc_r, acc_c, verdict, reasons)
+        if short:
+            verdict = "fail"
+            reasons.append(short)
+        elif missing:
+            reasons.append(f"candidate is missing {missing} of {n + missing} reference items")
+        return VerbosityResult(suite, n, mr, mc, drift, (lo, hi), acc_r, acc_c, verdict, reasons, missing)
 
 
 def _drift(mr: float, mc: float) -> float:
@@ -147,21 +174,29 @@ class VerbosityReport:
 
     def to_markdown(self) -> str:
         lines = [f"**Verbosity gate: {self.verdict.upper()}**", "",
-                 "| suite | n | median ref | median cand | drift (95% CI) | accuracy ref/cand | verdict |",
-                 "|---|---:|---:|---:|---|---|---|"]
+                 "| suite | n | missing | median ref | median cand | drift (95% CI) | accuracy ref/cand | verdict |",
+                 "|---|---:|---:|---:|---:|---|---|---|"]
         for r in self.results:
             acc = "—" if r.accuracy_reference is None else f"{r.accuracy_reference:.3f} / {r.accuracy_candidate:.3f}"
-            lines.append(f"| {r.suite} | {r.n} | {r.median_reference:g} | {r.median_candidate:g} | {r.drift:+.1%} "
-                         f"({r.ci[0]:+.1%}, {r.ci[1]:+.1%}) | {acc} | {r.verdict} |")
+            lines.append(f"| {r.suite} | {r.n} | {r.missing} | {r.median_reference:g} | {r.median_candidate:g} | "
+                         f"{r.drift:+.1%} ({r.ci[0]:+.1%}, {r.ci[1]:+.1%}) | {acc} | {r.verdict} |")
         for r in self.results:
             lines += [f"- {r.suite}: {why}" for why in r.reasons]
         return "\n".join(lines)
 
 
-def evaluate_verbosity(suites: Mapping[str, tuple[Sequence[LengthSample], Sequence[LengthSample]]],
+def evaluate_verbosity(suites: Mapping[str, "tuple[Sequence[LengthSample], Sequence[LengthSample]] | SamplePairing"],
                        gate: VerbosityGate = VerbosityGate()) -> VerbosityReport:
-    """Run the gate on every suite (``name -> (reference, candidate)``); any failure fails the report."""
-    return VerbosityReport([gate.evaluate(ref, cand, suite=name) for name, (ref, cand) in suites.items()])
+    """Run the gate on every suite (``name -> (reference, candidate)`` or a :class:`SamplePairing`, whose missing
+    items count against coverage); any failure fails the report."""
+    results = []
+    for name, pair in suites.items():
+        if isinstance(pair, SamplePairing):
+            results.append(gate.evaluate(pair.reference, pair.candidate, suite=name, missing=len(pair.missing)))
+        else:
+            ref, cand = pair
+            results.append(gate.evaluate(ref, cand, suite=name))
+    return VerbosityReport(results)
 
 
 def load_samples(path: str | Path) -> dict[str, list[LengthSample]]:
@@ -185,12 +220,45 @@ def load_samples(path: str | Path) -> dict[str, list[LengthSample]]:
     return out
 
 
-def pair_by_id(reference: Sequence[LengthSample], candidate: Sequence[LengthSample]
-               ) -> tuple[list[LengthSample], list[LengthSample]]:
-    """Align two sample lists on ``item_id`` (items missing from either side are dropped)."""
+@dataclass(frozen=True)
+class SamplePairing:
+    """Reference and candidate samples aligned on ``item_id``, with what could not be paired."""
+
+    reference: list[LengthSample]
+    candidate: list[LengthSample]
+    missing: list[str]  # reference IDs the candidate did not return
+    extra: list[str]  # candidate IDs absent from the reference
+
+    @property
+    def coverage(self) -> float:
+        total = len(self.reference) + len(self.missing)
+        return len(self.reference) / total if total else 1.0
+
+
+def pair_samples(reference: Sequence[LengthSample], candidate: Sequence[LengthSample]) -> SamplePairing:
+    """Align two sample lists on ``item_id``, keeping count of unmatched items (they are not silently dropped).
+
+    Raises ``ValueError`` when an item has no ID or an ID repeats on either side (one would overwrite another)."""
+    for side, samples in (("reference", reference), ("candidate", candidate)):
+        ids = [s.item_id for s in samples]
+        if any(i is None for i in ids):
+            raise ValueError(f"every {side} item needs an id to pair by id")
+        dup = sorted({i for i in ids if ids.count(i) > 1})
+        if dup:
+            raise ValueError(f"duplicate {side} item ids: {dup[:5]}")
     by = {s.item_id: s for s in candidate}
     ref = [s for s in reference if s.item_id in by]
-    return ref, [by[s.item_id] for s in ref]
+    ref_ids = {s.item_id for s in reference}
+    return SamplePairing(ref, [by[s.item_id] for s in ref], [str(s.item_id) for s in reference if s.item_id not in by],
+                         [str(s.item_id) for s in candidate if s.item_id not in ref_ids])
+
+
+def pair_by_id(reference: Sequence[LengthSample], candidate: Sequence[LengthSample]
+               ) -> tuple[list[LengthSample], list[LengthSample]]:
+    """Align two sample lists on ``item_id``; unmatched items are dropped (use :func:`pair_samples` to count them,
+    as the gate does). Raises ``ValueError`` on missing or duplicate IDs."""
+    p = pair_samples(reference, candidate)
+    return p.reference, p.candidate
 
 
 # ============================================================ state precision
@@ -301,4 +369,4 @@ def _pooled(stats: Sequence) -> tuple[float, float]:
 
 
 __all__ = ["LengthSample", "VerbosityGate", "VerbosityResult", "VerbosityReport", "evaluate_verbosity", "load_samples",
-           "pair_by_id", "round_to", "round_state_", "completion_lengths", "AcceptanceGate", "AcceptanceResult"]
+           "pair_by_id", "pair_samples", "SamplePairing", "round_to", "round_state_", "completion_lengths", "AcceptanceGate", "AcceptanceResult"]

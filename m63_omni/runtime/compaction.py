@@ -4,10 +4,16 @@ A long session's *working context* (the model's KV and recurrent state) is an
 accelerator over the authoritative event log. When it outgrows its budget, this
 module replaces it with a smaller one built from the log:
 
-* **pinned** events are re-read verbatim, never paraphrased: the latest copy of
-  every distinct SYSTEM/DEVELOPER block (tool manifest, permissions), every
-  distinct USER message (brief, constraints) and anything ingested with
-  ``pin=True``; the control plane's ``user_request`` intakes are pinned as facts;
+* **pinned** events are re-read verbatim, never paraphrased: the first copy of
+  every distinct SYSTEM/DEVELOPER role block (tool manifest, permissions; control-
+  plane call statuses ingested at SYSTEM trust inside ``<|tool_result|>`` are
+  ordinary tool results), the brief (first USER message), the latest USER message,
+  older USER messages that state rules (newest first, within a token cap:
+  ``CompactionPolicy.user_pin_fraction`` of the target) and anything ingested with
+  ``pin=True``; the control plane's ``user_request`` intakes are pinned as facts
+  (cited, never re-read). The pinned floor therefore does not grow with every turn;
+  rule sentences of user messages that are not re-read are copied verbatim into
+  ``user_constraints`` (so it grows only with the number of distinct rules);
 * the most recent ``tail_events`` non-pinned context events stay verbatim;
 * everything older is *covered*: compacted into a structured summary whose
   items each cite the event IDs they came from.
@@ -16,11 +22,18 @@ Three tiers, tried in order until the result fits the target:
 
 * **tier 0** (observation masking): older assistant actions stay verbatim; older
   tool results and media become references (event ID + content hash; media can be
-  re-fetched by hash), plus current artifact heads, decisions and open issues;
+  re-fetched by hash), plus current artifact heads, decisions, open issues and
+  user constraints;
 * **tier 1** (structured summary): artifact heads, decisions, open issues and user
   constraints, with media references;
-* **tier 2** (discard and rebuild): only the current artifact heads and open
-  issues, rendered fresh from the log.
+* **tier 2** (discard and rebuild): only the current artifact heads, open issues
+  and user constraints, rendered fresh from the log.
+
+The summary always has room for its must-carry sections (artifact heads, user
+constraints, open issues): the runtime reserves their tokens, lower-priority items
+(decisions, references) are dropped first and listed in ``dropped_items``, and
+:func:`compaction_status` rejects a compaction that logs must-carry items it does
+not render.
 
 The result is recorded as a ``context_compaction`` event, a **derived view**:
 
@@ -33,10 +46,13 @@ The result is recorded as a ``context_compaction`` event, a **derived view**:
   only if the fork point comes after it;
 * trust only goes down: each summary item's label is the lowest label of the
   events it cites (and, for a model-written item, of everything the compactor
-  read). Items at ``UNTRUSTED`` are rendered in their own block inside
-  ``<|trust_untrusted|> ... <|/trust_untrusted|>``; the rest are rendered at
-  ``TOOL_VERIFIED`` at most, like any content-derived summary. The deterministic
-  compactor never paraphrases untrusted content: it references it by hash.
+  read, judged per field: a verified receipt's untrusted free-text fields count as
+  untrusted input, see :func:`compactor_entries`). Items at ``UNTRUSTED`` are
+  rendered in their own block inside ``<|trust_untrusted|> ... <|/trust_untrusted|>``;
+  the rest are rendered at ``TOOL_VERIFIED`` at most, like any content-derived
+  summary. The compaction's own label is the minimum over everything it cites
+  (re-checked by :func:`compaction_status`). The deterministic compactor never
+  paraphrases untrusted content: it references it by hash.
 
 Replay needs neither the compactor nor the tokenizer: the event stores the
 rendered summary tokens and the ordered context recipe. :class:`HeuristicCompactor`
@@ -61,13 +77,17 @@ POLICY_VERSION = "m63.compaction/v1"
 SECTIONS = ("artifact_heads", "decisions", "open_issues", "user_constraints", "references")
 #: Sections the runtime always derives from the log itself (never model-written).
 RUNTIME_SECTIONS = ("artifact_heads", "references")
+#: Every tier carries the user's rules: constraint sentences of user messages that are not re-read verbatim are
+#: copied verbatim into ``user_constraints`` (the overflow of the pinned set, never paraphrased).
 TIER_SECTIONS: dict[int, tuple[str, ...]] = {
-    0: ("artifact_heads", "decisions", "open_issues", "references"),
+    0: ("artifact_heads", "decisions", "open_issues", "user_constraints", "references"),
     1: ("artifact_heads", "decisions", "open_issues", "user_constraints", "references"),
-    2: ("artifact_heads", "open_issues"),
+    2: ("artifact_heads", "open_issues", "user_constraints"),
 }
+#: Sections a logged compaction must render (the runtime reserves the tokens for them; compaction_status checks it).
+MUST_CARRY = ("artifact_heads", "user_constraints", "open_issues")
 #: Rendering drops items from the end of this order first when the summary must shrink.
-_PRIORITY = {"artifact_heads": 0, "open_issues": 1, "user_constraints": 2, "decisions": 3, "references": 4}
+_PRIORITY = {"artifact_heads": 0, "user_constraints": 1, "open_issues": 2, "decisions": 3, "references": 4}
 MAX_ITEM_CHARS = 400
 _SKIP_KINDS = (COMPACTION_KIND, "delete")
 _CONSTRAINT = re.compile(
@@ -199,18 +219,55 @@ def _usable(lineage: Sequence[Event]) -> list[Event]:
     return [e for e in lineage if e.kind not in _SKIP_KINDS]
 
 
+def compaction_point(lineage: Sequence[Event]) -> Optional[str]:
+    """The event a compaction at the head of ``lineage`` is anchored to: the last event that is not a deletion
+    tombstone or another compaction (both may follow it, e.g. compacting right after a verified deletion)."""
+    usable = _usable(lineage)
+    return usable[-1].event_id if usable else None
+
+
+def _user_text(ev: Event, decode: Optional[Decoder]) -> Optional[str]:
+    """What a user said in ``ev`` (a ``user_request`` intake or a decoded USER token ingest), else ``None``."""
+    c = pin_class(ev)
+    if c == "request":
+        return str(ev.payload.get("text", ""))
+    if c == "user" and decode is not None:
+        return decode(ev.payload["tokens"])
+    return None
+
+
 def plan_compaction(lineage: Sequence[Event], *, tier: int, tail_events: int,
-                    tail_tokens: Optional[int] = None) -> CompactionPlan:
+                    tail_tokens: Optional[int] = None, user_pin_tokens: Optional[int] = None,
+                    decode: Optional[Decoder] = None, system_openers: Optional[Collection[int]] = None) -> CompactionPlan:
     """Split ``lineage`` (root to head, deleted events excluded) for a compaction at its head.
 
     The tail window holds up to ``tail_events`` non-pinned context events, and stops growing once its
     non-pinned positions would pass ``tail_tokens`` (the newest event is always kept).
+
+    USER messages outside the tail window: the brief (the first) and the latest are always re-read; older
+    ones are re-read newest first while all of them together stay within ``user_pin_tokens`` positions
+    (``None``: no cap). With ``decode`` only messages that state a rule (:func:`constraint_sentences`) are
+    candidates; the others are covered (their runs are summarised, and they stay re-readable by event ID).
+    Rule sentences of every user message that is not re-read reach the summary verbatim (``user_constraints``).
+
+    With ``system_openers`` (the ``<|system|>`` / ``<|developer|>`` token IDs) only SYSTEM/DEVELOPER ingests that
+    open a role block (tool manifest, permissions) are pinned; control-plane feedback ingested at SYSTEM trust
+    inside ``<|tool_result|>`` (call statuses) is an ordinary tool result, so the pinned set does not grow with
+    every step. Without it every SYSTEM/DEVELOPER token ingest is a candidate (first copy of each distinct one).
     """
     if tier not in TIER_SECTIONS:
         raise CompactionError(f"tier must be one of {sorted(TIER_SECTIONS)}")
     events = _usable(lineage)
     if not events:
         raise CompactionError("nothing to compact")
+    openers = None if system_openers is None else set(system_openers)
+
+    def kind(e: Event) -> Optional[str]:
+        c = pin_class(e)
+        if c == "system" and openers is not None and not (e.payload["tokens"] and e.payload["tokens"][0] in openers):
+            return None  # SYSTEM-trust feedback, not a role block: an ordinary context event
+        return c
+
     order = {e.event_id: i for i, e in enumerate(events)}
     ctx = [e for e in events if is_context_event(e)]
     user_pos = [order[e.event_id] for e in events if pin_class(e) in ("user", "request")]
@@ -222,7 +279,7 @@ def plan_compaction(lineage: Sequence[Event], *, tier: int, tail_events: int,
     start, n, used_tokens = len(ctx), 0, 0
     if tail_events > 0:
         for i in range(len(ctx) - 1, -1, -1):
-            counted = pin_class(ctx[i]) is None and not stale(ctx[i])
+            counted = kind(ctx[i]) is None and not stale(ctx[i])
             if counted and n and tail_tokens is not None and used_tokens + context_positions(ctx[i]) > tail_tokens:
                 break
             start = i
@@ -232,16 +289,37 @@ def plan_compaction(lineage: Sequence[Event], *, tier: int, tail_events: int,
                 if n >= tail_events:
                     break
     older, window = ctx[:start], ctx[start:]
-    # pinned set: the first copy of each distinct SYSTEM/DEVELOPER block and older USER message (so the system
-    # block stays first and repeated manifests are read once), every USER message inside the tail window (kept in
-    # place), explicit pins, and the control plane's user_request intakes (facts, never re-read)
-    first: dict[tuple[str, str], str] = {}
-    for e in events:
-        c = pin_class(e)
-        if c in ("system", "user"):
-            first.setdefault((c, e.payload.get("segment_hash", e.event_id)), e.event_id)
-    keep_pinned = set(first.values())
     window_ids = {e.event_id for e in window}
+    # pinned set: the first copy of each distinct SYSTEM/DEVELOPER block (so the system block stays first and
+    # repeated manifests are read once), a bounded set of USER messages (below), every USER message inside the tail
+    # window (kept in place), explicit pins, and the control plane's user_request intakes (facts, never re-read)
+    first: dict[str, str] = {}
+    for e in events:
+        if kind(e) == "system":
+            first.setdefault(e.payload.get("segment_hash", e.event_id), e.event_id)
+    keep_pinned = set(first.values())
+    users = [e for e in events if pin_class(e) == "user"]
+    if users:
+        always = [users[0]] + ([users[-1]] if users[-1] is not users[0] else [])
+        outside = [e for e in always if e.event_id not in window_ids]
+        keep_pinned.update(e.event_id for e in always)
+        shown = {e.payload.get("segment_hash", e.event_id) for e in always}
+        shown |= {e.payload.get("segment_hash", e.event_id) for e in users if e.event_id in window_ids}
+        used_tokens = sum(context_positions(e) for e in outside)
+        candidates: list[Event] = []
+        for e in users[1:-1]:  # first copy of each distinct older message not already re-read
+            h = e.payload.get("segment_hash", e.event_id)
+            if e.event_id in window_ids or h in shown:
+                continue
+            shown.add(h)
+            if decode is None or constraint_sentences(decode(e.payload["tokens"])):
+                candidates.append(e)
+        for e in reversed(candidates):  # newest first, within the cap
+            n_pos = context_positions(e)
+            if user_pin_tokens is not None and used_tokens + n_pos > user_pin_tokens:
+                continue
+            keep_pinned.add(e.event_id)
+            used_tokens += n_pos
     pinned = [e.event_id for e in events
               if pin_class(e) in ("explicit", "request") or e.event_id in keep_pinned
               or (pin_class(e) == "user" and e.event_id in window_ids)]
@@ -250,7 +328,7 @@ def plan_compaction(lineage: Sequence[Event], *, tier: int, tail_events: int,
     dropped = [e.event_id for e in window if stale(e)]
     if tier == 0:
         dropped = [e.event_id for e in older if stale(e)] + dropped
-    recent = [e.event_id for e in window if not stale(e) and (pin_class(e) is None or e.event_id in pinned_set)]
+    recent = [e.event_id for e in window if not stale(e) and (kind(e) is None or e.event_id in pinned_set)]
     prefix = [e.event_id for e in older if e.event_id in pinned_set]
     kept = [e.event_id for e in older if tier == 0 and e.kind == "note" and e.event_id not in pinned_set and not stale(e)]
     used = pinned_set | set(kept) | set(recent) | set(dropped)
@@ -352,23 +430,35 @@ class HeuristicCompactor:
         return open_issues(req.events)
 
     def _user_constraints(self, req: CompactionRequest) -> list[SummaryItem]:
-        out: list[SummaryItem] = []
-        seen: set[str] = set()
-        for e in req.events:
-            text = None
-            if pin_class(e) == "request":
-                text = str(e.payload.get("text", ""))
-            elif pin_class(e) == "user" and self.decode is not None:
-                text = self.decode(e.payload["tokens"])
-            for s in constraint_sentences(text or ""):
-                s = _clean(s)
-                if s and s not in seen:
-                    seen.add(s)
-                    out.append(SummaryItem("user_constraints", s, (e.event_id,), e.trust))
-        return out
+        return user_constraints(req, self.decode)
 
     def _references(self, req: CompactionRequest) -> list[SummaryItem]:
         return references(req)
+
+
+def user_constraints(req: CompactionRequest, decode: Optional[Decoder] = None) -> list[SummaryItem]:
+    """Rule sentences the user stated that the rebuilt context does not re-read verbatim, copied verbatim.
+
+    Sources are the control plane's ``user_request`` intakes (facts, never re-read) and USER token ingests the
+    plan does not re-read (decoded with ``decode`` or ``req.decode``). A sentence already visible in a re-read USER
+    message is skipped, so the summary carries exactly the overflow of the pinned set."""
+    decode = decode or req.decode
+    plan = req.plan
+    reread = set(plan.prefix) | set(plan.kept) | set(plan.recent)
+    seen: set[str] = set()
+    for e in req.events:
+        if e.event_id in reread and pin_class(e) == "user":
+            seen.update(_clean(s) for s in constraint_sentences(_user_text(e, decode) or ""))
+    out: list[SummaryItem] = []
+    for e in req.events:
+        if e.event_id in reread:
+            continue
+        for s in constraint_sentences(_user_text(e, decode) or ""):
+            s = _clean(s)
+            if s and s not in seen:
+                seen.add(s)
+                out.append(SummaryItem("user_constraints", s, (e.event_id,), e.trust))
+    return out
 
 
 def artifact_heads(events: Sequence[Event]) -> list[SummaryItem]:
@@ -473,16 +563,68 @@ def render_event(ev: Event, decode: Optional[Decoder] = None, *, redact_reasonin
     return out
 
 
+def compactor_entries(events: Sequence[Event], decode: Optional[Decoder] = None, *,
+                      redact_reasoning: bool = False) -> list[dict[str, Any]]:
+    """Renderings of ``events`` for a model-written compactor, split by what each part may be trusted for.
+
+    An event's label vouches for its structure, not for every string it carries (§9 rule 3, decision 20), so
+    free text that stays untrusted whatever the event's label is moved into a separate entry labelled
+    ``untrusted`` (same ``event_id``, so items can cite it), as the orchestrator does for observations:
+
+    * a receipt's recorded ``security.untrusted_output_fields`` (transcripts, OCR, titles, tags) are stripped from
+      its output; a receipt with no recorded security contract has its whole output moved (unknown fields are
+      untrusted); a ``rejected`` receipt may name a tool the model made up, so all of it is untrusted;
+    * a ``final`` event's ``unresolved_issues`` can quote rejected calls (made-up tool names, the model's
+      arguments): the trusted part keeps only their count.
+
+    Trusted and untrusted entries go to separate compactor calls (:class:`TrainedCompactor`), so text read from
+    an untrusted entry can only produce untrusted items."""
+    from ..agent.tools import extract_fields, strip_fields
+
+    out: list[dict[str, Any]] = []
+    for ev in events:
+        entry = render_event(ev, decode, redact_reasoning=redact_reasoning)
+        untrusted: Optional[dict[str, Any]] = None
+        p = ev.payload if isinstance(ev.payload, dict) else {}
+        if Trust(ev.trust) is not Trust.UNTRUSTED:
+            if ev.kind == "receipt" and p.get("status") == "rejected":
+                entry["trust"] = Trust.UNTRUSTED.value
+            elif ev.kind == "receipt" and p.get("output"):
+                output = p["output"]
+                security = p.get("security")
+                if not isinstance(security, Mapping):  # no recorded contract: the output's fields are unknown
+                    entry["content"]["output"] = None
+                    untrusted = {"output": output}
+                else:
+                    fields = [str(f) for f in security.get("untrusted_output_fields") or ()]
+                    extracted = extract_fields(output, fields) if fields else {}
+                    if fields:
+                        entry["content"]["output"] = strip_fields(output, fields)
+                    if extracted:
+                        untrusted = {"untrusted_output_fields": extracted}
+            elif ev.kind == "final" and p.get("unresolved_issues"):
+                issues = list(p["unresolved_issues"])
+                entry["content"]["unresolved_issues"] = len(issues)
+                untrusted = {"unresolved_issues": issues}
+        out.append(entry)
+        if untrusted is not None:
+            out.append({"event_id": ev.event_id, "seq": ev.seq, "kind": ev.kind, "trust": Trust.UNTRUSTED.value,
+                        "content": untrusted})
+    return out
+
+
 class TrainedCompactor:
     """A model-written compactor behind the runtime's rules (the trained arm of the ablation).
 
     ``generate(prompt) -> str | dict`` returns ``{"items": [{"section", "text", "cites"}, ...]}`` for the
     narrative sections (decisions, open issues, user constraints); artifact heads and references always
-    come from the log. The compactor reads trusted and untrusted events in **separate calls**, and every
-    item from a call is labelled with the lowest trust among that call's inputs, whatever it cites: a
-    summary written after reading untrusted content is untrusted (no injection laundering). Malformed
-    output, unknown sections and citations outside the compacted range are dropped; if nothing usable
-    is left, the ``fallback`` compactor's narrative is used and the fallback is recorded.
+    come from the log, and the runtime adds any user rule the model left out (:func:`runtime_summary`).
+    The compactor reads trusted and untrusted inputs in **separate calls**, and every item from a call is
+    labelled with the lowest trust among that call's inputs, whatever it cites: a summary written after
+    reading untrusted content is untrusted (no injection laundering). Inputs are split per field, not per
+    event (:func:`compactor_entries`): untrusted free text inside a verified receipt goes to the untrusted
+    call only. Malformed output, unknown sections and citations outside the compacted range are dropped; if
+    nothing usable is left, the ``fallback`` compactor's narrative is used and the fallback is recorded.
     """
 
     name = "trained"
@@ -503,22 +645,22 @@ class TrainedCompactor:
         narrative = tuple(s for s in request.sections if s not in RUNTIME_SECTIONS)
         if not narrative:
             return runtime
-        covered = request.covered_events()
-        groups = [[e for e in covered if Trust(e.trust) is not Trust.UNTRUSTED],
-                  [e for e in covered if Trust(e.trust) is Trust.UNTRUSTED]]
+        entries = compactor_entries(request.covered_events(), self.decode)
+        groups = [[r for r in entries if Trust(r["trust"]) is not Trust.UNTRUSTED],
+                  [r for r in entries if Trust(r["trust"]) is Trust.UNTRUSTED]]
         items: list[SummaryItem] = []
         reason = None
         for group in groups:
             if not group:
                 continue
-            floor = least_trusted([e.trust for e in group])
+            floor = least_trusted([r["trust"] for r in group])
             prompt = compactor_prompt(request, group, narrative, self.decode)
             try:
                 out = self.generate(prompt)
             except Exception as exc:  # noqa: BLE001 - a failing compactor falls back, never breaks the session
                 reason = f"generate raised {type(exc).__name__}"
                 continue
-            parsed, why = parse_model_items(out, narrative, {e.event_id for e in group})
+            parsed, why = parse_model_items(out, narrative, {r["event_id"] for r in group})
             reason = reason or why
             items += [SummaryItem(i.section, i.text, i.cites, least_trusted([floor, i.trust]).value, i.data) for i in parsed]
         if not items:
@@ -528,11 +670,17 @@ class TrainedCompactor:
         return CompactionSummary(tuple(runtime.items) + tuple(items))
 
 
-def compactor_prompt(request: CompactionRequest, events: Sequence[Event], sections: Sequence[str],
+def compactor_prompt(request: CompactionRequest, events: Sequence[Event | Mapping[str, Any]], sections: Sequence[str],
                      decode: Optional[Decoder]) -> dict[str, Any]:
-    """The input a model-written compactor sees (also the input side of an exported training pair)."""
+    """The input a model-written compactor sees for one call (the input side of an exported training pair).
+
+    ``events`` are :func:`compactor_entries` renderings (raw events are rendered and split here)."""
+    if all(isinstance(e, Event) for e in events):
+        rendered = compactor_entries([e for e in events if isinstance(e, Event)], decode)
+    else:
+        rendered = [dict(e) for e in events if not isinstance(e, Event)]
     return {"task": POLICY_VERSION, "tier": request.plan.tier, "sections": list(sections),
-            "events": [render_event(e, decode) for e in events],
+            "events": rendered,
             "pinned_event_ids": list(request.plan.pinned),
             "instructions": "Summarise decisions and their reasons, unresolved issues and user constraints. "
                             "Cite the event_id of every source. Pinned events are kept verbatim: do not restate them."}
@@ -582,6 +730,17 @@ def sanitize_summary(summary: CompactionSummary, request: CompactionRequest) -> 
         if text:
             out.append(SummaryItem(it.section, text, tuple(it.cites), trust.value, dict(it.data)))
     return CompactionSummary(tuple(out))
+
+
+def runtime_summary(compactor: Compactor, request: CompactionRequest) -> CompactionSummary:
+    """The summary the runtime logs: the compactor's output sanitised against the log, plus every user rule the
+    compactor left out (rules belong to the pinned set: they are carried verbatim whatever the compactor writes)."""
+    summary = sanitize_summary(compactor.summarize(request), request)
+    if "user_constraints" not in request.sections:
+        return summary
+    have = {it.text for it in summary.section("user_constraints")}
+    extra = tuple(it for it in user_constraints(request) if it.text not in have)
+    return CompactionSummary(summary.items + extra) if extra else summary
 
 
 # ================================================================== rendering
@@ -641,6 +800,20 @@ def render_segments(summary: CompactionSummary, tokenizer, *, tier: int, max_tok
     return build(keep[:lo])
 
 
+def must_carry_tokens(summary: CompactionSummary, tokenizer, *, tier: int) -> int:
+    """Tokens the must-carry items (:data:`MUST_CARRY`) take rendered on their own.
+
+    They come first in the rendering priority, so any budget of at least this many tokens renders all of them."""
+    must = CompactionSummary(tuple(it for it in summary.items if it.section in MUST_CARRY))
+    if not must.items:
+        return 0
+    return sum(len(s["tokens"]) for s in render_segments(must, tokenizer, tier=tier, max_tokens=1 << 62))
+
+
+def rendered_items(segments: Sequence[Mapping[str, Any]]) -> set[int]:
+    return {i for s in segments for i in s.get("items") or [] if isinstance(i, int)}
+
+
 # ================================================================== payloads
 @dataclass(frozen=True)
 class CompactionPolicy:
@@ -648,6 +821,9 @@ class CompactionPolicy:
     trigger_fraction: float = 0.65
     target_fraction: float = 0.35
     tail_events: int = 4
+    #: cap on re-read USER messages outside the tail window (the brief and the latest always stay), as a
+    #: fraction of the target; older messages beyond it are covered and their rules carried verbatim
+    user_pin_fraction: float = 0.25
 
     def __post_init__(self) -> None:
         if self.context_tokens <= 0:
@@ -656,6 +832,8 @@ class CompactionPolicy:
             raise CompactionError("need 0 < target_fraction < trigger_fraction <= 1")
         if self.tail_events < 0:
             raise CompactionError("tail_events must be >= 0")
+        if not 0 <= self.user_pin_fraction <= 1:
+            raise CompactionError("user_pin_fraction must be in [0, 1]")
 
     @classmethod
     def from_config(cls, cfg: "M63Config") -> "CompactionPolicy":
@@ -673,7 +851,12 @@ class CompactionPolicy:
 
     def to_dict(self) -> dict[str, Any]:
         return {"context_tokens": self.context_tokens, "trigger_fraction": self.trigger_fraction,
-                "target_fraction": self.target_fraction, "tail_events": self.tail_events}
+                "target_fraction": self.target_fraction, "tail_events": self.tail_events,
+                "user_pin_fraction": self.user_pin_fraction}
+
+    @property
+    def user_pin_tokens(self) -> int:
+        return int(self.user_pin_fraction * self.target_tokens)
 
 
 def build_payload(request: CompactionRequest, summary: CompactionSummary, segments: Sequence[Mapping[str, Any]], *,
@@ -708,6 +891,8 @@ def build_payload(request: CompactionRequest, summary: CompactionSummary, segmen
         "summary": summary.to_dict(),
         "summary_hash": content_hash(summary.to_dict()),
         "segments": [dict(s) for s in segments],
+        # items logged but not rendered (lower-priority sections dropped to fit the budget); never must-carry
+        "dropped_items": sorted(set(range(len(summary.items))) - rendered_items(segments)),
         "context": recipe,
         "compactor": comp,
         "model_version": model_version,
@@ -760,6 +945,11 @@ def compaction_status(log: EventLog, ev: Event, *, lineage_ids: Optional[Collect
             return f"cited event {eid} is not on this lineage"
     if log.get(p["point"]).chain_hash != p.get("point_chain_hash"):
         return "chain hash at the compaction point does not match"
+    floor = least_trusted([log.get(c).trust for c in compaction_cited_ids(p)]).value
+    if p.get("trust") != floor:
+        return f"trust {p.get('trust')!r} is not the minimum of the cited events ({floor})"
+    if ev.trust != floor:
+        return "event label differs from the compaction's trust"
     try:
         summary = CompactionSummary.from_dict(p.get("summary") or {})
     except (KeyError, TypeError, ValueError):
@@ -780,6 +970,10 @@ def compaction_status(log: EventLog, ev: Event, *, lineage_ids: Optional[Collect
         t = Trust(s.get("trust", Trust.UNTRUSTED.value))
         if t.rank < Trust.TOOL_VERIFIED.rank or any(Trust(summary.items[i].trust).rank > t.rank for i in idx):
             return "segment rendered above its items' trust"
+    shown = rendered_items(segs)
+    hidden = [i for i, it in enumerate(summary.items) if it.section in MUST_CARRY and i not in shown]
+    if hidden:
+        return f"must-carry item {hidden[0]} ({summary.items[hidden[0]].section}) is logged but not rendered"
     if vocab is not None:
         why = _segment_structure(segs, vocab)
         if why:
@@ -832,14 +1026,83 @@ def active_compaction(log: EventLog, lineage: Sequence[Event], *, tokenizer_vers
 
 
 # ============================================================ session driver
+@dataclass(frozen=True)
+class CompactionBuild:
+    """A compaction as the runtime would log it, before it is logged (also what the eval suite scores)."""
+
+    request: CompactionRequest
+    summary: CompactionSummary
+    segments: tuple[dict[str, Any], ...]
+    verbatim_tokens: int  # positions of the events the rebuilt context re-reads
+    floor_tokens: int  # tokens reserved for the must-carry items
+    fallback: Optional[str] = None
+
+    @property
+    def tier(self) -> int:
+        return self.request.plan.tier
+
+    @property
+    def tokens_after(self) -> int:
+        return self.verbatim_tokens + sum(len(s["tokens"]) for s in self.segments)
+
+    @property
+    def rendered(self) -> CompactionSummary:
+        """The items the model actually sees (dropped items are logged, never rendered)."""
+        shown = rendered_items(self.segments)
+        return CompactionSummary(tuple(it for i, it in enumerate(self.summary.items) if i in shown))
+
+    @property
+    def dropped(self) -> list[int]:
+        return sorted(set(range(len(self.summary.items))) - rendered_items(self.segments))
+
+
+def role_openers(tokenizer) -> Optional[set[int]]:
+    """Token IDs that open a SYSTEM/DEVELOPER role block, or ``None`` when the tokenizer cannot say."""
+    try:
+        return {int(tokenizer.special_id(n)) for n in ("<|system|>", "<|developer|>")}
+    except (AttributeError, KeyError, ValueError):
+        return None
+
+
+def build_compaction(lineage: Sequence[Event], tokenizer, *, policy: CompactionPolicy, compactor: Compactor,
+                     decode: Optional[Decoder] = None, tiers: Sequence[int] = (0, 1, 2)) -> CompactionBuild:
+    """Plan, summarise and render a compaction at the head of ``lineage`` (deleted events excluded).
+
+    Tiers are tried in order; the first whose rebuilt context fits ``policy.target_tokens`` is used, else the
+    smallest (on a tie, the one that drops fewer items). The summary gets ``target - verbatim`` tokens but never
+    less than its must-carry items need, so artifact heads, user rules and open issues are always rendered;
+    lower-priority items (decisions, references) are dropped first and listed in the payload's ``dropped_items``."""
+    if not tiers:
+        raise CompactionError("no tiers to try")
+    best: Optional[CompactionBuild] = None
+    openers = role_openers(tokenizer)
+    for tier in tiers:
+        plan = plan_compaction(lineage, tier=tier, tail_events=policy.tail_events, tail_tokens=policy.target_tokens // 2,
+                               user_pin_tokens=policy.user_pin_tokens, decode=decode, system_openers=openers)
+        req = CompactionRequest(tuple(_usable(lineage)), plan, TIER_SECTIONS[tier], decode)
+        summary = runtime_summary(compactor, req)
+        by = req.by_id()
+        verbatim = sum(context_positions(by[e]) for e in plan.prefix + plan.kept + plan.recent)
+        verbatim += len(plan.dropped_reasoning)  # their opening token only
+        floor = must_carry_tokens(summary, tokenizer, tier=tier)
+        segments = render_segments(summary, tokenizer, tier=tier, max_tokens=max(policy.target_tokens - verbatim, floor))
+        cand = CompactionBuild(req, summary, tuple(segments), verbatim, floor, getattr(compactor, "last_fallback", None))
+        if best is None or (cand.tokens_after, len(cand.dropped)) < (best.tokens_after, len(best.dropped)):
+            best = cand  # on a tie, the tier that logs only what it renders
+        if cand.tokens_after <= policy.target_tokens:
+            best = cand
+            break
+    assert best is not None
+    return best
+
+
 def compact_session(session, tokenizer, *, compactor: Optional[Compactor] = None,
                     policy: Optional[CompactionPolicy] = None, force: bool = False,
                     tiers: Sequence[int] = (0, 1, 2)) -> Optional[Event]:
     """Compact ``session``'s working context when it exceeds ``policy.trigger_tokens`` (or always with ``force``).
 
-    Tiers are tried in order; the first whose rebuilt context fits ``policy.target_tokens`` is used, else
-    the smallest. Nothing is logged when compaction would not shrink the context. Returns the
-    ``context_compaction`` event, or ``None``.
+    See :func:`build_compaction` for the tiers and the summary budget. Nothing is logged when compaction would
+    not shrink the context. Returns the ``context_compaction`` event, or ``None``.
     """
     policy = policy or CompactionPolicy.from_config(session.model.cfg)
     decode = _decoder(tokenizer)
@@ -849,29 +1112,12 @@ def compact_session(session, tokenizer, *, compactor: Optional[Compactor] = None
         return None
     session.commit_assistant()
     lineage = list(session.log.replay(session.branch_id, tenant_id=session.tenant_id))
-    best = None
-    for tier in tiers:
-        plan = plan_compaction(lineage, tier=tier, tail_events=policy.tail_events, tail_tokens=policy.target_tokens // 2)
-        req = CompactionRequest(tuple(_usable(lineage)), plan, TIER_SECTIONS[tier], decode)
-        summary = sanitize_summary(compactor.summarize(req), req)
-        verbatim = sum(context_positions(req.by_id()[e]) for e in plan.prefix + plan.kept + plan.recent)
-        verbatim += len(plan.dropped_reasoning)  # their opening token only
-        budget = max(policy.target_tokens - verbatim, min(64, policy.target_tokens))
-        segments = render_segments(summary, tokenizer, tier=tier, max_tokens=budget)
-        after = verbatim + sum(len(s["tokens"]) for s in segments)
-        cand = (after, tier, req, summary, segments, getattr(compactor, "last_fallback", None))
-        if best is None or after < best[0]:
-            best = cand
-        if after <= policy.target_tokens:
-            best = cand
-            break
-    assert best is not None
-    after, tier, req, summary, segments, fallback = best
-    if after >= before and not force:
+    build = build_compaction(lineage, tokenizer, policy=policy, compactor=compactor, decode=decode, tiers=tiers)
+    if build.tokens_after >= before and not force:
         return None
-    payload = build_payload(req, summary, segments, compactor=compactor, model_version=session.model_version,
-                            tokenizer_version=session.tokenizer_version, policy=policy, tokens_before=before,
-                            log=session.log, fallback=fallback)
+    payload = build_payload(build.request, build.summary, build.segments, compactor=compactor,
+                            model_version=session.model_version, tokenizer_version=session.tokenizer_version,
+                            policy=policy, tokens_before=before, log=session.log, fallback=build.fallback)
     return session.compact(payload)
 
 
@@ -887,10 +1133,12 @@ def export_compaction_pairs(log: EventLog, *, branch_id: Optional[str] = None, d
                             redact_reasoning: bool = False) -> list[dict[str, Any]]:
     """Training pairs from logged, still-valid compactions (SFT input -> structured summary).
 
-    Each pair carries the compactor input (the covered events, rendered as :func:`compactor_prompt` does),
-    the target summary with per-item trust labels, the pinned IDs (copied verbatim, never targets) and
-    the pre- and post-compaction context recipes, so a trainer can add RECAP's self-distillation term
-    (the same policy with the full history as teacher). Pairs are ``pending_review`` like trajectories.
+    Each pair carries the compactor input (the covered events as :func:`compactor_entries`: untrusted free text
+    split into ``untrusted`` entries, so a trainer can rebuild the separate trusted and untrusted calls), the
+    target summary with per-item trust labels, the pinned IDs (copied verbatim, never targets) and the pre- and
+    post-compaction context recipes, so a trainer can add RECAP's self-distillation term (the same policy with
+    the full history as teacher). The pair's trust is recomputed from the cited events, never read from the
+    payload. Pairs are ``pending_review`` like trajectories.
     """
     branches = [branch_id] if branch_id else sorted(log.branches)
     out, seen = [], set()
@@ -904,21 +1152,22 @@ def export_compaction_pairs(log: EventLog, *, branch_id: Optional[str] = None, d
                 events = [x for x in lineage if x.event_id in set(p["covers"]["event_ids"])]
                 summary = CompactionSummary.from_dict(p["summary"])
                 full_ctx = [x.event_id for x in lineage if x.event_id in ids_before and is_context_event(x)]
+                trust = least_trusted([log.get(c).trust for c in compaction_cited_ids(p)])
                 pair = {
                     "compaction_event_id": e.event_id,
                     "branch_id": b,
                     "tier": p["tier"],
                     "compactor": p["compactor"],
                     "input": {"task": POLICY_VERSION, "tier": p["tier"],
-                              "events": [render_event(x, decode, redact_reasoning=redact_reasoning) for x in events],
+                              "events": compactor_entries(events, decode, redact_reasoning=redact_reasoning),
                               "pinned_event_ids": p["pinned"]},
                     "target": {"items": [{k: v for k, v in it.to_dict().items() if k != "data"} for it in summary.items
                                          if it.section not in RUNTIME_SECTIONS]},
                     "runtime_items": [it.to_dict() for it in summary.items if it.section in RUNTIME_SECTIONS],
-                    "trust": p["trust"],
+                    "trust": trust.value,
                     "self_distillation": {"full_context_events": full_ctx, "compacted_context": p["context"]},
                     "context_tokens": {"before": p["context_tokens_before"], "after": p["context_tokens_after"]},
-                    "labels": {"review_status": "pending_review", "contains_untrusted": Trust(p["trust"]) is Trust.UNTRUSTED},
+                    "labels": {"review_status": "pending_review", "contains_untrusted": trust is Trust.UNTRUSTED},
                 }
                 out.append(redact(pair) if redact else pair)
             ids_before.add(e.event_id)
@@ -931,4 +1180,6 @@ __all__ = [
     "plan_compaction", "sanitize_summary", "render_segments", "render_event", "build_payload", "compaction_status",
     "active_compaction", "compact_session", "export_compaction_pairs", "least_trusted", "rendered_trust",
     "constraint_sentences", "artifact_heads", "open_issues", "is_context_event", "pin_class", "is_reasoning",
+    "MUST_CARRY", "CompactionBuild", "build_compaction", "compactor_entries", "runtime_summary", "user_constraints",
+    "must_carry_tokens", "rendered_items", "compaction_point", "role_openers",
 ]

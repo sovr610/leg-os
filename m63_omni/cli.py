@@ -179,9 +179,14 @@ def cmd_validate(a: argparse.Namespace) -> int:
 
 
 def cmd_compaction_eval(a: argparse.Namespace) -> int:
-    from .eval.compaction import run_compaction_suite, runtime_fixture, synthetic_fixture
+    from .eval.compaction import (CompactionGate, CompactionSuiteReport, long_session_fixture, run_compaction_suite,
+                                  runtime_fixture, synthetic_fixture)
 
-    rep = run_compaction_suite([synthetic_fixture(), runtime_fixture()], tail_events=a.tail_events)
+    gate = CompactionGate(require_within_trigger=True)
+    rep = run_compaction_suite([synthetic_fixture(), runtime_fixture()], tail_events=a.tail_events, gate=gate)
+    # a many-turn session under a tight budget, compacted with the runtime's tier cascade
+    long = run_compaction_suite([long_session_fixture()], tiers=((0, 1, 2),), gate=gate)
+    rep = CompactionSuiteReport(rep.cases + long.cases, gate)
     if a.json:
         Path(a.json).write_text(json.dumps(rep.to_dict(), indent=2, default=float) + "\n")
     print(rep.to_markdown())
@@ -189,11 +194,12 @@ def cmd_compaction_eval(a: argparse.Namespace) -> int:
 
 
 def cmd_verbosity_gate(a: argparse.Namespace) -> int:
-    from .eval.verbosity import VerbosityGate, evaluate_verbosity, load_samples, pair_by_id
+    from .eval.verbosity import VerbosityGate, evaluate_verbosity, load_samples, pair_samples
 
     ref, cand = load_samples(a.reference), load_samples(a.candidate)
-    suites = {name: pair_by_id(ref[name], cand.get(name, [])) for name in ref}
-    rep = evaluate_verbosity(suites, VerbosityGate(max_relative_drift=a.tolerance, min_items=a.min_items))
+    suites = {name: pair_samples(ref[name], cand.get(name, [])) for name in ref}
+    rep = evaluate_verbosity(suites, VerbosityGate(max_relative_drift=a.tolerance, min_items=a.min_items,
+                                                   min_coverage=a.min_coverage))
     if a.json:
         Path(a.json).write_text(json.dumps(rep.to_dict(), indent=2) + "\n")
     print(rep.to_markdown())
@@ -275,6 +281,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--candidate", required=True, help="same format, same items")
     s.add_argument("--tolerance", type=float, default=0.05, help="allowed relative drift of the median length")
     s.add_argument("--min-items", type=int, default=20)
+    s.add_argument("--min-coverage", type=float, default=1.0,
+                   help="share of the reference items the candidate must return (fail below it)")
     s.add_argument("--json")
     s.set_defaults(fn=cmd_verbosity_gate)
     s = sub.add_parser("validate-configs", help="strictly validate every YAML config")

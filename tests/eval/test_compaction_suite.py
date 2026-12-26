@@ -44,7 +44,7 @@ def test_fixture_ground_truth_is_real(editing):
     assert kinds.count("final") == 5 and "verification" in kinds
     assert len(editing.constraints) == 4  # rules stated across turns 1, 3 and 5
     statuses = [e.payload.get("status") for e in editing.log.replay(editing.branch_id) if e.kind == "receipt"]
-    assert "failed" in statuses and statuses.count("ok") == 4
+    assert "failed" in statuses and statuses.count("ok") == 5  # 3 edits, the web search and the ASR transcript
     head = list(editing.log.replay(editing.branch_id))[-1].event_id
     assert set(editing.heads_at(head)) == {"asset_91"}
 
@@ -71,7 +71,9 @@ def test_the_gate_catches_forgetful_and_laundering_compactors(editing):
     assert not rep.passed
     agg = rep.aggregate()
     assert agg["forgetful/tier1"]["fact_retention"] < 1.0 and agg["forgetful/tier1"]["continuity"] < 1.0
-    assert agg["forgetful/tier1"]["constraint_retention"] == 1.0  # rules survive anyway: the user's text is pinned
+    # rules survive anyway: user messages are re-read and the runtime carries every other rule verbatim
+    assert agg["forgetful/tier1"]["constraint_retention"] == 1.0
+    assert agg["forgetful/tier1"]["decision_retention"] == 0.0
     assert agg["leaky/tier1"]["trust_violations"] > 0
 
 

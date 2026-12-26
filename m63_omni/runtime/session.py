@@ -50,7 +50,7 @@ from ..model.cache import HybridCache
 from ..model.interleave import AVPart, ImagePart, Part, TextPart, build_sequence
 from ..model.m63 import M63Omni
 from ..model.memory import MemoryState
-from .compaction import CompactionError, active_compaction, compaction_status
+from .compaction import CompactionError, active_compaction, compaction_point, compaction_status
 from .event_log import COMPACTION_KIND, MAIN_BRANCH, Event, EventLog, TenantIsolationError
 
 
@@ -452,7 +452,9 @@ class Session:
         self._reset_state()
         restored = False
         if use_checkpoints:
-            limit = self._first_deleted_index(branch_id, lineage)  # never restore state that saw deleted content
+            # never restore state that saw deleted content. State under a compaction was rebuilt from its recipe
+            # (cited, non-deleted events only), so only deletions after the compaction event can be in it.
+            limit = self._first_deleted_index(branch_id, lineage, start=comp + 1 if comp >= 0 else 0)
             for i in range(min(len(lineage), limit) - 1, max(comp, 0) - 1, -1):
                 cp = self.checkpoints.get(lineage[i].event_id)
                 if (cp is not None and (cp.cache is None or cp.cache.loop_passes == self.loop_passes)
@@ -471,15 +473,20 @@ class Session:
     def _vocab(self) -> tuple[int, int]:
         return self.model.cfg.model.vocab_size, self.model.cfg.model.special_tokens
 
-    def _first_deleted_index(self, branch_id: str, lineage: list[Event]) -> int:
-        """Index in ``lineage`` (deleted events excluded) of the first event after a deleted one; ``len`` if none."""
+    def _first_deleted_index(self, branch_id: str, lineage: list[Event], *, start: int = 0) -> int:
+        """Index in ``lineage`` (deleted events excluded) of the first event after a deleted one; ``len`` if none.
+
+        Deleted events before ``lineage[start]`` are ignored (they cannot be in state rebuilt from a later
+        compaction's recipe), and so are deleted compactions (only checkpoints tagged with them saw them)."""
         full = list(self.log.replay(branch_id, include_deleted=True, tenant_id=self.tenant_id))
         if len(full) == len(lineage):
             return len(lineage)
         kept = 0
         for e in full:
             if self.log.is_deleted(e.event_id):
-                return kept
+                if kept >= start and e.kind != COMPACTION_KIND:
+                    return kept
+                continue
             kept += 1
         return len(lineage)
 
@@ -514,7 +521,7 @@ class Session:
         self._alive()
         self.commit_assistant()
         lineage = list(self.log.replay(self.branch_id, tenant_id=self.tenant_id))
-        if not lineage or payload.get("point") != lineage[-1].event_id:
+        if not lineage or payload.get("point") != compaction_point(lineage):
             raise CompactionError("a compaction must be made at the branch head")
         trust = Trust(payload.get("trust", Trust.UNTRUSTED.value))
         probe = Event("pending", -1, self.tenant_id, self.session_id, self.branch_id, lineage[-1].event_id,
