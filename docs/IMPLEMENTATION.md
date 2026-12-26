@@ -274,11 +274,15 @@ makes no capability claims**.
         (2, our choice) are flagged.
       - **End of decay.** `cooldown_fraction` compares candidates at the end of a cooldown branch
         (`Trainer.cooldown_branch` deep-copies weights, optimizer state and counters). A step's LR is set
-        at its start, so a k-step decay trains at progress 0, …, (k−1)/k. A cooldown therefore takes at
-        least 2 steps after at least 1 stable step; a shorter candidate gets no cooldown and a note. A
-        readout counts as end-of-decay only when the LR after its last step is the floor and at least 2
-        trained steps fell in the decay. Plain `decay_fraction` runs follow the same rule. Results record
-        `schedule.decay_steps`.
+        at its start, so a k-step decay trains at progress 0, …, (k−1)/k, and its first step trains at
+        the rate the decay starts from. A readout counts as end-of-decay only when the LR after its last
+        step is the floor and at least 2 trained steps ran below that starting rate
+        (`train/schedule.py: lowered_steps`). A cooldown therefore takes at least 3 steps after at least 1 stable
+        step; a shorter candidate gets no cooldown and a note. Plain `decay_fraction` and cosine runs
+        follow the same rule, and so does the check that evaluated checkpoints sit inside the decay: a
+        checkpoint counts from the first lowered step on. A WSD decay start that float rounding puts a few
+        ulps off a whole position is snapped to it, so an aligned window's first step stays at the peak.
+        Results record `schedule.decay_steps` and `schedule.steps_below_decay_start`.
       - **Other options.** `readout: merge` scores an average of the evaluated checkpoints. `post_sft`
         applies a model → model hook (`train/sft_readout.py`: prompt-masked SFT on a copy) before scoring.
         `floor_metrics` are non-inferiority gates against the reference.

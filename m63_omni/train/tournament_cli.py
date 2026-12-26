@@ -23,7 +23,9 @@ def add_protocol_arguments(s: argparse.ArgumentParser) -> None:
     g.add_argument("--merge-method", choices=["uniform", "ema", "minus_sqrt"], default="uniform")
     g.add_argument("--cooldown-fraction", type=float, default=0.0,
                    help="compare WSD candidates after a cooldown branch over this final fraction of their steps "
-                        "(replaces each candidate's training.decay_fraction; 0 keeps the plain schedule)")
+                        "(a cooldown of >= 3 steps after >= 1 stable step; a candidate with fewer than 4 steps gets "
+                        "none and is reported as not end-of-decay; replaces each candidate's training.decay_fraction; "
+                        "0 keeps the plain schedule)")
     g.add_argument("--post-sft-data", help="JSONL of (context, target) pairs for a short SFT readout before scoring")
     g.add_argument("--post-sft-steps", type=int, default=20)
     g.add_argument("--floor-metrics", nargs="*", default=[],

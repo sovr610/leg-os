@@ -55,7 +55,8 @@ def test_default_run_is_the_original_algorithm():
 
 def test_bpb_vector_noise_model_cooldown_and_merge_readout(tmp_path):
     suite = synthetic_suite(tiny(), 3)
-    cands = _cands("ratio_3to1", "batch_16m_lr3e4", "optimizer_muon")
+    # a warmup shorter than the 1 stable step, so the cooldown branches off the plateau
+    cands = _cands("ratio_3to1", "batch_16m_lr3e4", "optimizer_muon", base=tiny(training={"warmup_positions": 128}))
     rep = run_tournament(cands, steps=4, bpb_suite=suite, checkpoint_window=2, readout="merge", merge_method="minus_sqrt",
                          cooldown_fraction=0.5, **FAST)
     names = [f"bpb/{c}" for c in suite.categories()]
@@ -68,10 +69,12 @@ def test_bpb_vector_noise_model_cooldown_and_merge_readout(tmp_path):
             assert nz["band"] == max(nz["bootstrap_half"], nz["checkpoint_std"], nz["seed_std"]) and nz["seed_std"] == 0
             assert r.metric_ci[m] == pytest.approx((r.metrics[m] - nz["band"], r.metrics[m] + nz["band"]))
         assert any(r.noise[m]["checkpoint_std"] > 0 for m in names)  # two checkpoints differ
-        if r.name != "batch_16m_lr3e4":  # its 2 steps cannot hold a stable step and a cooldown of >= 2 steps
+        if r.name != "batch_16m_lr3e4":  # its 2 steps cannot hold a stable step and a cooldown of >= 3 steps
             assert r.schedule["end_of_decay"] and r.schedule["final_lr"] == pytest.approx(0.1 * r.schedule["peak_lr"])
         assert len(r.checkpoint_metrics) == 2
-    assert by["ratio_3to1"].schedule["stable_steps"] == 2 and by["ratio_3to1"].schedule["cooldown_steps"] == 2
+    # 0.5 x 4 steps is 2, but a cooldown takes >= 3 steps: its first trains at the peak, and the readout needs 2 below
+    s = by["ratio_3to1"].schedule
+    assert (s["stable_steps"], s["cooldown_steps"], s["decay_steps"], s["steps_below_decay_start"]) == (1, 3, 3, 2)
     assert by["ratio_3to1"].checkpoint_steps == [3, 4]
     # 2x batch at a matched position budget: twice the rows, half the steps, 1.5x the LR
     b16 = by["batch_16m_lr3e4"]
@@ -150,12 +153,15 @@ def test_sft_readout_trains_a_copy_on_targets_only():
 
 def test_cosine_and_short_cooldowns_end_at_the_floor():
     base = tiny(training={"warmup_positions": 128})
-    rep = run_tournament(_cands("ratio_3to1", "schedule_cosine", "schedule_minus_sqrt", base=base), steps=3,
+    rep = run_tournament(_cands("ratio_3to1", "schedule_cosine", "schedule_minus_sqrt", base=base), steps=4,
                          cooldown_fraction=0.34, **FAST)
     by = {r.name: r for r in rep.results}
-    # 0.34 x 3 steps rounds to 1, but a cooldown takes >= 2 steps (a 1-step cooldown would train at the peak)
-    assert by["ratio_3to1"].schedule["cooldown_steps"] == 2 and by["schedule_minus_sqrt"].schedule["decay_shape"] == "minus_sqrt"
+    # 0.34 x 4 steps rounds to 1, but a cooldown takes >= 3 steps (its first step trains at the peak, and an
+    # end-of-decay readout needs 2 below it)
+    assert by["ratio_3to1"].schedule["cooldown_steps"] == 3 and by["schedule_minus_sqrt"].schedule["decay_shape"] == "minus_sqrt"
     assert by["schedule_cosine"].schedule["cooldown_steps"] == 0  # cosine decays throughout: no branch
+    # cosine: one warmup step (128 positions), then the decay's first step at the peak and 2 below it
+    assert by["schedule_cosine"].schedule["steps_below_decay_start"] == 2
     assert all(r.schedule["end_of_decay"] for r in rep.results) and not rep.not_end_of_decay
 
 

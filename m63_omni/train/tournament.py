@@ -66,10 +66,12 @@ their outputs are unchanged:
   candidate's own ``training.decay_fraction`` (the report notes candidates that override it); without
   ``cooldown_fraction`` the plain schedule decays over each candidate's ``decay_fraction`` and also ends at the
   floor once the run outlasts the warmup. A step's learning rate is set at its start, so a k-step decay trains at
-  progress 0, 1/k, ..., (k-1)/k: a cooldown takes >= 2 steps after >= 1 stable step, and a readout counts as the
-  end of a decay only when >= 2 of its trained steps fell in the decay (a shorter candidate, or a plain run whose
-  ``decay_fraction`` window holds fewer than 2 steps, is reported as not compared there). Readouts can be a checkpoint merge
-  (``readout="merge"``, :mod:`m63_omni.train.merge`) over the evaluated checkpoints.
+  progress 0, 1/k, ..., (k-1)/k and its first step trains at the rate the decay starts from. A readout counts as the
+  end of a decay only when the rate after its last step is the floor and >= 2 trained steps ran below that starting
+  rate (:func:`~m63_omni.train.schedule.lowered_steps`), so a cooldown takes >= 3 steps after >= 1 stable step. A
+  shorter candidate, or a plain run whose decay lowers fewer than 2 steps, is reported as not compared there, and
+  evaluated checkpoints count as inside the decay only from the first lowered step on. Readouts can be a checkpoint
+  merge (``readout="merge"``, :mod:`m63_omni.train.merge`) over the evaluated checkpoints.
 * **Post-SFT readout** (``post_sft``): a hook applied to every evaluated model before scoring
   (:func:`~m63_omni.train.sft_readout.make_sft_readout`).
 * **Non-inferiority floors** (``floor_metrics``): a candidate that loses more than the tolerance to the
@@ -113,7 +115,7 @@ from ..model.m63 import M63Omni
 from ..model.manifest import build_manifest
 from ..runtime.capacity import gdn_state_bytes, kv_bytes_per_token
 from .merge import MERGE_METHODS, merge_state_dicts, merge_weights
-from .schedule import decay_begins
+from .schedule import decay_begins, lowered_steps
 from .trainer import Trainer, as_batch, synthetic_batch
 
 BatchFn = Callable[[M63Config, int, int, int, int], Any]  # (cfg, cursor, batch, seq_len, seed) -> batch
@@ -239,7 +241,8 @@ class TournamentReport:
                        "research uses the last 5-10 checkpoints of the decay)")
         if self.not_end_of_decay:
             out.append("not compared at the end of a learning-rate decay: " + ", ".join(self.not_end_of_decay)
-                       + " (use cooldown_fraction, or more steps than the warmup)")
+                       + " (use cooldown_fraction with >= 4 steps per candidate, or enough steps past the warmup that "
+                       "the decay_fraction window trains >= 2 steps below the peak)")
         if self.window_outside_decay:
             out.append("evaluated checkpoints start before the decay: " + ", ".join(self.window_outside_decay))
         if self.budget_mismatch:
@@ -336,6 +339,12 @@ class TournamentReport:
             out += ["", f"Not decision-grade metrics (SNR < {self.snr_threshold:g}): " + ", ".join(self.low_snr_metrics)
                     + ". Their differences are within noise at this scale."]
         return out
+
+
+#: An end-of-decay readout needs this many trained steps below the rate its decay starts from (a decay's first step
+#: trains at that rate, so a cooldown takes one step more).
+_END_OF_DECAY_STEPS = 2
+_MIN_COOLDOWN_STEPS = _END_OF_DECAY_STEPS + 1
 
 
 # ----------------------------------------------------------------- candidates
@@ -886,15 +895,16 @@ def run_tournament(
             cand_notes.append(f"position budget: {n_steps} steps x {rows} rows = {n_steps * rows * S} positions, "
                               f"{budget_mismatch[c.name]:+.0%} vs the matched {target_rows * S:.0f}{hint}")
         n_cool = 0
-        # >= 1 stable step before the branch and >= 2 cooldown steps: a k-step decay trains at progress 0, 1/k, ...
-        # (decay_begins), so a 1-step cooldown would train at the peak
-        no_room_for_cooldown = cooldown_fraction > 0 and not cosine and n_steps < 3
-        if cooldown_fraction > 0 and not cosine and n_steps >= 3:
-            n_cool = min(n_steps - 1, max(2, round(cooldown_fraction * n_steps)))
+        # >= 1 stable step before the branch and a cooldown that lowers >= _END_OF_DECAY_STEPS steps: a k-step decay
+        # trains at progress 0, 1/k, ..., (k-1)/k (decay_begins), so its first step trains at the rate it starts from
+        no_room_for_cooldown = cooldown_fraction > 0 and not cosine and n_steps < 1 + _MIN_COOLDOWN_STEPS
+        if cooldown_fraction > 0 and not cosine and not no_room_for_cooldown:
+            n_cool = min(n_steps - 1, max(_MIN_COOLDOWN_STEPS, round(cooldown_fraction * n_steps)))
         if no_room_for_cooldown:
             why = ("1 step leaves no stable phase to branch from" if n_steps == 1 else
-                   f"{n_steps} steps cannot hold a stable step and a cooldown of >= 2 steps, and a 1-step cooldown "
-                   "would train at the peak learning rate")
+                   f"{n_steps} steps cannot hold a stable step and a cooldown of >= {_MIN_COOLDOWN_STEPS} steps: a "
+                   f"cooldown's first step trains at the rate it starts from, and the readout needs "
+                   f"{_END_OF_DECAY_STEPS} steps below it")
             cand_notes.append(f"cooldown_fraction ({why}; not an end-of-decay readout)")
         n_stable = n_steps - n_cool
         # checkpoint_every counts base steps (steps of `batch` rows): convert so windows cover the same positions
@@ -911,13 +921,12 @@ def run_tournament(
         if cand_notes:
             notes.setdefault(c.name, []).extend(cand_notes)
         pps = rows * S
-        if n_cool:
-            decay_from = n_stable
-        elif cosine:
-            decay_from = min(n_steps, math.ceil(tcfg.warmup_positions / pps))
-        else:
-            decay_from = math.ceil(n_steps * (1.0 - tcfg.decay_fraction))
-        if len(snap_steps) > 1 and snap_steps[0] <= decay_from:
+        # the planned schedule (the trainer's below): a checkpoint is inside the decay once it has trained a lowered
+        # step, the same rule as the end-of-decay readout
+        planned = lowered_steps([i * pps for i in range(n_steps)], n_steps * pps, tcfg,
+                                decay_start=n_stable * pps if n_cool else None)
+        first_lowered = planned.index(True) if any(planned) else n_steps
+        if len(snap_steps) > 1 and snap_steps[0] <= first_lowered:
             window_outside_decay.append(c.name)
 
         def train_one(train_seed: int, cfg=cfg, S=S, n_steps=n_steps, rows=rows, n_cool=n_cool, n_stable=n_stable,
@@ -1035,16 +1044,21 @@ def run_tournament(
         alarms = sorted(alarm_set)
         peak = tcfg.peak_lr
         end_lr = trainer.lr_at(trainer.state.positions)  # the rate a next step would use: the floor after any decay
-        # what was trained: the steps taken in the decay (decay_begins; the first trains at the rate it starts from).
-        # end_lr is the floor even when that was one step or none (a 1-step cooldown or decay_fraction window)
-        begins = decay_begins(trainer.total_positions, tcfg, decay_start=trainer.decay_start_positions)
-        decay_steps = sum(1 for start in [0] + [h["positions"] for h in hist[:-1]] if start >= begins)
+        # what was trained: the steps taken in the decay (decay_begins), and of those the steps that ran below the rate
+        # it starts from (a decay's first step trains at that rate). end_lr is the floor even when the decay lowered one
+        # step or none (a decay_fraction window of 1-2 steps starting on a step boundary, or min_lr_ratio 1)
+        starts = [0] + [h["positions"] for h in hist[:-1]]
+        sched = dict(decay_start=trainer.decay_start_positions)
+        begins = decay_begins(trainer.total_positions, tcfg, **sched)
+        decay_steps = sum(1 for start in starts if start >= begins)
+        below = sum(lowered_steps(starts, trainer.total_positions, tcfg, **sched))
         at_floor = abs(end_lr - peak * tcfg.min_lr_ratio) <= 1e-9 * max(peak, 1e-12) and not no_room_for_cooldown
-        end_of_decay = at_floor and decay_steps >= 2
+        end_of_decay = at_floor and below >= _END_OF_DECAY_STEPS
         if at_floor and not end_of_decay:
             notes.setdefault(c.name, []).append(
-                f"{decay_steps} of its {n_steps} steps trained in the learning-rate decay, which needs >= 2 (a decay's "
-                "first step trains at the rate it starts from); not an end-of-decay readout")
+                f"{below} of its {n_steps} steps trained below the rate its learning-rate decay starts from, which "
+                f"needs >= {_END_OF_DECAY_STEPS} (a step's rate is set at its start, so a decay's first step trains at "
+                "the starting rate); not an end-of-decay readout")
         if not end_of_decay:
             not_end_of_decay.append(c.name)
         r = CandidateResult(
@@ -1062,7 +1076,8 @@ def run_tournament(
             checkpoint_steps=snap_steps if checkpoint_window > 1 else [], checkpoint_metrics=ckpt_per_seed[0],
             batch_rows=rows,
             schedule={"schedule": tcfg.schedule, "decay_shape": tcfg.decay_shape, "stable_steps": n_stable,
-                      "cooldown_steps": n_cool, "decay_steps": decay_steps, "peak_lr": peak, "final_lr": end_lr,
+                      "cooldown_steps": n_cool, "decay_steps": decay_steps, "steps_below_decay_start": below,
+                      "peak_lr": peak, "final_lr": end_lr,
                       "end_of_decay": end_of_decay, "optimizer": tcfg.optimizer},
             scales=dict(c.scales), training_effective={k: getattr(tcfg, k) for k in c.scales},
             pending_gates=required_post_sft_gates(c.cfg),

@@ -4,6 +4,7 @@ windows in base steps, recorded ratios), notes for overrides a run replaces, the
 rule for both optimizers."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,7 @@ from m63_omni.eval.bpb import BPBSuite, fit_item, score_suite, synthetic_progres
 from m63_omni.model.m63 import M63Omni
 from m63_omni.train import muon, trainer as trainer_mod
 from m63_omni.train import tournament as tmod
-from m63_omni.train.schedule import lr_at
+from m63_omni.train.schedule import decay_begins, decay_start_lr, lowered_steps, lr_at, wsd_decay_start
 from m63_omni.train.tournament import Candidate, _unexercised, build_candidates, run_tournament, write_report
 from m63_omni.train.trainer import Trainer, build_optimizer, synthetic_batch
 
@@ -117,7 +118,8 @@ def test_batch_arms_at_few_steps_keep_a_stable_phase_and_matched_checkpoint_wind
     assert sq.schedule["stable_steps"] == 1 and sq.schedule["cooldown_steps"] == 3
     s = sq.schedule
     assert s["end_of_decay"] and s["final_lr"] == pytest.approx(0.1 * s["peak_lr"])
-    # the 2x arm's 2 steps cannot hold a stable step and a cooldown of >= 2 steps (a 1-step cooldown trains at the peak)
+    # the 2x arm's 2 steps cannot hold a stable step and a cooldown of >= 3 steps (a cooldown's first step trains at
+    # the peak, and the readout needs 2 below it)
     s = by["batch_16m_lr3e4"].schedule
     assert s["stable_steps"] == 2 and s["cooldown_steps"] == 0 and not s["end_of_decay"]
     assert any("cooldown_fraction (2 steps cannot hold" in n for n in rep.notes["batch_16m_lr3e4"])
@@ -155,8 +157,8 @@ def test_batch_arms_at_few_steps_keep_a_stable_phase_and_matched_checkpoint_wind
 def test_unmatched_budget_and_a_cooldown_inside_the_warmup_are_reported(monkeypatch):
     calls = _record_score_suite(monkeypatch)
     suite = BPBSuite(synthetic_progression_items(tiny(), 2), name="prog")
-    base = tiny(training={"warmup_positions": 2048})
-    # steps x batch = 14 rows is not a multiple of the 2x arm's 4 rows (it trains 4 steps, each cooldown >= 2 steps)
+    base = tiny(training={"warmup_positions": 1600})
+    # steps x batch = 14 rows is not a multiple of the 2x arm's 4 rows (it trains 4 steps, each cooldown >= 3 steps)
     rep = run_tournament(_cands("ratio_3to1", "batch_16m_lr3e4", base=base), steps=7, cooldown_fraction=0.5,
                          bpb_suite=suite, **FAST)
     assert calls and not any(calls)  # packed mode scores packed
@@ -167,17 +169,22 @@ def test_unmatched_budget_and_a_cooldown_inside_the_warmup_are_reported(monkeypa
     assert any("position budget not matched" in g and "batch_16m_lr3e4 +14%" in g for g in rep.protocol_gaps)
     assert any("use steps divisible by 2" in n for n in rep.notes["batch_16m_lr3e4"])
     assert rep.to_dict()["budget_mismatch"] == {"batch_16m_lr3e4": pytest.approx(1 / 7)}
-    # the base's cooldown starts after 3 steps (192 positions), at 193/2048 of the peak (below the 10% floor): held,
-    # not raised, so its readout is not at the end of a decay; the 2x arm's starts at 257/2048 and does reach the floor
+    # the 2x arm's cooldown starts after 1 step (128 positions), at 129/1600 of the peak (below the 10% floor): held,
+    # not raised, so its readout is not at the end of a decay and it lowers no step
+    s = b16.schedule
+    assert s["stable_steps"] == 1 and s["cooldown_steps"] == 3 and s["final_lr"] == pytest.approx(s["peak_lr"] * 129 / 1600)
+    assert not s["end_of_decay"] and s["steps_below_decay_start"] == 0 and rep.not_end_of_decay == ["batch_16m_lr3e4"]
+    # the base's starts after 3 steps (192 positions) at 193/1600 of the peak, above the floor, and reaches it. Its
+    # 4 cooldown steps are counted against that starting rate, not the peak: the first trains at it, 3 run below
     r = by["ratio_3to1"].schedule
-    assert r["stable_steps"] == 3 and r["final_lr"] == pytest.approx(r["peak_lr"] * 193 / 2048)
-    assert not r["end_of_decay"] and rep.not_end_of_decay == ["ratio_3to1"]
-    assert b16.schedule["stable_steps"] == 2 and b16.schedule["end_of_decay"]
+    assert r["stable_steps"] == 3 and r["cooldown_steps"] == 4 and r["steps_below_decay_start"] == 3
+    assert r["end_of_decay"] and r["final_lr"] == pytest.approx(0.1 * r["peak_lr"])
 
 
-def test_end_of_decay_needs_two_steps_trained_in_the_decay(monkeypatch):
-    """A k-step decay trains at progress 0, 1/k, ..., (k-1)/k (the LR is set before each step), so a 1-step cooldown,
-    or a decay_fraction window holding one step, trains entirely at the peak: not an end-of-decay readout."""
+def test_end_of_decay_needs_two_steps_trained_below_the_decay_start(monkeypatch):
+    """A k-step decay trains at progress 0, 1/k, ..., (k-1)/k (the LR is set before each step), so its first step trains
+    at the rate the decay starts from. An end-of-decay readout needs 2 trained steps below that rate: a cooldown takes
+    >= 3 steps, and a decay_fraction window that lowers one step is not an end-of-decay readout."""
     lrs: list = []
     real = trainer_mod.Trainer.train_step
 
@@ -193,26 +200,107 @@ def test_end_of_decay_needs_two_steps_trained_in_the_decay(monkeypatch):
     def run(cand, steps, cooldown_fraction=0.0):
         lrs.clear()
         rep = run_tournament([cand], steps=steps, cooldown_fraction=cooldown_fraction, **FAST)
-        return rep, rep.results[0].schedule
+        s = rep.results[0].schedule
+        # the count is what was trained: decay steps whose recorded rate is below the rate the decay started from
+        start = lrs[s["stable_steps"]] if s["cooldown_steps"] else peak
+        assert s["steps_below_decay_start"] == sum(1 for lr in lrs[len(lrs) - s["decay_steps"]:] if lr < start)
+        return rep, s
 
-    # 4 steps at 0.2 used to give a 1-step cooldown at the peak; a cooldown now has >= 2 steps, the last below the peak
+    # 4 steps at 0.2: the cooldown is raised to 3 steps (1 stable); the first trains at the peak, 2 below it
     rep, s = run(Candidate("a", base, {}), 4, 0.2)
-    assert (s["stable_steps"], s["cooldown_steps"], s["decay_steps"]) == (2, 2, 2)
-    assert lrs[-2] == pytest.approx(peak) and lrs[-1] < peak and s["end_of_decay"] and not rep.not_end_of_decay
-    # 2 steps cannot hold a stable step and a 2-step cooldown
-    rep, s = run(Candidate("a", base, {}), 2, 0.5)
-    assert s["cooldown_steps"] == 0 and not s["end_of_decay"] and rep.not_end_of_decay == ["a"]
-    assert any("cooldown_fraction (2 steps" in n and "not an end-of-decay readout" in n for n in rep.notes["a"])
+    assert (s["stable_steps"], s["cooldown_steps"], s["decay_steps"], s["steps_below_decay_start"]) == (1, 3, 3, 2)
+    assert lrs[1] == pytest.approx(peak) and lrs[1] > lrs[2] > lrs[3] and s["end_of_decay"] and not rep.not_end_of_decay
+    # 3 and 2 steps cannot hold a stable step and a 3-step cooldown (3 steps used to give a 2-step cooldown that lowered
+    # one step)
+    for n in (3, 2):
+        rep, s = run(Candidate("a", base, {}), n, 0.5)
+        assert s["cooldown_steps"] == 0 and not s["end_of_decay"] and rep.not_end_of_decay == ["a"]
+        assert any(f"cooldown_fraction ({n} steps cannot hold a stable step and a cooldown of >= 3 steps" in x
+                   and "not an end-of-decay readout" in x for x in rep.notes["a"])
     # the plain schedule: tiny's 10% decay window of 4 steps holds no step, so every step trained at the peak (the LR
-    # after the last step is the floor, which is all the old check looked at)
+    # after the last step is the floor, which is all the first check looked at)
     rep, s = run(Candidate("a", base, {}), 4)
     assert lrs == pytest.approx([peak] * 4) and s["final_lr"] == pytest.approx(0.1 * peak)
-    assert s["decay_steps"] == 0 and not s["end_of_decay"] and rep.not_end_of_decay == ["a"]
-    assert any("0 of its 4 steps" in n for n in rep.notes["a"])
-    # 10 steps with a 20% window: 2 steps in the decay (the first at the peak, where the decay starts)
+    assert s["decay_steps"] == s["steps_below_decay_start"] == 0 and not s["end_of_decay"] and rep.not_end_of_decay == ["a"]
+    assert any("0 of its 4 steps trained below the rate its learning-rate decay starts from" in x for x in rep.notes["a"])
+    # 10 steps with a 20% window: 2 steps in the decay, the first at the peak where it starts, so only 1 below it
     rep, s = run(Candidate("a", base.replace(training={"decay_fraction": 0.2}), {}), 10)
-    assert lrs[-2] == pytest.approx(peak) and lrs[-1] < peak
-    assert s["decay_steps"] == 2 and s["end_of_decay"] and not rep.not_end_of_decay and "a" not in rep.notes
+    assert lrs[-2] == pytest.approx(peak) and lrs[-1] < peak and s["final_lr"] == pytest.approx(0.1 * peak)
+    assert (s["decay_steps"], s["steps_below_decay_start"]) == (2, 1) and not s["end_of_decay"]
+    assert rep.not_end_of_decay == ["a"] and any("1 of its 10 steps" in x for x in rep.notes["a"])
+    # 15 steps: 3 in the window, 2 below the peak
+    rep, s = run(Candidate("a", base.replace(training={"decay_fraction": 0.2}), {}), 15)
+    assert (s["decay_steps"], s["steps_below_decay_start"]) == (3, 2) and s["end_of_decay"] and "a" not in rep.notes
+    # 12 steps: the window starts inside step 10 (at 9.6 steps), so both of its steps train below the peak
+    rep, s = run(Candidate("a", base.replace(training={"decay_fraction": 0.2}), {}), 12)
+    assert lrs[-2] < peak and (s["decay_steps"], s["steps_below_decay_start"]) == (2, 2) and s["end_of_decay"]
+
+
+def test_checkpoints_count_as_inside_the_decay_from_the_first_lowered_step():
+    base = tiny(multimodal={"enabled": False}, training={"warmup_positions": 1})
+    # 4 steps at 0.5: 1 stable step, then a 3-step cooldown whose first step (step 2) trains at the peak. A window of the
+    # last 3 checkpoints (after steps 2, 3, 4) starts with one that has trained no lowered step
+    rep = run_tournament([Candidate("a", base, {})], steps=4, cooldown_fraction=0.5, checkpoint_window=3, **FAST)
+    assert rep.results[0].checkpoint_steps == [2, 3, 4] and rep.window_outside_decay == ["a"]
+    assert rep.results[0].schedule["end_of_decay"] and any("start before the decay" in g for g in rep.protocol_gaps)
+    rep = run_tournament([Candidate("a", base, {})], steps=4, cooldown_fraction=0.5, checkpoint_window=2, **FAST)
+    assert rep.results[0].checkpoint_steps == [3, 4] and rep.window_outside_decay == []
+    # a plain 20% window: at 10 steps its first step (step 9) trains at the peak, so a checkpoint after it is outside
+    wsd = base.replace(training={"decay_fraction": 0.2})
+    rep = run_tournament([Candidate("a", wsd, {})], steps=10, checkpoint_window=2, **FAST)
+    assert rep.results[0].checkpoint_steps == [9, 10] and rep.window_outside_decay == ["a"]
+    rep = run_tournament([Candidate("a", wsd, {})], steps=15, checkpoint_window=2, **FAST)
+    assert rep.results[0].checkpoint_steps == [14, 15] and rep.window_outside_decay == []
+    # cosine with a 1-step warmup: step 2 trains at the peak where the decay starts, steps 3-4 below it
+    cos = base.replace(training={"schedule": "cosine", "warmup_positions": 64})
+    rep = run_tournament([Candidate("a", cos, {})], steps=4, checkpoint_window=3, **FAST)
+    assert rep.results[0].checkpoint_steps == [2, 3, 4] and rep.window_outside_decay == ["a"]
+    rep = run_tournament([Candidate("a", cos, {})], steps=4, checkpoint_window=2, **FAST)
+    assert rep.results[0].checkpoint_steps == [3, 4] and rep.window_outside_decay == []
+    assert rep.results[0].schedule["end_of_decay"]
+
+
+@pytest.mark.parametrize("shape", ["linear", "minus_sqrt"])
+def test_an_aligned_decay_window_stays_aligned_under_float_rounding(shape):
+    """5 steps x 64 positions x (1 - 0.8) is 63.99999999999999 in float: unsnapped, minus_sqrt trained step 2 a hair
+    below the peak and counted it as lowered, while linear did not."""
+    base = tiny(multimodal={"enabled": False},
+                training={"warmup_positions": 1, "decay_fraction": 0.8, "decay_shape": shape})
+    rep = run_tournament([Candidate("a", base, {})], steps=5, checkpoint_window=4, **FAST)
+    s = rep.results[0].schedule
+    assert (s["decay_steps"], s["steps_below_decay_start"]) == (4, 3) and s["end_of_decay"]
+    assert rep.results[0].checkpoint_steps == [2, 3, 4, 5] and rep.window_outside_decay == ["a"]
+
+
+def test_lowered_steps_count_rates_below_the_decay_start_in_every_schedule():
+    t = tiny(training={"warmup_positions": 100}).training
+    P = 64
+    starts = [i * P for i in range(8)]
+    # a cooldown from the plateau: its first step is at the peak
+    assert lowered_steps(starts[:5], 5 * P, t, decay_start=2 * P) == [False, False, False, True, True]
+    assert decay_start_lr(5 * P, t, decay_start=2 * P) == t.peak_lr
+    # a cooldown from inside the warmup, above the floor: counted against the rate reached there, not the peak
+    warm = replace(t, warmup_positions=200)
+    flags = lowered_steps(starts[:4], 4 * P, warm, decay_start=P)
+    assert decay_start_lr(4 * P, warm, decay_start=P) == pytest.approx(t.peak_lr * (P + 1) / 200) and flags == [
+        False, False, True, True]
+    # ... and one held below the floor lowers nothing
+    held = replace(t, warmup_positions=2048)
+    assert not any(lowered_steps(starts[:4], 4 * P, held, decay_start=P))
+    # cosine: the step at the end of the warmup trains at the peak
+    cos = replace(t, schedule="cosine", warmup_positions=2 * P)
+    assert lowered_steps(starts, 8 * P, cos) == [False, False, False, True, True, True, True, True]
+    # a WSD window overlapping the warmup: the decay already lowered the rate when the warmup ends
+    over = replace(t, warmup_positions=7 * P, decay_fraction=0.5)
+    assert lowered_steps(starts, 8 * P, over) == [False] * 7 + [True]
+    assert lr_at(7 * P, 8 * P, over) < over.peak_lr
+    # no decay to speak of (floor = peak): nothing is lowered
+    assert not any(lowered_steps(starts, 8 * P, replace(t, min_lr_ratio=1.0)))
+    # a WSD start a few ulps off a whole position is snapped to it; a real fractional part is kept
+    assert 320 * (1 - 0.8) != 64 and wsd_decay_start(320, replace(t, decay_fraction=0.8)) == 64.0
+    assert 10 * 32 * (1 - 0.7) != 96 and decay_begins(320, replace(t, warmup_positions=1, decay_fraction=0.7)) == 96.0
+    assert wsd_decay_start(768, replace(t, decay_fraction=0.2)) == pytest.approx(614.4)
+    assert lr_at(64, 320, replace(t, warmup_positions=1, decay_fraction=0.8, decay_shape="minus_sqrt")) == t.peak_lr
 
 
 # ------------------------------------------------------------------ notes, relative keys, optimizer rule
