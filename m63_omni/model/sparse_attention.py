@@ -96,7 +96,12 @@ def indexer_parameters(model: nn.Module) -> list[nn.Parameter]:
 
 
 def freeze_all_but_indexers(model: nn.Module) -> int:
-    """Warm-up phase: train only the indexers (Qwen stage 1). Returns the number of trainable parameters."""
+    """Warm-up phase: train only the indexers (Qwen stage 1). Returns the number of trainable parameters.
+
+    Frozen routers also stop their auxiliary-loss-free bias updates (``Router.update_bias``), so the whole
+    non-indexer state, buffers included, stays the dense checkpoint's. Re-enabling ``requires_grad`` for the joint
+    phase resumes both. The trainer clips indexer gradients under their own norm (``train.trainer``).
+    """
     keep = {id(p) for p in indexer_parameters(model)}
     if not keep:
         raise ValueError("the model has no QSA indexers (attention.sparse.kind is not 'qsa')")

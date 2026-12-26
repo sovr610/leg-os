@@ -254,8 +254,10 @@ def test_manifest_and_capacity_account_for_qsa():
     assert cap.sparse_kv_tokens_read(qsa_rec, 1000) == 1000  # short contexts are read whole (identical to dense)
     warm = qsa_rec.replace(attention={"sparse": {"phase": "warmup"}})
     assert cap.sparse_kv_tokens_read(warm, 131072) == 131072  # the warm-up phase still attends densely
-    f = cap.serving_footprint(qsa_rec, 131072)
-    assert f.indexer == 12 * 131072 // 4 * 128 and f.total > cap.serving_footprint(rec, 131072).total
+    f = cap.serving_footprint(qsa_rec, 131072)  # FP8 pooled keys of the 12 global layers and the MTP layer(s)
+    assert f.indexer == (12 + qsa_rec.mtp.layers) * 131072 // 4 * 128 and f.total > cap.serving_footprint(rec, 131072).total
+    assert cap.session_footprint(qsa_rec, 131072, kv_dtype_bytes=1).indexer == 12 * 131072 // 4 * 128  # no MTP KV
+    assert cap.indexer_key_bytes_per_token(qsa_rec, include_mtp=True) == (12 + qsa_rec.mtp.layers) * 128 / 4
 
 
 def test_model_card_reports_sparse_decode_reads_only_when_enabled():
@@ -287,3 +289,111 @@ def test_model_card_reports_sparse_decode_reads_only_when_enabled():
 def test_invalid_sparse_configs_are_rejected(override, message):
     with pytest.raises(ConfigError, match=message):
         reference().replace(attention={"sparse": {"kind": "qsa", **override}})
+
+
+def test_decode_uses_the_gather_path_and_prefill_reports_every_key_read(sparse_model, rand_ids, monkeypatch):
+    import m63_omni.kernels.sparse_attention as ks
+
+    gathered = []
+    real = ks.gather_decode_attention
+
+    def spy(q, k, v, attended, backend="sdpa"):
+        out, n = real(q, k, v, attended, backend)
+        gathered.append(n)
+        return out, n
+
+    monkeypatch.setattr(ks, "gather_decode_attention", spy)
+    cfg = sparse_model.cfg
+    ids = rand_ids(cfg, 1, 60)
+    n_mem = cfg.memory.read_tokens_per_anchor
+    attn = [b.mixer for b in sparse_model.blocks if b.kind == "gated_gqa"]
+    with torch.no_grad():
+        cache = sparse_model.prefill(ids[:, :59]).cache
+        assert not gathered  # prefill applies the selection as a mask: every key is read ...
+        assert all(a.last_kv_tokens_read == n_mem + 59 for a in attn)
+        assert all(a.last_kv_tokens_attended < a.last_kv_tokens_read for a in attn)  # ... though fewer are attended
+        sparse_model.step(ids[:, 59:], cache)
+    assert len(gathered) == len(attn) and all(n == n_mem + 8 + 4 for n in gathered)  # one gather per global layer
+    assert all(a.last_kv_tokens_read == a.last_kv_tokens_attended == n_mem + 8 + 4 for a in attn)
+
+
+def test_warmup_trainer_steps_change_only_the_indexers(dense):
+    from m63_omni.train.trainer import Trainer, synthetic_batch
+
+    cfg = _sparse(budget=8, phase="warmup")
+    model = convert_dense_to_sparse(dense, cfg).train()
+    freeze_all_but_indexers(model)
+    before = {k: v.clone() for k, v in model.state_dict().items()}
+    tr = Trainer(model, lambda c: synthetic_batch(cfg, c, 2, 48, 0), total_positions=10**6)
+    for _ in range(3):
+        m = tr.train_step()
+    after = model.state_dict()
+    changed = sorted(k for k in before if not torch.equal(before[k], after[k]))
+    assert changed and all(".indexer." in k for k in changed)  # router biases (buffers) included: nothing else moves
+    assert m["indexer_grad_norm"] > 0 and m["backbone_grad_norm"] == 0.0
+    for p in model.parameters():  # unfreezing for the joint phase resumes the router bias updates
+        p.requires_grad_(True)
+    router = model.blocks[0].moe.router
+    bias = router.bias.clone()
+    router.update_bias(torch.tensor([5.0] + [0.0] * (cfg.moe.routed_experts - 1)))
+    assert not torch.equal(router.bias, bias)
+
+
+def test_trainer_clips_indexer_and_backbone_gradients_separately(monkeypatch):
+    from m63_omni.train.trainer import Trainer, synthetic_batch
+
+    torch.manual_seed(0)
+    cfg = _sparse(budget=8, training={"clip_grad_norm": 1.0})
+    model = M63Omni(cfg).train()
+    clip = []
+    real = torch.nn.utils.clip_grad_norm_
+
+    def spy(params, max_norm, *a, **k):
+        params = list(params)
+        clip.append({id(p) for p in params})
+        return real(params, max_norm, *a, **k)
+
+    tr = Trainer(model, lambda c: synthetic_batch(cfg, c, 2, 48, 0), total_positions=10**6)
+    idx = {id(p) for p in indexer_parameters(model)}
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", spy)
+    # a huge indexer KL weight: under one global norm it would shrink the LM update to almost nothing
+    tr.cfg = cfg.replace(attention={"sparse": {"indexer_loss_weight": 1e6}})
+    m = tr.train_step()
+    monkeypatch.undo()
+    assert clip == [{id(p) for p in model.parameters()} - idx, idx]
+    assert m["indexer_grad_norm"] > 1e3 * m["backbone_grad_norm"] > 0
+    torch.manual_seed(0)
+    dense = M63Omni(tiny(multimodal={"enabled": False})).train()
+    d = Trainer(dense, lambda c: synthetic_batch(dense.cfg, c, 2, 48, 0), total_positions=10**6).train_step()
+    assert "indexer_grad_norm" not in d and "backbone_grad_norm" not in d  # default: one global clip, as before
+
+
+def test_capacity_cli_and_session_report_the_indexer_cache(capsys):
+    import re
+
+    from m63_omni.cli import main
+    from m63_omni.runtime.session import Session
+
+    assert main(["capacity", "--config", str(ROOT / "configs" / "long_context_qsa.yaml")]) == 0
+    out = capsys.readouterr().out
+    line = next(ln for ln in out.splitlines() if ln.strip().startswith("128K:") and " GB (" in ln)
+    total = float(re.search(r"128K: (\d+\.\d+) GB", line).group(1))
+    assert "indexer" in line
+    nums = dict(re.findall(r"(KV|MTP KV|indexer|checkpoints) (\d+\.\d+)", line))
+    mb = float(re.search(r"state\+memory (\d+) MB", line).group(1))
+    assert sum(float(v) for v in nums.values()) + mb / 1e3 == pytest.approx(total, abs=0.02)  # the parts add up
+    lower = next(ln for ln in out.splitlines() if ln.strip().startswith("128K: KV"))
+    assert "indexer" in lower
+    assert main(["capacity", "--config", str(ROOT / "configs" / "long_context.yaml")]) == 0
+    assert "indexer" not in capsys.readouterr().out  # dense: unchanged output
+
+    torch.manual_seed(0)
+    model = M63Omni(_sparse()).eval()
+    s = Session(model, "t", "s")
+    s.ingest(list(range(1, 30)))
+    b = s.state_bytes()
+    assert b["indexer"] == s.cache.indexer_bytes() > 0 and b["kv"] == s.cache.kv_bytes()
+    torch.manual_seed(0)
+    d = Session(M63Omni(tiny(multimodal={"enabled": False})).eval(), "t", "s")
+    d.ingest(list(range(1, 30)))
+    assert d.state_bytes()["indexer"] == 0

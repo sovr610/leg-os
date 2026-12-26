@@ -93,7 +93,12 @@ class Router(nn.Module):
 
     @torch.no_grad()
     def update_bias(self, counts: torch.Tensor) -> None:
-        """Auxiliary-loss-free balancing: raise the bias of under-loaded experts (DeepSeek-V3)."""
+        """Auxiliary-loss-free balancing: raise the bias of under-loaded experts (DeepSeek-V3).
+
+        A frozen router (``weight.requires_grad`` False, e.g. the QSA indexer-only warm-up) keeps its routing.
+        """
+        if not self.weight.requires_grad:
+            return
         c = counts.to(device=self.bias.device, dtype=self.bias.dtype)
         if c.sum() <= 0:
             return

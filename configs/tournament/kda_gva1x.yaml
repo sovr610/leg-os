@@ -1,0 +1,8 @@
+# Recurrent-width arm 1x via grouped value heads (docs/RESEARCH_2026-12.md §4.1): 8 value heads x 128 = 1024 = 1x hidden
+# over the base's key heads. On proxy_faithful (4 key heads, 0.5x) this is the proxy analogue of the full-scale
+# candidate `value_heads: 32` over 16 key heads (configs/recommended_value_heads32.yaml): the arm that decides it
+# ("adopt value_heads 32 if 1x beats 0.5x"). On proxy_1b3 (8 key heads) it is the `kda` arm itself and the tournament
+# skips it as a duplicate. Un-trimmed; kda_gva1x_isoactive pays for the extra value heads.
+extends: ../proxy_1b3.yaml
+model: {hybrid_pattern: [kda, kda, kda, gated_gqa]}
+gdn: {value_heads: 8, inner_width: 1024}

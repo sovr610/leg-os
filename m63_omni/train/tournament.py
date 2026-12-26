@@ -10,7 +10,10 @@ Variant files (``configs/tournament/*.yaml``) are small overrides of the proxy
 config. The runner applies each variant's overrides to a chosen *base* (the
 1.3B proxy on real hardware, ``configs/tiny.yaml`` for a CPU smoke run), and
 re-fits memory anchors so they always sit on attention layers of the variant's
-hybrid pattern.
+hybrid pattern. A variant with ``tournament: {match_active: <variant>}`` has its
+expert width re-solved on the chosen base so its active parameters match that
+variant's (iso-active arms stay iso-active on any base), and a candidate whose
+re-fitted config is identical to an earlier one is skipped as a duplicate.
 
 The runner trains on text batches with the multimodal front end disabled, so a
 variant that only changes ``multimodal`` settings (timestamp mode, AV window)
@@ -56,6 +59,7 @@ class Candidate:
     name: str
     cfg: M63Config
     overrides: dict
+    fits: list[str] = field(default_factory=list)  # settings re-fitted to the base (e.g. iso-active expert width)
 
 
 @dataclass
@@ -98,6 +102,7 @@ class TournamentReport:
     notes: dict[str, list[str]] = field(default_factory=dict)  # overrides a candidate carried but this run did not exercise
     data: str = "synthetic"  # "synthetic" (the default batch_fn) or "custom" (caller-supplied held-out data)
     seeds: int = 1
+    fits: dict[str, list[str]] = field(default_factory=dict)  # settings build_candidates re-fitted to this base
 
     @property
     def winners(self) -> list[str]:
@@ -121,7 +126,7 @@ class TournamentReport:
         return {"base_fingerprint": self.base_fingerprint, "budget": self.budget, "mode": self.mode, "winners": self.winners,
                 "tolerances": self.tolerances, "results": [asdict(r) for r in self.results], "skipped": self.skipped,
                 "notes": self.notes, "data": self.data, "seeds": self.seeds, "decision_grade": self.decision_grade,
-                "not_decision_grade_reasons": self.not_decision_grade_reasons}
+                "not_decision_grade_reasons": self.not_decision_grade_reasons, "fits": self.fits}
 
     def to_markdown(self) -> str:
         lines = [f"# Proxy tournament ({self.budget}-matched, {self.mode} training)", ""]
@@ -153,6 +158,9 @@ class TournamentReport:
         if pending:
             lines += ["", "Pending post-SFT gates (never a winner on pre-training loss; see m63_omni.eval.termination):"]
             lines += [f"- {r.name}: {', '.join(r.pending_gates)}" for r in pending]
+        if self.fits:
+            lines += ["", "Re-fitted to this base:"]
+            lines += [f"- {name}: {'; '.join(n)}" for name, n in sorted(self.fits.items())]
         if self.notes:
             lines += ["", "Not exercised by this run:"]
             lines += [f"- {name}: {'; '.join(n)}" for name, n in sorted(self.notes.items())]
@@ -161,10 +169,29 @@ class TournamentReport:
 
 
 # ----------------------------------------------------------------- candidates
+#: Keys of a variant's top-level ``tournament:`` mapping (runner directives; ``load_config`` ignores the mapping).
+#: ``match_active: <variant>`` re-fits ``moe.expert_hidden`` on the current base so the candidate's active parameters
+#: (excluding the head) match that sibling variant's on the same base (:func:`fit_isoactive`).
+TOURNAMENT_DIRECTIVES = frozenset({"match_active"})
+#: A re-fitted iso-active arm further than this from its reference is reported as not iso-active.
+ISOACTIVE_TOLERANCE = 0.01
+
+
 def variant_overrides(path: str | Path) -> dict:
     data = _read(Path(path))
     data.pop("extends", None)
+    data.pop("tournament", None)
     return data
+
+
+def variant_directives(path: str | Path) -> dict:
+    """The variant's ``tournament:`` directives (validated; ``{}`` when it has none)."""
+    d = _read(Path(path)).get("tournament") or {}
+    if not isinstance(d, dict) or set(d) - TOURNAMENT_DIRECTIVES:
+        raise ValueError(f"{path}: tournament directives must be a mapping with keys in {sorted(TOURNAMENT_DIRECTIVES)}")
+    if "match_active" in d and not (isinstance(d["match_active"], str) and d["match_active"]):
+        raise ValueError(f"{path}: tournament.match_active must name a sibling variant file (without .yaml)")
+    return d
 
 
 def fit_anchors(cfg_dict: dict) -> dict:
@@ -197,18 +224,95 @@ def fit_recurrent_width(cfg_dict: dict) -> dict:
 
     Width variants are written for the proxy (128-dim value heads); on a base with other head dims (``tiny``)
     the head counts are kept and the width follows them, as ``fit_anchors``/``fit_loop`` re-fit their settings.
+    Grouped ``value_heads`` must be a multiple of the key heads, so on a base with more key heads than the arm
+    was written for they are rounded up to the next multiple (``build_candidates`` reports it). ``value_heads``
+    equal to ``heads`` is the plain layout and is normalised to 0, so an arm that is the base's own width on this
+    base is recognised as a duplicate.
     """
     g = cfg_dict["gdn"]
+    if g.get("value_heads"):
+        g["value_heads"] = -(-g["value_heads"] // g["heads"]) * g["heads"]
+    if g.get("value_heads") == g["heads"]:
+        g["value_heads"] = 0
     g["inner_width"] = (g.get("value_heads") or g["heads"]) * g["value_dim"]
     return cfg_dict
 
 
+def fit_mtp_rotary(cfg_dict: dict, base: M63Config, overrides: dict) -> dict:
+    """Position-encoding variants ablate the backbone's global layers only.
+
+    A variant that sets ``attention.rotary_dims`` (e.g. ``nope_globals``) without naming ``mtp.rotary_dims`` keeps
+    the MTP draft layer's RoPE as it is on the base, so the arm's MTP loss and draft acceptance are not confounded.
+    """
+    if "rotary_dims" not in (overrides.get("attention") or {}) or "rotary_dims" in (overrides.get("mtp") or {}):
+        return cfg_dict
+    keep = base.mtp.attention_rotary_dims(base.attention)
+    cfg_dict["mtp"]["rotary_dims"] = -1 if keep == cfg_dict["attention"]["rotary_dims"] else keep
+    return cfg_dict
+
+
+def _active(cfg_dict: dict) -> float:
+    return build_manifest(from_dict(cfg_dict)).active_excl_head
+
+
+def fit_isoactive(cfg_dict: dict, target_active: float, align: int = 8) -> tuple[dict, float]:
+    """Re-fit ``moe.expert_hidden`` (routed and shared experts) so active parameters excl. head match ``target_active``.
+
+    Active parameters are exactly affine in ``expert_hidden`` (every routed and shared expert matrix scales with
+    it), so two manifests give the exact solution, which is rounded to a multiple of ``align`` (falling back to a
+    whole number when that misses by more than :data:`ISOACTIVE_TOLERANCE`, as on tiny bases). When even 1-wide
+    experts are too many (a wide arm on a tiny base) the narrowest experts are used and the residual says how far
+    off the arm is. Returns ``(cfg_dict, relative residual)``.
+    """
+    h0 = cfg_dict["moe"]["expert_hidden"]
+    a0 = _active(cfg_dict)
+    slope = (_active(_deep_merge(cfg_dict, {"moe": {"expert_hidden": h0 + align}})) - a0) / align
+    exact = max(1.0, h0 + (target_active - a0) / slope)
+    best = None
+    for h in (max(align, round(exact / align) * align), max(1, round(exact))):
+        resid = (a0 + slope * (h - h0) - target_active) / target_active
+        if best is None or (abs(best[1]) > ISOACTIVE_TOLERANCE and abs(resid) < abs(best[1])):
+            best = (h, resid)
+    h, resid = best
+    return _deep_merge(cfg_dict, {"moe": {"expert_hidden": h}}), resid
+
+
+def _fit(base: M63Config, overrides: dict) -> dict:
+    merged = fit_mtp_rotary(_deep_merge(base.to_dict(), overrides), base, overrides)
+    return fit_recurrent_width(fit_loop(fit_anchors(merged)))
+
+
 def build_candidates(base: M63Config, variants: Sequence[str | Path]) -> list[Candidate]:
     out = []
+    targets: dict[str, float] = {}  # match_active reference -> its active parameters on this base
     for v in variants:
         ov = variant_overrides(v)
-        merged = fit_recurrent_width(fit_loop(fit_anchors(_deep_merge(base.to_dict(), ov))))
-        out.append(Candidate(Path(v).stem, from_dict(merged), ov))
+        merged = _fit(base, ov)
+        fits: list[str] = []
+        asked, g = (ov.get("gdn") or {}).get("value_heads"), merged["gdn"]
+        if asked and (g["value_heads"] or g["heads"]) != asked:
+            fits.append(f"gdn.value_heads {asked} -> {g['value_heads'] or g['heads']} (a multiple of this base's "
+                        f"{g['heads']} key heads)")
+        ref_name = variant_directives(v).get("match_active")
+        if ref_name:
+            ref_path = Path(v).parent / f"{ref_name}.yaml"
+            if not ref_path.is_file():
+                raise ValueError(f"{v}: tournament.match_active names {ref_name!r}, but {ref_path} does not exist")
+            if variant_directives(ref_path).get("match_active"):
+                raise ValueError(f"{v}: match_active reference {ref_name!r} must not itself use match_active")
+            if ref_name not in targets:
+                targets[ref_name] = _active(_fit(base, variant_overrides(ref_path)))
+            target = targets[ref_name]
+            before = merged["moe"]["expert_hidden"]
+            merged, resid = fit_isoactive(merged, target)
+            after = merged["moe"]["expert_hidden"]
+            ov = _deep_merge(ov, {"moe": {"expert_hidden": after}})  # report what actually ran
+            fits.append(f"moe.expert_hidden {before} -> {after} to match {ref_name}'s {target / 1e6:.2f}M active "
+                        f"parameters ({resid:+.2%})")
+            if abs(resid) > ISOACTIVE_TOLERANCE:
+                fits.append(f"NOT iso-active: {resid:+.1%} from {ref_name} even after re-fitting (the expert width "
+                            "cannot absorb the difference on this base)")
+        out.append(Candidate(Path(v).stem, from_dict(merged), ov, fits))
     return out
 
 
@@ -236,6 +340,8 @@ def _pareto(rows: list[CandidateResult], loss_tol: float, tpot_rel_tol: float) -
 
     ``j`` dominates ``i`` only if it is no worse on every metric (within tolerance) and better than
     ``i`` by more than the tolerance on at least one — so measurement noise cannot pick a winner.
+    A candidate with a pending post-SFT gate (e.g. NoPE) never dominates one without: it cannot be
+    adopted on pre-training loss, so it must not knock adoptable candidates off the front either.
     """
     def tols(r: CandidateResult) -> tuple[float, float, float]:
         return (loss_tol, tpot_rel_tol * r.tpot_ms, 0.0)
@@ -245,6 +351,7 @@ def _pareto(rows: list[CandidateResult], loss_tol: float, tpot_rel_tol: float) -
         t = tols(r)
         r.pareto = r.systems_pass and not any(
             rows[j].systems_pass
+            and (not rows[j].pending_gates or bool(r.pending_gates))
             and all(a <= b + tk for a, b, tk in zip(pts[j], pts[i], t))
             and any(a < b - tk for a, b, tk in zip(pts[j], pts[i], t))
             for j in range(len(rows)) if j != i)
@@ -287,11 +394,20 @@ def run_tournament(
     skipped: dict[str, str] = {}
     notes: dict[str, list[str]] = {}
     runnable = []
+    seen: dict[str, str] = {}  # config fingerprint -> first candidate with it
+    twin: dict[str, str] = {}  # skipped duplicate -> the candidate that runs in its place
     for c in candidates:
         if c.overrides and set(c.overrides) <= TEXT_INERT_SECTIONS:
             skipped[c.name] = ("only changes " + ", ".join(sorted(c.overrides)) + "; this runner trains text with the "
                                "front end disabled, so it would tie its base. Score it on media data.")
             continue
+        fp = c.cfg.fingerprint()
+        if fp in seen:  # e.g. kda_width_half on proxy_faithful, whose base already runs 0.5x recurrent width
+            skipped[c.name] = (f"identical to {seen[fp]} on this base (same configuration after re-fitting), so "
+                               "ranking both would only measure noise")
+            twin[c.name] = seen[fp]
+            continue
+        seen[fp] = c.name
         unexercised = _unexercised(c.overrides, segmented_memory)
         if unexercised:
             notes[c.name] = unexercised
@@ -307,7 +423,7 @@ def run_tournament(
     def train_active(c: Candidate) -> float:  # expected active parameters per position, extra loop passes included
         return manifests[c.name].active_excl_head + (c.cfg.expected_train_passes() - 1) * manifests[c.name].loop_extra_active(c.cfg)
 
-    ref = reference or candidates[0].name
+    ref = twin.get(reference, reference) or candidates[0].name
     ref_active = train_active(next(c for c in candidates if c.name == ref))
     results: list[CandidateResult] = []
     eval_seed = seed + 1  # held-out batches are identical for every candidate and every training seed
@@ -393,7 +509,7 @@ def run_tournament(
     base = candidates[0].cfg
     rep = TournamentReport(base.fingerprint(), budget, results, mode="segmented memory" if segmented_memory else "packed",
                            skipped=skipped, notes=notes, data="synthetic" if batch_fn is _default_batch else "custom",
-                           seeds=seeds)
+                           seeds=seeds, fits={c.name: list(c.fits) for c in candidates if c.fits})
     rep.tolerances = {"eval_loss": loss_tolerance, "tpot_relative": tpot_rel_tolerance}
     if seeds > 1:
         rep.tolerances["seed_std_median"] = seed_std_median

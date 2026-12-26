@@ -1,6 +1,9 @@
-# Recurrent-width arm 0.5x at matched active parameters: kda_width_half with routed/shared experts widened
-# 1024 -> 1208, which returns the 26.9M active parameters the narrow mixer saves (within 0.3M of `kda` on proxy_1b3).
+# Recurrent-width arm 0.5x at matched active parameters: kda_width_half with the routed and shared experts resized so
+# active parameters (excl. head) equal `kda`'s on whichever base the tournament uses (tournament.match_active; the
+# runner re-solves moe.expert_hidden and reports it). The expert_hidden below is the proxy_1b3 solution (1024 -> 1208,
+# within 0.3M of `kda`), used when this file is loaded on its own.
 extends: ../proxy_1b3.yaml
+tournament: {match_active: kda}
 model: {hybrid_pattern: [kda, kda, kda, gated_gqa]}
-gdn: {heads: 4, inner_width: 512}
+gdn: {heads: 4, value_heads: 0, inner_width: 512}
 moe: {expert_hidden: 1208}

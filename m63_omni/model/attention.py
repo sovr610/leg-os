@@ -52,7 +52,8 @@ class GatedGQA(nn.Module):
 
             self.indexer = QSAIndexer(d_model, cfg, eps)
         self.indexer_losses: list[torch.Tensor] = []  # indexer KL per training forward (collected by the model)
-        self.last_kv_tokens_read = 0  # keys (incl. memory) the last call attended per query row, at most
+        self.last_kv_tokens_read = 0  # K/V entries (incl. memory) the last call read per query row, at most
+        self.last_kv_tokens_attended = 0  # keys the last call attended per query row, at most (QSA: <= read)
 
     @property
     def use_reference_kernel(self) -> bool:  # backwards-compatible alias
@@ -103,12 +104,12 @@ class GatedGQA(nn.Module):
             o = self._sparse(x, q, keys, values, idx, new_state, n_mem)
         elif self.backend == "flex":
             o = attention_flex(q, keys, values, idx.stream_pos, idx.seg, new_state.pos, new_state.seg, n_mem)
-            self.last_kv_tokens_read = keys.shape[2]
+            self.last_kv_tokens_read = self.last_kv_tokens_attended = keys.shape[2]
         else:
             mask = build_attention_mask(idx.stream_pos, idx.seg, new_state.pos, new_state.seg, n_mem)
             attn_fn = attention_reference if self.backend == "reference" else attention
             o = attn_fn(q, keys, values, mask)  # [B, Hq, T, D]
-            self.last_kv_tokens_read = keys.shape[2]
+            self.last_kv_tokens_read = self.last_kv_tokens_attended = keys.shape[2]
         o = o.transpose(1, 2).reshape(B, T, self.Hq * self.D)
         if self.gate_proj is not None:
             o = o * torch.sigmoid(self.gate_proj(x))
@@ -124,7 +125,8 @@ class GatedGQA(nn.Module):
                          budget=sp.budget_tokens, ratio=sp.compress_ratio, window=sp.local_window, dense=warmup)
         want_loss = self.training and torch.is_grad_enabled() and sp.indexer_loss_weight > 0
         o, probs, n = qsa_attention(q, keys, values, sel, backend=self.backend, return_probs=want_loss)
-        self.last_kv_tokens_read = n
+        self.last_kv_tokens_read = n  # only the decode gather path reads fewer than all keys
+        self.last_kv_tokens_attended = int(sel.attended.sum(-1).max())
         if want_loss:
             kl = indexer_kl(probs, sel, n_mem, restrict_to_selected=not warmup)
             if kl is not None:

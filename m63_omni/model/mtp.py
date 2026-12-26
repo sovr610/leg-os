@@ -13,6 +13,7 @@ model always verifies them, and a target-only path is always retained.
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Optional
 
 import torch
@@ -31,7 +32,10 @@ class MTPModule(nn.Module):
         self.h_norm = RMSNorm(d, eps)
         self.e_norm = RMSNorm(d, eps)
         self.attn_norm = RMSNorm(d, eps)
-        self.attn = GatedGQA(d, cfg.attention, eps, output_gate=False)
+        attn_cfg = cfg.attention
+        if cfg.mtp.rotary_dims != -1:  # its own RoPE width (e.g. kept when the backbone's global layers are NoPE)
+            attn_cfg = dataclasses.replace(attn_cfg, rotary_dims=cfg.mtp.rotary_dims)
+        self.attn = GatedGQA(d, attn_cfg, eps, output_gate=False)
         self.ffn_norm = RMSNorm(d, eps)
         self.ffn = SwiGLU(d, cfg.mtp.dense_ffn_hidden)
         self.out_norm = RMSNorm(d, eps)

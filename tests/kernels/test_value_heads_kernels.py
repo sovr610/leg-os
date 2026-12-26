@@ -29,6 +29,9 @@ def test_gdn_grouped_value_heads_equal_explicitly_repeated_keys(kernel):
     q, k, v, g, beta, reset = _inputs()
     qr, kr = expand_key_heads(q, k, v.shape[2])
     assert qr.shape[2] == 6 and torch.equal(qr[:, :, 3], q[:, :, 1])  # value head j reads key head j // G
+    # indices that tell j // G (grouped, Qwen3.5/Qwen3-Next GVA) apart from j % H (tiled)
+    assert torch.equal(qr[:, :, 1], q[:, :, 0]) and torch.equal(qr[:, :, 4], q[:, :, 1])
+    assert torch.equal(kr[:, :, 2], k[:, :, 0]) and torch.equal(kr[:, :, 5], k[:, :, 1])
     kw = {"chunk_size": 4} if kernel is gdn_chunked else {}
     o1, s1 = kernel(q, k, v, g, beta, reset=reset, **kw)
     o2, s2 = kernel(qr, kr, v, g, beta, reset=reset, **kw)
@@ -108,3 +111,22 @@ def test_bad_value_head_shapes_are_rejected():
     q, k, v, g, beta, _ = _inputs(G=2, kda=True)
     with pytest.raises(ValueError, match="per value head"):
         kda_chunked(q, k, v, g[:, :, :2], beta)
+
+
+@pytest.mark.parametrize("kda", [False, True])
+@pytest.mark.parametrize("kernel_kind", ["recurrent", "chunked"])
+def test_value_head_j_reads_key_head_j_div_g(kda, kernel_kind):
+    """Each value head equals a single-head run on key head ``j // G`` (the GVA weight layout of Qwen3.5/Qwen3-Next)."""
+    H, G = 2, 3
+    q, k, v, g, beta, reset = _inputs(H=H, G=G, kda=kda)
+    init = torch.randn(2, H * G, 4, 6, dtype=torch.float64)
+    ref = kda_recurrent_reference if kda else gdn_recurrent_reference
+    kernel = {"recurrent": ref, "chunked": kda_chunked if kda else gdn_chunked}[kernel_kind]
+    kw = {"chunk_size": 4} if kernel_kind == "chunked" else {}
+    out, state = kernel(q, k, v, g, beta, initial_state=init, reset=reset, **kw)
+    for j in range(H * G):
+        h = j // G
+        oj, sj = ref(q[:, :, h : h + 1], k[:, :, h : h + 1], v[:, :, j : j + 1], g[:, :, j : j + 1], beta[:, :, j : j + 1],
+                     initial_state=init[:, j : j + 1], reset=reset)
+        torch.testing.assert_close(out[:, :, j : j + 1], oj)
+        torch.testing.assert_close(state[:, j : j + 1], sj)

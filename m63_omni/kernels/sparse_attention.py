@@ -182,18 +182,19 @@ def gather_decode_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, a
 
 def qsa_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sel: Selection, *, backend: str = "sdpa",
                   return_probs: bool = False, gather_decode: bool = True) -> tuple[torch.Tensor, Optional[torch.Tensor], int]:
-    """Attention over ``sel.attended``. Returns ``(out [B,Hq,Tq,D], probs or None, keys read per query row)``.
+    """Attention over ``sel.attended``. Returns ``(out [B,Hq,Tq,D], probs or None, K/V entries read per query row)``.
 
     ``k``/``v`` include any memory prefix (matching ``sel.attended``). One query position with
-    ``gather_decode`` reads only the selected K/V; otherwise the selection is applied as a mask.
+    ``gather_decode`` reads only the selected K/V; otherwise the selection is applied as a mask, which touches
+    every key (the count says so: ``k.shape[2]``). The attended count is ``sel.attended.sum(-1)``.
     """
     if return_probs:
         out, probs = attention_probs(q, k, v, sel.attended)
-        return out, probs, int(sel.attended.sum(-1).max())
+        return out, probs, k.shape[2]
     if gather_decode and q.shape[2] == 1:
         out, n = gather_decode_attention(q, k, v, sel.attended, "reference" if backend == "reference" else "sdpa")
         return out, None, n
-    return masked_attention(q, k, v, sel.attended, backend), None, int(sel.attended.sum(-1).max())
+    return masked_attention(q, k, v, sel.attended, backend), None, k.shape[2]
 
 
 def indexer_kl(probs: torch.Tensor, sel: Selection, n_mem: int, restrict_to_selected: bool) -> Optional[torch.Tensor]:

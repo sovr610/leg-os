@@ -1,0 +1,8 @@
+# Recurrent-width arm 1x (grouped value heads) at matched active parameters: kda_gva1x with the experts resized so
+# active parameters (excl. head) equal `kda`'s on the tournament's base (tournament.match_active). On proxy_faithful
+# that trims the experts by about a quarter, like the full-scale 1536 -> 1182 (recommended_value_heads32_isoactive).
+# On proxy_1b3 it equals `kda` and is skipped as a duplicate.
+extends: ../proxy_1b3.yaml
+tournament: {match_active: kda}
+model: {hybrid_pattern: [kda, kda, kda, gated_gqa]}
+gdn: {value_heads: 8, inner_width: 1024}

@@ -53,16 +53,20 @@ def sparse_kv_tokens_read(cfg: M63Config, context_tokens: int) -> int:
     return min(context_tokens, sp.budget_tokens + sp.local_window)
 
 
-def indexer_key_bytes_per_token(cfg: M63Config, dtype_bytes: float = 1, loop_passes: int = 1) -> float:
+def indexer_key_bytes_per_token(cfg: M63Config, dtype_bytes: float = 1, loop_passes: int = 1,
+                                include_mtp: bool = False) -> float:
     """QSA indexer cache per token: one pooled ``indexer_head_dim`` key per ``compress_ratio`` tokens per global layer.
 
     This is the serving layout (one key per complete block; the at most ``r - 1`` per-token keys of the open block
-    are ignored). The reference cache keeps per-token keys and pools on the fly. 0 for dense attention.
+    are ignored). The reference cache keeps per-token keys and pools on the fly. ``include_mtp`` adds the MTP
+    attention layer(s), which are sparse too. 0 for dense attention.
     """
     a = cfg.attention
     if a.sparse.kind != "qsa":
         return 0.0
     n_attn = sum(k == GATED_GQA for k in cfg.execution_kinds(loop_passes))
+    if include_mtp and cfg.mtp.enabled:
+        n_attn += cfg.mtp.layers
     return n_attn * (a.sparse.indexer_head_dim or a.head_dim) * dtype_bytes / a.sparse.compress_ratio
 
 
@@ -71,7 +75,8 @@ def decode_kv_bytes_read(cfg: M63Config, context_tokens: int, kv_dtype_bytes: fl
     """Attention bytes one decode step reads per sequence: the attended K/V of every global layer plus, under QSA,
     every pooled indexer key (``docs/RESEARCH_2026-12.md`` §4.3: 3 GiB dense at 128K with 4 KV heads in BF16).
 
-    MTP layers and memory read tokens are not included. Bandwidth, not capacity: QSA leaves the stored KV unchanged.
+    The MTP layer(s) and memory read tokens are not included (the MTP layer reads the same budget when drafting).
+    Bandwidth, not capacity: QSA leaves the stored KV unchanged.
     """
     a = cfg.attention
     n_attn = sum(k == GATED_GQA for k in cfg.execution_kinds(loop_passes))
@@ -129,7 +134,7 @@ class SessionFootprint:
     memory: float
     mtp_kv: float = 0.0
     checkpoints: float = 0.0  # recurrent-state snapshots for prefix reuse and branches
-    indexer: float = 0.0  # QSA pooled indexer keys (0 for dense attention)
+    indexer: float = 0.0  # QSA pooled indexer keys, MTP layers included with include_mtp (0 for dense attention)
 
     @property
     def total(self) -> float:
@@ -174,7 +179,7 @@ def session_footprint(
         memory=memory_state_bytes(cfg, mem_b),
         mtp_kv=mtp_kv_bytes_per_token(cfg, kv_b) * tokens if include_mtp else 0.0,
         checkpoints=state_checkpoints * gdn_state_bytes(cfg, st_b, include_conv=True, loop_passes=loop_passes),
-        indexer=indexer_key_bytes_per_token(cfg, kv_b, loop_passes) * tokens,
+        indexer=indexer_key_bytes_per_token(cfg, kv_b, loop_passes, include_mtp=include_mtp) * tokens,
     )
 
 

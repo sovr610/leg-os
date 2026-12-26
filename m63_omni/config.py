@@ -84,7 +84,9 @@ class SparseAttentionConfig:
     local_window: int = 128  # most recent tokens always attended (>= compress_ratio covers the incomplete tail block)
     indexer_heads: int = 4  # MQA indexer: this many query heads, one shared key head
     indexer_head_dim: int = 0  # 0 = attention.head_dim (128 at reference shape, as in QSA)
-    indexer_rope_dims: int = -1  # -1 = attention.rotary_dims (so NoPE globals get a NoPE indexer)
+    # -1 = attention.rotary_dims (so NoPE globals get a NoPE indexer). Track A's spec says 64, which is Qwen's own
+    # attention RoPE width; M63's analogue is 32, and the exact dense -> sparse init needs the layer's RoPE.
+    indexer_rope_dims: int = -1
     phase: str = "sparse"  # "warmup": dense output, indexer distilled (Stage C start) | "sparse": joint training
     indexer_loss_weight: float = 1.0  # weight of the indexer KL term (indexer parameters only; inputs detached)
 
@@ -144,6 +146,12 @@ class MTPConfig:
     dense_ffn_hidden: int = 11008
     draft_tokens: int = 1  # <= layers: each draft uses the depth trained for it (blueprint §11 says 2; see IMPLEMENTATION.md)
     share_weights: bool = False  # one module reused at every depth (parameters shared, compute per depth)
+    # RoPE dims of the MTP attention layer: -1 = attention.rotary_dims. Lets a position-encoding ablation of the
+    # backbone's global layers (attention.rotary_dims: 0, NoPE) keep the MTP draft layer as it was.
+    rotary_dims: int = -1
+
+    def attention_rotary_dims(self, attention: "AttentionConfig") -> int:
+        return attention.rotary_dims if self.rotary_dims == -1 else self.rotary_dims
 
 
 @dataclass(frozen=True)
@@ -361,11 +369,13 @@ def from_dict(data: Mapping[str, Any]) -> M63Config:
 def load_config(path: str | Path) -> M63Config:
     """Load a YAML/JSON config as a strict override of the reference defaults.
 
-    A top-level ``extends: other.yaml`` key (relative to the file) is applied first.
+    A top-level ``extends: other.yaml`` key (relative to the file) is applied first. A top-level ``tournament:``
+    mapping holds proxy-tournament directives (``train/tournament.py``, e.g. ``match_active``) and is ignored here.
     """
     path = Path(path)
     data = _read(path)
     base: dict[str, Any] = {}
+    data.pop("tournament", None)
     parent = data.pop("extends", None)
     if parent is not None:
         base = load_config(path.parent / parent).to_dict()
@@ -441,6 +451,11 @@ def validate(cfg: M63Config) -> None:
         errs.append("mtp.mixer must be standard_gqa")
     if cfg.mtp.enabled and cfg.mtp.layers < 1:
         errs.append("mtp.layers (trained depth) must be >= 1")
+    if cfg.mtp.rotary_dims != -1 and (cfg.mtp.rotary_dims < 0 or cfg.mtp.rotary_dims % 2 or cfg.mtp.rotary_dims > a.head_dim):
+        errs.append("mtp.rotary_dims must be -1 (= attention.rotary_dims) or even and <= attention.head_dim")
+    elif (cfg.mtp.rotary_dims != -1 and a.sparse.kind == "qsa" and a.sparse.indexer_rope_dims == -1
+          and cfg.mtp.rotary_dims > (a.sparse.indexer_head_dim or a.head_dim)):
+        errs.append("mtp.rotary_dims must be <= the QSA indexer head dim (the MTP layer's indexer follows its RoPE)")
     if cfg.mtp.enabled and not 0 <= cfg.mtp.draft_tokens <= cfg.mtp.layers:
         errs.append(f"mtp.draft_tokens must be in [0, mtp.layers={cfg.mtp.layers}]: a depth-{cfg.mtp.layers} MTP "
                     "was never trained to draft further (raise mtp.layers, optionally with share_weights)")
