@@ -62,9 +62,13 @@ class PagedKVStore:
         self.seqs[seq_id] = _Seq(tenant_id)
 
     def fork(self, parent: str, child: str, tenant_id: str) -> None:
+        """Share ``parent``'s pages with a new sequence ``child`` (which must not exist: replacing a sequence here
+        would leak its pages)."""
         src = self.seqs[parent]
         if src.tenant_id != tenant_id:
             raise PermissionError("cannot fork a sequence across tenants")
+        if child == parent or child in self.seqs:
+            raise PageAllocatorError(f"sequence {child} exists")
         for p in src.pages:
             self.refcount[p] += 1
         self.seqs[child] = _Seq(tenant_id, list(src.pages), src.length)
@@ -86,9 +90,15 @@ class PagedKVStore:
         s.length = length
 
     def append(self, seq_id: str, k: torch.Tensor, v: torch.Tensor) -> None:
-        """k, v: [Hkv, n, D]."""
+        """k, v: [Hkv, n, D]. All or nothing: raises :class:`PageAllocatorError` before writing anything when the
+        free pages (counting a copy-on-write copy of a shared tail page) cannot hold the ``n`` positions."""
         s = self.seqs[seq_id]
         n = k.shape[1]
+        off = s.length % self.block
+        room = self.block - off if off else 0  # free positions in the current tail page
+        need = -(-max(n - room, 0) // self.block) + (1 if off and n and self.refcount[s.pages[-1]] > 1 else 0)
+        if need > len(self.free):
+            raise PageAllocatorError(f"out of KV pages: {n} positions need {need}, {len(self.free)} free")
         i = 0
         while i < n:
             off = s.length % self.block

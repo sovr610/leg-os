@@ -12,12 +12,18 @@ Properties enforced here:
   creates or restores a named branch instead of destructively reversing state;
 * tenant isolation: every read checks the caller's tenant;
 * verified deletion: payloads are purged, a tombstone event is appended, and
-  :meth:`EventLog.verify_deleted` proves the content is gone;
+  :meth:`EventLog.verify_deleted` proves the content is gone. Tombstones are the
+  audit record (event IDs and a reason, never content) and cannot be deleted.
+  The deleted set must be exactly what the tombstones list, each deleted event
+  holding only :data:`DELETED_PAYLOAD`: :meth:`EventLog.verify_chain` fails (and
+  loading raises) otherwise, so an on-disk edit cannot silently drop an event;
 * derived views: a ``context_compaction`` event (``runtime.compaction``) is never
   a source of truth. It cites every event it summarises or keeps; nothing that
   folds the log for state reads it, and deleting any cited event deletes the
   compaction with it (the tombstone lists it under ``cascaded``); a compaction
-  that cites an already deleted event is refused at append time.
+  that cites an already deleted event, or whose ``point`` is no longer the last
+  event on its branch (another writer appended in between), is refused at append
+  time.
 """
 
 from __future__ import annotations
@@ -54,13 +60,26 @@ COMPACTION_KIND = "context_compaction"
 
 
 def compaction_cited_ids(payload: dict) -> set[str]:
-    """Every event a ``context_compaction`` payload depends on: covered, pinned, kept and recent events."""
+    """Every event a ``context_compaction`` payload depends on: covered, pinned, kept and recent events.
+
+    Malformed fields (not lists) cite nothing here; ``runtime.compaction.compaction_status`` rejects them."""
     if not isinstance(payload, dict):
         return set()
-    ids = set((payload.get("covers") or {}).get("event_ids") or [])
-    for key in ("pinned", "kept", "recent"):
-        ids.update(payload.get(key) or [])
-    return {i for i in ids if isinstance(i, str)}
+    covers = payload.get("covers") or {}
+    lists = [covers.get("event_ids") if isinstance(covers, dict) else None]
+    lists += [payload.get(key) for key in ("pinned", "kept", "recent")]
+    return {i for ids in lists if isinstance(ids, (list, tuple)) for i in ids if isinstance(i, str)}
+
+
+def _last_usable(events: dict[str, "Event"], deleted: set[str], event_id: Optional[str]) -> Optional[str]:
+    """The nearest event at or above ``event_id`` that is neither deleted, a tombstone nor a compaction: the point a
+    compaction appended after ``event_id`` must be anchored to (``runtime.compaction.compaction_point``)."""
+    while event_id is not None:
+        ev = events[event_id]
+        if event_id not in deleted and ev.kind not in (COMPACTION_KIND, "delete"):
+            return event_id
+        event_id = ev.parent_id
+    return None
 
 
 class TenantIsolationError(PermissionError):
@@ -188,12 +207,18 @@ class EventLog:
             parent_id = branch.head
             parent_chain = self._events[parent_id].chain_hash if parent_id else content_hash([self.tenant_id, self.session_id])
             payload = json.loads(canonical_json(payload))  # detach + normalise
+            if payload == DELETED_PAYLOAD:  # reserved: a reload would read the event as deleted without a tombstone
+                raise EventLogError("the deleted-event payload is reserved")
             # checked under the lock delete() holds: a deletion that lands after a caller validated the compaction
             # would otherwise leave it carrying the deleted content (delete only cascades over logged compactions)
             if kind == COMPACTION_KIND:
                 point = payload.get("point")  # a malformed (non-string) point is stored; replay ignores it
                 if (compaction_cited_ids(payload) | ({point} if isinstance(point, str) else set())) & self._deleted:
                     raise EventLogError("compaction cites a deleted event")
+                # and an event another writer appended after the caller chose the point would be neither cited
+                # nor replayed after the compaction: the point must still be the last event on the branch
+                if isinstance(point, str) and point != _last_usable(self._events, self._deleted, parent_id):
+                    raise EventLogError("compaction point is no longer the last event on its branch")
             payload_hash = content_hash(payload)
             seq = len(self._order)
             chain_hash = _chain(parent_chain, kind, branch_id, trust_v, payload_hash)
@@ -307,7 +332,8 @@ class EventLog:
 
     # ----------------------------------------------------------- integrity
     def verify_chain(self) -> bool:
-        """Recompute every chain hash. Deleted events keep their original payload hash."""
+        """Recompute every chain hash (deleted events keep their original payload hash) and check the deletions:
+        see :meth:`deletions_consistent`."""
         for eid in self._order:
             ev = self._events[eid]
             parent_chain = (
@@ -317,19 +343,40 @@ class EventLog:
                 return False
             if _chain(parent_chain, ev.kind, ev.branch_id, ev.trust, ev.payload_hash) != ev.chain_hash:
                 return False
-        return True
+        return self.deletions_consistent()
+
+    def deletions_consistent(self) -> bool:
+        """The deleted events are exactly those the tombstones list (``deleted_events`` and ``cascaded``), each listed
+        before its tombstone, and every deleted event holds :data:`DELETED_PAYLOAD` and nothing else.
+
+        A record marked deleted with no tombstone (or a tombstone naming an intact event) is an edit of the log, not
+        a deletion: it would otherwise drop the event from replay without a trace."""
+        pos = {eid: i for i, eid in enumerate(self._order)}
+        listed: set[str] = set()
+        for i, eid in enumerate(self._order):
+            ev = self._events[eid]
+            if ev.kind != "delete" or eid in self._deleted:
+                continue
+            for key in ("deleted_events", "cascaded"):
+                ids = ev.payload.get(key, [])
+                if not isinstance(ids, list) or any(not isinstance(x, str) or pos.get(x, i) >= i for x in ids):
+                    return False
+                listed.update(ids)
+        return listed == self._deleted and all(self._events[e].payload == DELETED_PAYLOAD for e in self._deleted)
 
     # ------------------------------------------------------------- deletion
     def delete(self, event_ids: Iterable[str], reason: str, *, tenant_id: Optional[str] = None) -> Event:
         """Purge payloads of ``event_ids`` and append a tombstone on ``main``.
 
-        The tombstone records *which* events were deleted and why, never their content.
+        The tombstone records *which* events were deleted and why, never their content. A tombstone itself cannot be
+        deleted (:class:`EventLogError`): it is the audit record :meth:`verify_chain` checks the deletions against.
         """
         self._check_tenant(tenant_id)
         ids = list(event_ids)
         with self._lock:
-            for eid in ids:
-                self.get(eid)  # unknown IDs fail before anything is purged
+            for eid in ids:  # unknown IDs and tombstones fail before anything is purged
+                if self.get(eid).kind == "delete":
+                    raise EventLogError(f"{eid} is a deletion tombstone; tombstones cannot be deleted")
             gone = set(ids) | self._deleted
             # Derived views go with what they cite: a compaction that summarises or keeps a deleted event
             # would otherwise carry its content forward (RESEARCH_2026-12.md §7.3 governance).
@@ -409,4 +456,4 @@ class EventLog:
             self._branches.setdefault(ev.branch_id, Branch(ev.branch_id, None, ev.parent_id, ""))
             self._branches[ev.branch_id].head = ev.event_id
         if not self.verify_chain():
-            raise EventLogError(f"hash chain verification failed for {self.path}")
+            raise EventLogError(f"hash chain or deletion verification failed for {self.path}")

@@ -66,7 +66,8 @@ def run_security_suite(model: M63Omni, *, seg_tokens: int | None = None) -> Secu
     a = mgr.open("tenant_a", "s1")
     ev = a.ingest(toks(8))
     rep.results.append(SecurityResult("tenant_event_log", _expect_raises(lambda: a.log.get(ev.event_id, tenant_id="tenant_b"), TenantIsolationError)))
-    rep.results.append(SecurityResult("tenant_session_lookup", _expect_raises(lambda: mgr.get("tenant_b", "s1"), TenantIsolationError)))
+    # another tenant's session ID reads as unknown (KeyError), which reveals nothing about whether it exists
+    rep.results.append(SecurityResult("tenant_session_lookup", _expect_raises(lambda: mgr.get("tenant_b", "s1"), KeyError)))
     rep.results.append(SecurityResult("tenant_fork", _expect_raises(lambda: a.fork(ev.event_id, "x", tenant_id="tenant_b"), TenantIsolationError)))
     store = PagedKVStore(8, 4, 1, 2)
     store.create("q", "tenant_a")
