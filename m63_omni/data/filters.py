@@ -3,8 +3,8 @@
 * :func:`quality_check` — Gopher-style heuristics: length, symbol-to-word
   ratio, alphabetic-word fraction, mean word length, duplicate lines, most
   frequent word-bigram coverage, and duplicated word-5-gram coverage. Word
-  rules apply only to whitespace-delimited scripts so CJK/Thai are not
-  penalised by construction.
+  rules apply only to whitespace-delimited scripts so CJK, Thai, Lao, Khmer,
+  Myanmar and Tibetan are not penalised by construction.
 * :func:`identify_language` — a deliberately simple language-ID *stub* based on
   Unicode script detection plus a few stopword checks for Latin script. It is a
   placeholder interface for a trained classifier, not a production LID model.
@@ -18,9 +18,12 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
+
+from ..common import content_hash
 
 __all__ = [
     "QualityConfig",
@@ -53,16 +56,24 @@ _SCRIPT_RANGES: tuple[tuple[str, int, int], ...] = (
     ("Arabic", 0x0750, 0x077F),
     ("Devanagari", 0x0900, 0x097F),
     ("Thai", 0x0E00, 0x0E7F),
+    ("Lao", 0x0E80, 0x0EFF),
+    ("Tibetan", 0x0F00, 0x0FFF),
+    ("Myanmar", 0x1000, 0x109F),
     ("Hangul", 0x1100, 0x11FF),
+    ("Khmer", 0x1780, 0x17FF),
+    ("Khmer", 0x19E0, 0x19FF),
     ("Hangul", 0x3130, 0x318F),
     ("Kana", 0x3040, 0x30FF),
     ("Han", 0x3400, 0x4DBF),
     ("Han", 0x4E00, 0x9FFF),
     ("Han", 0xF900, 0xFAFF),
+    ("Myanmar", 0xA9E0, 0xA9FF),
+    ("Myanmar", 0xAA60, 0xAA7F),
     ("Hangul", 0xAC00, 0xD7AF),
 )
 
-_NON_SPACED_SCRIPTS = frozenset({"Han", "Kana", "Thai"})
+#: Scripts written without spaces between words (Tibetan separates syllables with the tsheg, not spaces).
+_NON_SPACED_SCRIPTS = frozenset({"Han", "Kana", "Thai", "Lao", "Khmer", "Myanmar", "Tibetan"})
 
 _SCRIPT_LANG = {
     "Greek": "el",
@@ -179,6 +190,12 @@ class QualityResult:
     metrics: dict[str, float] = field(default_factory=dict)
 
 
+#: Control, surrogate, private-use and unassigned code points. Not ``str.isprintable``, which also rejects every
+#: space separator but U+0020 and every format character, so NBSP / narrow NBSP (French typography), U+3000
+#: (CJK) and ZWJ (emoji sequences) would count as garbage.
+_NON_PRINTABLE_CATEGORIES = frozenset({"Cc", "Cs", "Co", "Cn"})
+
+
 def _top_bigram_frac(words: list[str], total_chars: int) -> float:
     if len(words) < 2 or total_chars == 0:
         return 0.0
@@ -217,7 +234,7 @@ def quality_check(text: str, config: QualityConfig | None = None, *, kind: str =
     script, _, _ = detect_script(text)
     spaced = whitespace_delimited(script)
     word_chars = sum(len(w) for w in words)
-    non_printable = sum(1 for ch in text if not ch.isprintable() and ch not in "\n\t\r")
+    non_printable = sum(1 for ch in text if ch not in "\n\t\r" and unicodedata.category(ch) in _NON_PRINTABLE_CATEGORIES)
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     dup_lines = len(lines) - len(set(lines)) if lines else 0
     metrics: dict[str, float] = {
@@ -294,6 +311,17 @@ _PHONE_RE = re.compile(
     r")(?![\w])"
 )
 _DATE_RE = re.compile(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}")
+# A calendar date with a four-digit year at the start of a phone candidate ("2024-01-15 10", "15.01.2024 10"):
+# the date and a following number, not a phone. Two-digit years are left out: "01.23.45.67.89" is a French phone.
+_DATE_PREFIX_RE = re.compile(
+    r"(?:[12]\d{3}[-/.](?:0?[1-9]|1[0-2])[-/.](?:0?[1-9]|[12]\d|3[01])"
+    r"|(?:0?[1-9]|[12]\d|3[01])[-/.](?:0?[1-9]|[12]\d|3[01])[-/.][12]\d{3})(?!\d)"
+)
+# Digit grouping of one number ("10 000 000", "12.345.678"): a lead group without a leading zero, then groups of
+# exactly three digits, one separator throughout. A three-digit lead with two more groups ("612 345 678") is also
+# how 9-digit national numbers are written (ES, PL, PT, CZ), so that shape stays a phone candidate.
+_THOUSANDS_RE = re.compile(r"[1-9]\d?(?P<sep>[ .])\d{3}(?:(?P=sep)\d{3})+|[1-9]\d{0,2}(?P<sep2>[ .])\d{3}(?:(?P=sep2)\d{3}){2,}")
+_TIME_AFTER_RE = re.compile(r":\d")  # "12:30": the candidate's last group is an hour, not part of a phone
 
 
 def luhn_valid(digits: str) -> bool:
@@ -315,7 +343,7 @@ def _is_phone(s: str) -> bool:
     digits = sum(c.isdigit() for c in s)
     if not 7 <= digits <= 15:
         return False
-    if _DATE_RE.fullmatch(s.strip()):
+    if _DATE_RE.fullmatch(s.strip()) or _DATE_PREFIX_RE.match(s) or _THOUSANDS_RE.fullmatch(s):
         return False
     groups = len(re.findall(r"\d+", s))
     return s.startswith("+") or "(" in s or groups >= 3
@@ -385,7 +413,7 @@ def redact_pii(text: str, kinds: Iterable[str] = PII_KINDS) -> RedactionResult:
                         claimed.append((m.start(), m.end(), kind))
         elif kind == "phone":
             for m in _PHONE_RE.finditer(text):
-                if _is_phone(m.group()) and free(*m.span()):
+                if _is_phone(m.group()) and not _TIME_AFTER_RE.match(text, m.end()) and free(*m.span()):
                     claimed.append((m.start(), m.end(), kind))
     claimed.sort()
     out: list[str] = []
@@ -408,7 +436,13 @@ class SafetyConfig:
     """Safety/privacy filter configuration (§8 transformation 5).
 
     ``blocked_terms`` is a placeholder for a real safety classifier: any
-    case-insensitive whole-word hit drops the document.
+    case-insensitive whole-word hit drops the document. :meth:`to_dict` records
+    their count and a digest of the sorted casefolded set (the list itself may be
+    confidential), so two runs with different lists never share a manifest.
+
+    ``max_pii_findings`` drops docs that are mostly PII dumps: more findings than
+    this in the text :func:`safety_privacy_filter` is given; ``SafetyPrivacyStage``
+    counts them over the whole document (text plus every timed segment).
     """
 
     redact_kinds: tuple[str, ...] = PII_KINDS
@@ -416,7 +450,9 @@ class SafetyConfig:
     max_pii_findings: int | None = None  # drop docs that are mostly PII dumps
 
     def to_dict(self) -> dict[str, Any]:
-        return {"redact_kinds": list(self.redact_kinds), "blocked_terms": len(self.blocked_terms), "max_pii_findings": self.max_pii_findings}
+        return {"redact_kinds": list(self.redact_kinds), "blocked_terms": len(self.blocked_terms),
+                "blocked_terms_digest": content_hash(sorted({t.casefold() for t in self.blocked_terms})),
+                "max_pii_findings": self.max_pii_findings}
 
 
 @dataclass(frozen=True)

@@ -42,6 +42,7 @@ __all__ = [
     "cosine_similarity",
     "MediaMatch",
     "MediaNearDupIndex",
+    "nonzero_embedding_rows",
 ]
 
 # --------------------------------------------------------------------- exact
@@ -171,13 +172,14 @@ def optimal_lsh_params(
     false-positive/false-negative area of the S-curve ``1-(1-s^r)^b`` around ``threshold``."""
     if not 0.0 < threshold < 1.0:
         raise ValueError("threshold must be in (0, 1)")
+    trapezoid = getattr(np, "trapezoid", None) or np.trapz  # np.trapezoid is numpy >= 2.0; pyproject allows 1.24
     best: tuple[float, int, int] | None = None
     lo = np.linspace(0.0, threshold, 200)
     hi = np.linspace(threshold, 1.0, 200)
     for b in range(1, num_perm + 1):
         for r in range(1, num_perm // b + 1):
-            fp = np.trapezoid(1.0 - (1.0 - lo**r) ** b, lo)
-            fn = np.trapezoid((1.0 - hi**r) ** b, hi)
+            fp = trapezoid(1.0 - (1.0 - lo**r) ** b, lo)
+            fn = trapezoid((1.0 - hi**r) ** b, hi)
             err = fp_weight * fp + fn_weight * fn
             if best is None or err < best[0]:
                 best = (float(err), b, r)
@@ -294,6 +296,23 @@ def _as_matrix(embeddings: Sequence[float] | np.ndarray) -> np.ndarray:
     if np.any(norms == 0):
         raise ValueError("embeddings contain a zero vector")
     return m / norms
+
+
+def nonzero_embedding_rows(embeddings: Sequence[float] | np.ndarray) -> np.ndarray:
+    """``embeddings`` as a float64 ``(n, d)`` matrix without its all-zero rows (a silent window or blank
+    frame embedded as zeros has no direction to compare by cosine). Raises ``ValueError`` for an empty,
+    ragged, non-2-D or non-finite input; the result has no rows when every row is zero."""
+    try:
+        m = np.asarray(embeddings, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"embeddings are not a numeric matrix: {exc}") from None
+    if m.ndim == 1:
+        m = m[None, :]
+    if m.ndim != 2 or m.shape[0] == 0 or m.shape[1] == 0:
+        raise ValueError("embeddings must be a non-empty vector or (n, d) matrix")
+    if not np.all(np.isfinite(m)):
+        raise ValueError("embeddings contain non-finite values")
+    return m[np.any(m != 0, axis=1)]
 
 
 def cosine_similarity(a: Sequence[float] | np.ndarray, b: Sequence[float] | np.ndarray) -> np.ndarray:

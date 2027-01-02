@@ -63,7 +63,17 @@ __all__ = [
 
 
 class TokenizerError(ValueError):
-    """Raised for invalid tokenizer layouts, IDs, or serialised files."""
+    """Raised for invalid tokenizer layouts, IDs, or serialised files, and for text that is not valid Unicode."""
+
+
+def _utf8(piece: str) -> bytes:
+    try:
+        return piece.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise TokenizerError(
+            f"text contains the lone surrogate U+{ord(piece[exc.start]):04X}, which is not valid Unicode "
+            "(e.g. a JSON \\u escape cut in half); repair or drop the text before tokenizing"
+        ) from None
 
 
 # ----------------------------------------------------------------- special tokens
@@ -360,7 +370,7 @@ class ByteBPETokenizer:
         cached = self._cache.get(piece)
         if cached is not None:
             return cached
-        ids = list(piece.encode("utf-8"))
+        ids = list(_utf8(piece))
         ranks = self._ranks
         while len(ids) >= 2:
             best = None
@@ -534,7 +544,7 @@ def train_bpe(
     word_freq: dict[bytes, int] = defaultdict(int)
     for text in texts:
         for piece in pat.findall(text):
-            word_freq[piece.encode("utf-8")] += 1
+            word_freq[_utf8(piece)] += 1
 
     words: list[list[int]] = [list(w) for w in word_freq]
     freqs: list[int] = list(word_freq.values())
