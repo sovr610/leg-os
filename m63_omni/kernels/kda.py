@@ -132,7 +132,8 @@ def kda_chunked(
     first_seg = (seg == 0).unsqueeze(-1)
     gamma = torch.where(first_seg, torch.exp(gcum), torch.zeros_like(gcum))  # decay from chunk start, per channel
     last_same = seg[..., -1:].eq(seg).unsqueeze(-1)  # positions in the chunk's final segment
-    decay_to_end = torch.where(last_same, torch.exp(gcum[..., -1:, :] - gcum), torch.zeros_like(gcum))
+    # masked before exp (a positive exponent across a boundary overflows; where() would give 0 * inf = NaN gradients)
+    decay_to_end = torch.exp((gcum[..., -1:, :] - gcum).masked_fill(~last_same, float("-inf")))
     gamma_last = gamma[..., -1, :]  # [B,H,N,Dk]
     same_seg = seg.unsqueeze(-1) == seg.unsqueeze(-2)  # [B,H,N,C,C]
     causal_incl = torch.ones(C, C, dtype=torch.bool, device=q.device).tril()

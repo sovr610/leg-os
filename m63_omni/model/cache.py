@@ -144,6 +144,9 @@ def resolve_stream(
         derived = seg != prev
         if not has_prev:
             derived[:, 0] = True
+        else:  # caller IDs may restart per call: a new document never reuses a cached document's ID, so attention
+            # sees the same boundary as the recurrent reset
+            seg = prev_seg.view(B, 1) + torch.cumsum(derived.long(), dim=1)
         reset = derived if reset_mask is None else (reset_mask.bool() | derived)
     else:
         reset = torch.zeros(B, T, dtype=torch.bool, device=device) if reset_mask is None else reset_mask.bool()

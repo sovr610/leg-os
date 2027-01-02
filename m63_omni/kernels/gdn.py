@@ -181,7 +181,9 @@ def gdn_chunked(
     P = (qc @ kc.transpose(-1, -2)) * gamma_pair  # already zero above diagonal / across segments
     gamma_q = gamma.unsqueeze(-1) * qc
     last_same = seg[..., -1:].eq(seg)  # positions in the chunk's final segment
-    decay_to_end = torch.where(last_same, torch.exp(gcum[..., -1:] - gcum), torch.zeros_like(gcum))
+    # masked before exp: across a boundary the exponent is positive and can overflow, and where() would turn the inf
+    # into a NaN gradient (0 * inf)
+    decay_to_end = torch.exp((gcum[..., -1:] - gcum).masked_fill(~last_same, float("-inf")))
     k_to_end = decay_to_end.unsqueeze(-1) * kc
     gamma_last = gamma[..., -1]  # [B,H,N]
 

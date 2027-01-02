@@ -167,6 +167,7 @@ class VisionEncoder(nn.Module):
             images = images.transpose(1, 2)  # [N, 3, T, H, W]
         elif self.temporal_patch > 1:
             images = images.unsqueeze(2).expand(-1, -1, self.temporal_patch, -1, -1)
+        images = images.to(self.patch_embed.weight.dtype)  # a cast model takes float32 pixels as they come
         H, Wd = images.shape[-2], images.shape[-1]
         if H % self.patch or Wd % self.patch:
             raise ValueError(f"image size {H}x{Wd} not a multiple of patch {self.patch}")
@@ -209,7 +210,8 @@ class TemporalAggregator(nn.Module):
         """frame_tokens: [F, n, W]; frames are grouped into AV windows ``[start_ms + k*window_ms, ...)``;
         attention is frame-causal inside a window and never crosses windows."""
         Fn, n, W = frame_tokens.shape
-        x = frame_tokens + self.time_proj(sinusoidal_features(frame_times_ms / 1000.0, TIME_FEATURES)).unsqueeze(1)
+        t = sinusoidal_features(frame_times_ms / 1000.0, TIME_FEATURES).to(self.time_proj.weight.dtype)
+        x = frame_tokens + self.time_proj(t).unsqueeze(1)
         out = torch.empty_like(x)
         window = torch.div(frame_times_ms - start_ms, window_ms, rounding_mode="floor").long()
         for w in torch.unique(window).tolist():
@@ -235,13 +237,15 @@ class MelFrontend(nn.Module):
         self.register_buffer("mel_fb", _mel_filterbank(sample_rate, self.n_fft, n_mels), persistent=False)
 
     def forward(self, wave: torch.Tensor) -> torch.Tensor:
-        """wave: [B, S] -> log-mel [B, n_mels, S // hop]."""
+        """wave: [B, S] -> log-mel [B, n_mels, S // hop], in FP32 whatever the model dtype (no frame under one hop)."""
         B, S = wave.shape
         n_frames = S // self.hop
+        if n_frames == 0:
+            return wave.new_zeros(B, self.mel_fb.shape[1], 0, dtype=torch.float32)
         x = F.pad(wave.float(), (self.win - self.hop, 0))
-        frames = x.unfold(-1, self.win, self.hop)[:, :n_frames] * self.window
+        frames = x.unfold(-1, self.win, self.hop)[:, :n_frames] * self.window.float()
         spec = torch.fft.rfft(frames, n=self.n_fft).abs().pow(2)  # [B, frames, n_fft/2+1]
-        mel = spec @ self.mel_fb
+        mel = spec @ self.mel_fb.float()
         return torch.log10(mel.clamp(min=1e-10)).transpose(1, 2).clamp(min=-8.0) / 4.0 + 1.0
 
 
@@ -289,6 +293,8 @@ class AuTFrontend(nn.Module):
     def forward(self, mel: torch.Tensor) -> torch.Tensor:
         """mel: [B, n_mels, frames] -> [B, frames // 8, width] (complete tokens only)."""
         complete = mel.shape[-1] // self.STRIDE
+        if complete == 0:  # shorter than one token: the convolutions would not fit
+            return mel.new_zeros(mel.shape[0], 0, self.conv_out.out_features)
         x = mel.unsqueeze(1)
         for conv in (self.conv2d1, self.conv2d2, self.conv2d3):
             x = F.gelu(conv(F.pad(x, (2, 0, 1, 1))))  # time: left pad 2 (causal); mel: 1 bin each side
@@ -332,21 +338,28 @@ class AudioEncoder(nn.Module):
         if self.pool is None or high_fidelity:  # without the pool the native rate already is the 12.5 Hz AuT rate
             return x
         complete = mel.shape[-1] // (2 * AuTFrontend.STRIDE)
+        if complete == 0:
+            return x[:, :0]
         return F.gelu(self.pool(F.pad(x.transpose(1, 2), (2, 0))))[..., :complete].transpose(1, 2)
 
     def forward(self, wave: torch.Tensor, high_fidelity: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
         """wave: [B, S] at the configured sample rate -> (features [B, L, W], ctc_logits [B, L, V])."""
         high_fidelity = audio_high_fidelity(self.cfg, high_fidelity)
-        x = self.mel(wave)
+        x = self.mel(wave).to(self.ln_post.weight.dtype)  # FP32 features, then the encoder's own dtype
         if self.cfg.audio_frontend == "conv2d":
             x = self._frontend_2d(x, high_fidelity)
         else:
             convs = self.convs[:-1] if high_fidelity else self.convs
             complete = x.shape[-1] // (2 ** len(convs))  # emit only tokens whose full frame span exists
-            for conv in convs:
-                x = F.gelu(conv(F.pad(x, (2, 0))))  # causal: left padding only
-            x = x[..., :complete].transpose(1, 2)
+            if complete == 0:  # shorter than one token: the convolutions would not fit
+                x = x.new_zeros(x.shape[0], 0, self.ln_post.normalized_shape[0])
+            else:
+                for conv in convs:
+                    x = F.gelu(conv(F.pad(x, (2, 0))))  # causal: left padding only
+                x = x[..., :complete].transpose(1, 2)
         L = x.shape[1]
+        if L == 0:  # no complete token: zero tokens, not an attention over an empty sequence
+            return x, self.ctc_head(x)
         x = x + sinusoidal_features(torch.arange(L, device=x.device).float(), x.shape[-1]).to(x.dtype)
         chunk = self.cfg.audio_chunk_tokens * (2 if high_fidelity else 1)
         pos = torch.arange(L, device=x.device)
@@ -393,6 +406,11 @@ class MultimodalFrontEnd(nn.Module):
         for p in (self.vision.row_pos, self.vision.col_pos, self.resampler.queries):
             nn.init.normal_(p, std=std)
 
+    def _check_frames(self, frames: torch.Tensor) -> None:
+        if frames.shape[0] > self.cfg.max_frames:
+            raise ValueError(f"{frames.shape[0]} frames in one video part exceed multimodal.max_frames="
+                             f"{self.cfg.max_frames}; ingest the video in chunks")
+
     def encode_image(self, images: torch.Tensor, n_tokens: int) -> torch.Tensor:
         """[N, 3, H, W] -> [N, n_tokens, d_model]."""
         return self.vision_proj(self.resampler(self.vision(images), n_tokens))
@@ -401,6 +419,7 @@ class MultimodalFrontEnd(nn.Module):
         """[F, 3, H, W] -> [F, tokens_per_frame, d_model] (frame-causal within AV windows; per-frame patches)."""
         if self.cfg.temporal_patch_size > 1:
             raise ValueError("temporal_patch_size > 1 encodes tubelets: use encode_video_groups")
+        self._check_frames(frames)
         per_frame = self.resampler(self.vision(frames), tokens_per_frame)
         return self.vision_proj(self.temporal(per_frame, frame_times_ms.to(per_frame.device).float(), window_ms))
 
@@ -412,6 +431,7 @@ class MultimodalFrontEnd(nn.Module):
         of ``T`` consecutive frames of the same AV window (:func:`tubelet_groups`); a group's time is its first
         frame's. The temporal aggregator is causal over groups within a window and never crosses windows.
         """
+        self._check_frames(frames)
         T = self.cfg.temporal_patch_size
         times = [float(t) for t in frame_times_ms.tolist()]
         groups = tubelet_groups(times, window_ms, T, start_ms)
@@ -435,4 +455,4 @@ class MultimodalFrontEnd(nn.Module):
         return self.audio_proj(feats), ctc, ends
 
     def time_embedding(self, ms: torch.Tensor) -> torch.Tensor:
-        return self.time_proj(sinusoidal_features(ms.float() / 1000.0, TIME_FEATURES))
+        return self.time_proj(sinusoidal_features(ms.float() / 1000.0, TIME_FEATURES).to(self.time_proj.weight.dtype))

@@ -179,6 +179,14 @@ class _Builder:
 TextEncoder = Callable[[str], Sequence[int]]
 
 
+def tensor_digest(t: torch.Tensor) -> str:
+    """Content hash of a media tensor that also covers its shape and dtype (an 8x16 image and the same bytes read as
+    16x8 encode differently, so they must not share a segment hash) and works for any dtype, bfloat16 included."""
+    t = t.detach().cpu().contiguous()
+    raw = t.reshape(-1).view(torch.uint8).numpy().tobytes() if t.numel() else b""
+    return content_hash([list(t.shape), str(t.dtype).removeprefix("torch."), content_hash(raw)])
+
+
 def build_sequence(model: M63Omni, parts: Sequence[Part], *, text_encoder: Optional[TextEncoder] = None) -> MultimodalSequence:
     """Build the interleaved sequence. ``text_encoder`` (e.g. ``tokenizer.encode_ordinary``) spells text
     timestamps; without one they are written with the raw byte IDs ``0..255`` (tokenizer-independent)."""
@@ -204,7 +212,7 @@ def build_sequence(model: M63Omni, parts: Sequence[Part], *, text_encoder: Optio
             feats = mm.encode_image(part.image.unsqueeze(0), part.n_tokens)[0]
             b.media(feats, Modality.IMAGE, part.trust, part.asset_id, NO_TIME)
             b.token("<|/image|>", part.trust, asset=part.asset_id)
-            b.hash_parts.append(["image", part.asset_id, content_hash(part.image.detach().cpu().numpy().tobytes()),
+            b.hash_parts.append(["image", part.asset_id, tensor_digest(part.image),
                                  part.n_tokens, part.trust.value])
         else:
             ctc.extend(_add_av(b, mm, part))
@@ -315,8 +323,7 @@ def _add_av(b: _Builder, mm, part: AVPart) -> list[torch.Tensor]:
             "tpf": part.tokens_per_frame, "window": window, "hifi": part.high_fidelity_audio}
     if start:
         meta["start_ms"] = start
-    digest = [content_hash(part.frames.detach().cpu().numpy().tobytes()) if has_v else None,
-              content_hash(part.audio.detach().cpu().numpy().tobytes()) if has_a else None]
+    digest = [tensor_digest(part.frames) if has_v else None, tensor_digest(part.audio) if has_a else None]
     b.hash_parts.append(["av", part.asset_id, digest, meta, part.trust.value])
     return ctc
 
