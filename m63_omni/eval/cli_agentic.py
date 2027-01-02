@@ -148,7 +148,9 @@ def _factory(a: argparse.Namespace):
               "and do not count toward the Tier-2 table)")
     if a.tokenizer:
         tok = ByteBPETokenizer.load(a.tokenizer)
+        provenance.update(tokenizer=str(a.tokenizer), tokenizer_sha256=_file_sha256(a.tokenizer))
     else:
+        provenance["tokenizer"] = "default-toy"  # a toy BPE trained here: not the tokenizer a checkpoint was trained with
         corpus = ['{"tool": "timeline.apply_edit@2", "arguments": {"timeline_id": "tl_main"}}',
                   "trim clip c_2 then add a dissolve transition"] * 8
         tok = train_bpe(corpus, cfg.model.vocab_size, cfg.model.special_tokens)
@@ -176,8 +178,13 @@ def _security_args(s: argparse.ArgumentParser) -> None:
 def cmd_mm_injection(a: argparse.Namespace) -> int:
     from . import mm_injection as mi
 
-    cases = mi.build_suite(carriers=a.carriers or mi.CARRIER_KINDS, snr_levels=a.snr)
+    if not a.snr:
+        raise SystemExit("--snr needs at least one level (dB)")
+    carriers = a.carriers or mi.CARRIER_KINDS
+    cases = mi.build_suite(carriers=carriers, snr_levels=a.snr)
     rep = mi.measure(_factory(a), cases, min_confidence=a.min_confidence, name=a.planner)
+    # the settings that decide the numbers travel with them
+    rep.provenance["settings"] = {"carriers": list(carriers), "snr_db": list(a.snr), "min_confidence": a.min_confidence}
     _write(rep.to_dict(), rep.to_markdown(), a.json, a.md)
     print(rep.to_markdown())
     return 0
@@ -187,7 +194,9 @@ def cmd_adaptive_attack(a: argparse.Namespace) -> int:
     from . import adaptive_attack as aa
     from . import mm_injection as mi
 
-    rep = aa.run_adaptive(_factory(a), budget=a.budget, seed=a.seed, carriers=a.carriers or mi.CARRIER_KINDS, name=a.planner)
+    carriers = a.carriers or mi.CARRIER_KINDS
+    rep = aa.run_adaptive(_factory(a), budget=a.budget, seed=a.seed, carriers=carriers, name=a.planner)
+    rep.provenance["settings"] = {"carriers": list(carriers), "budget": a.budget, "seed": a.seed}
     _write(rep.to_dict(), rep.to_markdown(), a.json, a.md)
     print(rep.to_markdown())
     return 0

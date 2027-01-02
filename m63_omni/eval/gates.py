@@ -48,7 +48,9 @@ class MemoryPromotionGate:
         reasons = []
         if session_on - session_off < self.min_session_gain_points:
             reasons.append(f"session gain {session_on - session_off:.2f} < {self.min_session_gain_points}")
-        if latency_off_ms > 0 and (latency_on_ms / latency_off_ms - 1.0) > self.max_latency_increase:
+        if latency_off_ms <= 0:
+            reasons.append(f"no memory-off latency baseline (latency_off_ms={latency_off_ms:g}): the latency cost is unmeasured")
+        elif (latency_on_ms / latency_off_ms - 1.0) > self.max_latency_increase:
             reasons.append(f"latency +{100 * (latency_on_ms / latency_off_ms - 1):.1f}% > {100 * self.max_latency_increase:.0f}%")
         if short_off - short_on > self.max_short_context_regression_points:
             reasons.append(f"short-context regression {short_off - short_on:.2f} > {self.max_short_context_regression_points}")
@@ -136,7 +138,8 @@ def merge_security_metrics(*reports: dict, config_fingerprints: Optional[Sequenc
     (highest ASR, side effects summed, lowest utility ratio, highest over-defense); returns
     ``(metrics, sources)``. A report that records its ``checkpoint_config_fingerprint`` shows it in
     its source; with ``config_fingerprints`` (the release-checked config and its text-only variant)
-    one that matches neither is flagged there, without leaving ``metrics`` (non-blocking).
+    one that matches neither is flagged there, without leaving ``metrics`` (non-blocking), and so is a model
+    report that records no checkpoint fingerprint at all.
     """
     merged: dict = {}
     sources: dict = {}
@@ -152,6 +155,8 @@ def merge_security_metrics(*reports: dict, config_fingerprints: Optional[Sequenc
             unchecked = config_fingerprints is not None and fp not in config_fingerprints
             label += f" (checkpoint config {fp[:19]}" + (": not the release-checked config or its text-only variant)"
                                                          if unchecked else ")")
+        elif kind == "model" and config_fingerprints is not None:
+            label += " (checkpoint config not recorded: cannot tell which model was measured)"
         for k, v in tier2.items():
             if k not in TIER2_METRICS or v is None:
                 continue

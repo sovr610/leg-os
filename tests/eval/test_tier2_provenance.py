@@ -109,7 +109,7 @@ def test_model_planner_loads_a_trained_checkpoint_with_the_default_config_and_re
     assert f.planner_kind == "model"
     assert f.provenance == {"eval_config_fingerprint": tiny().fingerprint(), "checkpoint": ckpt,
                             "checkpoint_sha256": content_hash(Path(ckpt).read_bytes()),
-                            "checkpoint_config_fingerprint": text_only.fingerprint()}
+                            "checkpoint_config_fingerprint": text_only.fingerprint(), "tokenizer": "default-toy"}
     text_yaml = tmp_path / "text.yaml"
     text_yaml.write_text("extends: " + str(Path(__file__).resolve().parents[2] / "configs" / "tiny.yaml")
                          + "\nmultimodal: {enabled: false}\n")
