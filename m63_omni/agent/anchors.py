@@ -48,7 +48,8 @@ Time references (:data:`TIME_REF_SCHEMA`, discriminated by ``by``):
   anchor of any kind within the tolerance, else the nearest frame (``fallback: frame``) or an error;
 * ``{"by": "frame", "t_ms": ...}`` — a free cut, snapped to the nearest frame.
 
-Ties go to the earlier time, then the anchor ID. Error messages never quote index text or ``ref``.
+Ties go to the earlier time, then the kind order of :data:`ANCHOR_KINDS`, then the anchor ID. Error messages
+never quote index text or ``ref``.
 """
 
 from __future__ import annotations
@@ -309,7 +310,8 @@ class AnchorIndex:
         f = frame_of(ms, rate)
         t = frame_time(f, rate)
         dur = self.duration(asset_id)
-        return (t if dur is None else min(t, dur)), f
+        # only the partial last frame is clamped: a time past the asset stays past it, so the range check rejects it
+        return (t if dur is None or ms > dur else min(t, dur)), f
 
     def window(self, asset_id: str, t0: int, t1: int, kinds: Optional[Iterable[str]] = None) -> list[Anchor]:
         """Anchors with ``t0 <= t_ms < t1`` in time order."""
@@ -538,18 +540,31 @@ def detect_shot_boundaries(frames: np.ndarray, frame_times_ms: Sequence[int], *,
     return out
 
 
-def _frames_rms(wave: np.ndarray, hop: int) -> np.ndarray:
+def _hop_bounds(n_samples: int, sample_rate: int, hop_ms: int) -> np.ndarray:
+    """Sample boundaries of the whole ``hop_ms`` windows in ``n_samples``: window i is samples
+    ``[b[i], b[i + 1])`` with ``b[i] = i * hop_ms * sample_rate // 1000``, so it starts at exactly ``i * hop_ms``
+    whatever the rate (22.05 kHz gives 220- and 221-sample windows instead of drifting 2.3 ms a second)."""
+    if sample_rate <= 0 or hop_ms <= 0:
+        raise ValueError("sample_rate and hop_ms must be positive")
+    n = n_samples * 1000 // (hop_ms * sample_rate)
+    return np.arange(n + 1, dtype=np.int64) * (hop_ms * sample_rate) // 1000
+
+
+def _frames_rms(wave: np.ndarray, sample_rate: int, hop_ms: int) -> np.ndarray:
     w = np.asarray(wave, dtype=np.float64).reshape(-1)
-    n = len(w) // hop
-    if n == 0:
+    b = _hop_bounds(len(w), sample_rate, hop_ms)
+    if len(b) < 2:
         return np.zeros(0)
-    return np.sqrt(np.mean(w[: n * hop].reshape(n, hop) ** 2, axis=1))
+    sizes = np.diff(b)
+    if np.any(sizes == 0):
+        raise ValueError(f"a {hop_ms} ms hop at {sample_rate} Hz holds no sample")
+    return np.sqrt(np.add.reduceat(w[: b[-1]] ** 2, b[:-1]) / sizes)
 
 
 def audio_envelope(wave: np.ndarray, sample_rate: int, *, hop_ms: int = 10) -> dict[str, Any]:
-    """RMS level per ``hop_ms`` (dBFS for samples in [-1, 1], floored at -120 dB, one decimal)."""
-    hop = max(1, int(round(sample_rate * hop_ms / 1000)))
-    db = 20.0 * np.log10(np.maximum(_frames_rms(wave, hop), 1e-6))
+    """RMS level per ``hop_ms`` (dBFS for samples in [-1, 1], floored at -120 dB, one decimal); entry i covers
+    ``[i * hop_ms, (i + 1) * hop_ms)`` exactly at any sample rate."""
+    db = 20.0 * np.log10(np.maximum(_frames_rms(wave, sample_rate, hop_ms), 1e-6))
     return {"hop_ms": int(hop_ms), "rms_db": [round(float(v), 1) for v in np.maximum(db, -120.0)]}
 
 
@@ -569,16 +584,18 @@ def detect_silences(wave: np.ndarray, sample_rate: int, *, threshold_db: float =
 
 
 def onset_strength(wave: np.ndarray, sample_rate: int, *, hop_ms: int = 10) -> np.ndarray:
-    """Spectral flux per hop: summed positive change of the log-magnitude spectrum (Hann window of 2 hops);
-    the stream is taken to start from silence, so a sound at 0 ms is an onset."""
+    """Spectral flux per hop: summed positive change of the log-magnitude spectrum (Hann window of 2 hops
+    ending where hop i ends, on the exact ``i * hop_ms`` grid); the stream is taken to start from silence, so a
+    sound at 0 ms is an onset."""
     hop = max(1, int(round(sample_rate * hop_ms / 1000)))
     win = 2 * hop
     w = np.asarray(wave, dtype=np.float64).reshape(-1)
-    n = len(w) // hop
+    ends = _hop_bounds(len(w), sample_rate, hop_ms)[1:]
+    n = len(ends)
     if n < 1:
         return np.zeros(0)
-    padded = np.concatenate([np.zeros(hop), w[: n * hop]])
-    frames = np.stack([padded[i * hop: i * hop + win] for i in range(n)]) * np.hanning(win)
+    padded = np.concatenate([np.zeros(win), w[: ends[-1]]])
+    frames = np.stack([padded[e: e + win] for e in ends]) * np.hanning(win)
     mag = np.log1p(100.0 * np.abs(np.fft.rfft(frames, axis=1)))
     prev = np.concatenate([np.zeros((1, mag.shape[1])), mag[:-1]])
     return np.maximum(mag - prev, 0.0).sum(axis=1)
@@ -636,8 +653,9 @@ def analyze_media(
         times = [int(t) for t in frame_times_ms]
         hop = int(np.median(np.diff(times))) if len(times) > 1 else 40
         scores = visual_change_scores(frames)
-        change = {"hop_ms": max(1, min(hop, 1000)),
-                  "scores": [round(float(s), 4) for s in np.interp(np.arange(0, duration_ms, max(1, hop)), times, scores)]}
+        step = max(1, min(hop, 1000))  # the series' hop is the grid it is sampled on
+        change = {"hop_ms": step,
+                  "scores": [round(float(s), 4) for s in np.interp(np.arange(0, duration_ms, step), times, scores)]}
     env = beats = silences = None
     if wave is not None:
         if not sample_rate:

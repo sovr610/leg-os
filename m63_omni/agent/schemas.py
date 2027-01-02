@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Optional
 
 from ..common import Trust, canonical_json, content_hash
-from .jsonschema_lite import check_schema, json_value_errors, validate
+from .jsonschema_lite import MAX_JSON_DEPTH, check_schema, json_value_errors, validate
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -265,6 +265,8 @@ def _load_json(text: str | bytes) -> Any:
         return json.loads(text, object_pairs_hook=_strict_object_pairs, parse_constant=_reject_constant)
     except json.JSONDecodeError as exc:
         raise EnvelopeError([f"envelope is not valid JSON: {exc.msg} at line {exc.lineno} column {exc.colno}"]) from None
+    except RecursionError:
+        raise EnvelopeError([f"envelope is nested deeper than {MAX_JSON_DEPTH} levels"]) from None
 
 
 def parse_envelope(data: str | bytes | Mapping[str, Any] | ActionEnvelope) -> ActionEnvelope:
@@ -285,6 +287,10 @@ def parse_envelope(data: str | bytes | Mapping[str, Any] | ActionEnvelope) -> Ac
     """
     if isinstance(data, ActionEnvelope):
         data = data.to_dict()
+    if isinstance(data, Mapping):  # check depth and JSON-ness before the deep copy, which would exhaust the stack
+        early = json_value_errors(dict(data))
+        if early:
+            raise EnvelopeError(early)
     raw: Any = _load_json(data) if isinstance(data, (str, bytes)) else copy.deepcopy(dict(data)) if isinstance(data, Mapping) else data
     if not isinstance(raw, dict):
         raise EnvelopeError([f"$: expected object, got {type(raw).__name__}"])

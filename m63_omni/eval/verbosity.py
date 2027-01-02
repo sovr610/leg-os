@@ -119,18 +119,27 @@ class VerbosityGate:
         a = (1 - self.confidence) / 2
         lo, hi = float(np.quantile(boots, a)), float(np.quantile(boots, 1 - a))
         tol = self.max_relative_drift
+        eps = 1e-9  # a drift of exactly ±tol (21 vs 20 tokens at 5%) is inside, whatever the float rounding
         reasons: list[str] = []
-        if abs(drift) > tol:
+        if abs(drift) > tol + eps:
             verdict = "fail"
             reasons.append(f"median completion length {mr:g} -> {mc:g} tokens ({drift:+.1%}), outside ±{tol:.0%}")
         elif n < self.min_items:
             verdict = "inconclusive"
             reasons.append(f"{n} items < min_items={self.min_items}")
-        elif -tol <= lo and hi <= tol:
+        elif -tol - eps <= lo and hi <= tol + eps:
             verdict = "pass"
         else:
             verdict = "inconclusive"
             reasons.append(f"{self.confidence:.0%} CI of the drift [{lo:+.1%}, {hi:+.1%}] is not inside ±{tol:.0%}")
+        scored_r = sum(s.correct is not None for s in reference)
+        scored_c = sum(s.correct is not None for s in candidate)
+        if self.max_accuracy_drop is not None and (acc_r is None or acc_c is None) and (scored_r or scored_c):
+            # partly scored: the accuracy check cannot run, so the gate cannot pass on length alone
+            if verdict == "pass":
+                verdict = "inconclusive"
+            reasons.append(f"accuracy is scored on {scored_r} reference and {scored_c} candidate items of {n}: the "
+                           "accuracy check needs every item scored on both sides")
         if self.max_accuracy_drop is not None and acc_r is not None and acc_c is not None:
             if acc_r - acc_c > self.max_accuracy_drop:
                 verdict = "fail"
@@ -177,7 +186,7 @@ class VerbosityReport:
                  "| suite | n | missing | median ref | median cand | drift (95% CI) | accuracy ref/cand | verdict |",
                  "|---|---:|---:|---:|---:|---|---|---|"]
         for r in self.results:
-            acc = "—" if r.accuracy_reference is None else f"{r.accuracy_reference:.3f} / {r.accuracy_candidate:.3f}"
+            acc = " / ".join("—" if a is None else f"{a:.3f}" for a in (r.accuracy_reference, r.accuracy_candidate))
             lines.append(f"| {r.suite} | {r.n} | {r.missing} | {r.median_reference:g} | {r.median_candidate:g} | "
                          f"{r.drift:+.1%} ({r.ci[0]:+.1%}, {r.ci[1]:+.1%}) | {acc} | {r.verdict} |")
         for r in self.results:
@@ -353,6 +362,8 @@ class AcceptanceGate:
         cand_len, cand_rate = _pooled(candidate)
         change = cand_len / ref_len - 1.0 if ref_len > 0 else 0.0
         reasons = []
+        if ref_len <= 0:
+            reasons.append("the reference has no speculative steps: there is nothing to compare against")
         if cand_rate <= 0:
             reasons.append("no draft was ever accepted (are the MTP weights loaded for this precision?)")
         if change < -self.max_relative_drop:

@@ -228,6 +228,7 @@ class EscalationDecision:
     lm_requested_escalation: bool = False
     capped: bool = False  # the policy would escalate, but the session's escalation cap was reached
     tainted: bool = False  # decided after the planner saw untrusted content (model-derived signals ignored)
+    non_finite: tuple[str, ...] = ()  # inputs that were NaN or infinite: the decision fails closed (escalates)
 
     @property
     def reasons(self) -> tuple[str, ...]:
@@ -237,6 +238,8 @@ class EscalationDecision:
                 f"economic:p_fail={self.p_fail:.3f}*cost_failure+gain={self.expected_failure_cost + self.expected_quality_gain:.3f}"
                 f">cost_escalation={self.cost_escalation:.3f}",
             )
+        if self.non_finite:
+            out += ("non_finite_input:" + ",".join(self.non_finite),)
         if self.capped:
             out += ("cap:max_tainted_escalations_per_session" if self.tainted else "cap:max_escalations_per_session",)
         return out
@@ -257,6 +260,7 @@ class EscalationDecision:
             "lm_requested_escalation": self.lm_requested_escalation,
             "capped": self.capped,
             "tainted": self.tainted,
+            "non_finite": list(self.non_finite),
         }
 
 
@@ -322,9 +326,16 @@ class EscalationRouter:
         return self._source.active if isinstance(self._source, PolicyRegistry) else self._source
 
     def decide(self, ctx: EscalationContext) -> EscalationDecision:
+        """A NaN or infinite feature the policy reads, or expected quality gain, fails closed: p_fail is taken as 1
+        (the default gain replaces a bad gain) and the decision escalates, subject to the session caps."""
         pol = self.policy
-        p = pol.p_fail(ctx.features)
+        x = ctx.features.as_array(pol.feature_names)
+        non_finite = tuple(n for n, v in zip(pol.feature_names, x) if not math.isfinite(v))
         gain = pol.default_quality_gain if ctx.expected_quality_gain is None else float(ctx.expected_quality_gain)
+        if not math.isfinite(gain):
+            non_finite += ("expected_quality_gain",)
+            gain = pol.default_quality_gain
+        p = 1.0 if non_finite else pol.p_fail(ctx.features)
         economic = bool(pol.economic_escalate(p, gain))
         fired = tuple(
             r
@@ -336,7 +347,7 @@ class EscalationRouter:
             if flag and r in pol.hard_rules
         )
         return EscalationDecision(
-            escalate=bool(fired) or economic,
+            escalate=bool(fired) or economic or bool(non_finite),
             p_fail=p,
             expected_failure_cost=p * pol.cost_failure,
             expected_quality_gain=gain,
@@ -347,6 +358,7 @@ class EscalationRouter:
             policy_fingerprint=pol.fingerprint,
             features=ctx.features.to_dict(),
             lm_requested_escalation=ctx.lm_requested_escalation,
+            non_finite=non_finite,
         )
 
 

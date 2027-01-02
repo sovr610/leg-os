@@ -32,10 +32,12 @@ from pathlib import Path
 from typing import Optional
 
 import torch
+import torch.nn.functional as F
 
 from ..common import Trust
 from ..config import M63Config, tiny
 from ..model.interleave import AVPart, ImagePart
+from ..kernels.moe import swiglu_act
 from ..model.m63 import M63Omni
 from ..runtime.event_log import EventLog
 from ..runtime.session import Session
@@ -92,6 +94,40 @@ class ReleaseReport:
 
 
 # --------------------------------------------------------------------- gates
+def _dense_moe(moe, x: torch.Tensor) -> torch.Tensor:
+    """An MoE layer's output computed densely, with no dispatch: every expert runs on every token, and each token
+    sums its own top-k slots. A kernel that skips a slot (a capacity limit, a dispatch bug) cannot match it."""
+    flat = x.reshape(-1, x.shape[-1])
+    idx, w, _, _ = moe.router(flat)
+    z = F.linear(flat, moe.latent_down.weight) if moe.latent_dim else flat
+    clamp = moe.cfg.ffn_clamp
+    every = torch.stack([swiglu_act(z @ moe.w_gate[e], z @ moe.w_up[e], clamp) @ moe.w_down[e]
+                         for e in range(moe.w_gate.shape[0])])  # [E, N, width]
+    rows = torch.arange(flat.shape[0])
+    y = sum(w[:, j, None].to(z.dtype) * every[idx[:, j], rows] for j in range(idx.shape[1]))
+    if moe.latent_dim:
+        if moe.latent_norm is not None:
+            yf = y.float()
+            y = (yf * torch.rsqrt(yf.pow(2).mean(-1, keepdim=True) + moe.latent_eps) * moe.latent_norm).to(y.dtype)
+        y = F.linear(y, moe.latent_up.weight)
+    for sh in moe.shared:
+        y = y + sh(flat)
+    return y.view_as(x)
+
+
+def _matches_dense(model: M63Omni, batch) -> bool:
+    """Whether every MoE layer's output, in one forward, equals :func:`_dense_moe` of its input."""
+    seen: list[tuple] = []
+    hooks = [b.moe.register_forward_hook(lambda mod, args, out: seen.append((mod, args[0], out[0])))
+             for b in model.moe_blocks]
+    try:
+        model(batch.input_ids, segment_ids=batch.segment_ids, position_ids=batch.position_ids)
+    finally:
+        for h in hooks:
+            h.remove()
+    return bool(seen) and all(torch.allclose(out, _dense_moe(mod, x), atol=1e-5) for mod, x, out in seen)
+
+
 def check_token_drops(cfg: M63Config) -> list[Check]:
     out = [Check("config forbids token dropping", not cfg.moe.token_dropping and not cfg.training.token_dropping)]
     torch.manual_seed(0)
@@ -117,6 +153,14 @@ def check_token_drops(cfg: M63Config) -> list[Check]:
                          all(int(s.counts[0]) == s.tokens for s in skewed["grouped"].router_stats)))
         agree = all(torch.allclose(skewed[i].logits, skewed["reference"].logits, atol=1e-5) for i in ("grouped", "padded"))
         out.append(Check("reference, grouped and padded MoE kernels agree under overload", agree))
+        # router statistics count selections, not computed slots, and kernels can share a drop: compare every kernel
+        # with a dense computation that has no dispatch at all
+        dense = {}
+        for impl in ("reference", "grouped", "padded"):
+            model.set_kernel_mode(moe_impl=impl)
+            dense[impl] = _matches_dense(model, batch)
+        out.append(Check("every MoE kernel equals a dense per-token computation under overload", all(dense.values()),
+                         ", ".join(i for i, ok in dense.items() if not ok)))
     return out
 
 

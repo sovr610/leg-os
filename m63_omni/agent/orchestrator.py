@@ -49,6 +49,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Sequence
 
@@ -77,6 +78,8 @@ from .schemas import (
 )
 from .timeline import TIMELINE_KIND, summarize_timeline
 from .tools import UnknownToolError, extract_fields, strip_fields
+
+_CITED_HASH = re.compile(r"sha256:[0-9a-f]{64}")  # content/receipt hashes a final message may cite
 
 __all__ = [
     "UserRequest",
@@ -902,7 +905,14 @@ class Orchestrator:
 
         last_env = steps[-1].envelope if steps else None
         model_asked_escalation = bool(last_env and last_env.escalation.required)
-        use_model = status == "succeeded" and bool(model_message) and not model_asked_escalation
+        # a hash the model's text cites must be one this run's receipts or the session's artifacts carry: a receipt
+        # claim copied from untrusted content (a forged "call_status ok") never reaches the user
+        known = set(current.values()) | {c.hash for c in completed.values()}
+        for st in steps:
+            for o in st.outcomes:
+                known |= {o.receipt.receipt_hash, *o.receipt.input_hashes.values(), *o.receipt.output_hashes.values()}
+        unbacked = set(_CITED_HASH.findall(model_message or "")) - known
+        use_model = status == "succeeded" and bool(model_message) and not model_asked_escalation and not unbacked
         message = model_message if use_model else self._grounded_message(status, completed, issues)
 
         final = FinalResponse(

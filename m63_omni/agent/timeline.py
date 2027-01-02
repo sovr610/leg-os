@@ -444,6 +444,7 @@ class _State:
         self.assets = dict(tl.assets)
         self.clips: list[Clip] = list(tl.clips)
         self.transitions: dict[str, Transition] = {t.after_clip_id: t for t in tl.transitions}
+        self.requested: dict[str, int] = {}  # after_clip_id -> the operation of this batch that set its transition
 
     def index(self, clip_id: Any) -> Optional[int]:
         for i, c in enumerate(self.clips):
@@ -485,6 +486,7 @@ def _apply_one(state: _State, op: Mapping[str, Any], i: int) -> list[str]:
         if idx == len(state.clips) - 1:
             return [f"{where}: clip {op['after_clip_id']} is the last clip; nothing to transition into"]
         state.transitions[op["after_clip_id"]] = Transition(op["after_clip_id"], op["kind"], op["duration_ms"])
+        state.requested[op["after_clip_id"]] = i
         return []
     if kind == "insert":
         if state.index(op["clip_id"]) is not None:
@@ -505,10 +507,16 @@ def _apply_one(state: _State, op: Mapping[str, Any], i: int) -> list[str]:
         idx = state.index(op["clip_id"])
         if idx is None:
             return [f"{where}: clip {op['clip_id']} does not exist"]
-        removed = state.clips.pop(idx)
-        state.transitions.pop(removed.clip_id, None)
-        if idx == len(state.clips) and idx > 0:  # removed the last clip: predecessor's transition dangles
-            state.transitions.pop(state.clips[idx - 1].clip_id, None)
+        # deleting a clip drops its own transition, and the predecessor's when it was the last clip (nothing left to
+        # lead into); a transition this batch asked for is never dropped silently
+        dropped = [op["clip_id"]] + ([state.clips[idx - 1].clip_id] if idx == len(state.clips) - 1 and idx > 0 else [])
+        errs = [f"{where}: drops the transition operations[{state.requested[c]}] set after clip {c}"
+                for c in dropped if c in state.requested]
+        if errs:
+            return errs
+        for c in dropped:
+            state.transitions.pop(c, None)
+        state.clips.pop(idx)
         return []
     return [f"{where}: unknown operation {kind!r}"]
 

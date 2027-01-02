@@ -310,7 +310,10 @@ def _anchor_snap(ctx: VerificationContext) -> tuple[bool, dict[str, Any]]:
         rate = index.frame_rate(asset) if index is not None and asset in index else None
         if rate is not None and r["frame"] is not None:
             dur = index.duration(asset) or t
-            if t != min(frame_time(r["frame"], rate), dur):
+            ft = frame_time(r["frame"], rate)
+            # the end of the asset stands in for a boundary only when it cuts the partial last frame
+            partial_end = t == dur < ft and frame_time(r["frame"] - 1, rate) < dur
+            if t != ft and not partial_end:
                 issues.append(f"{where}: resolved time is not on frame {r['frame']}")
         elif rate is not None:
             issues.append(f"{where}: resolved without a frame although the asset has a frame rate")

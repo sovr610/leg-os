@@ -13,7 +13,7 @@ tool schemas use:
   or a schema), ``propertyNames``, ``minProperties``, ``maxProperties``;
 * scalars: ``enum``, ``const``, ``minimum``, ``maximum``,
   ``exclusiveMinimum``, ``exclusiveMaximum``, ``minLength``, ``maxLength``,
-  ``pattern`` (``re.search`` semantics, as in JSON Schema);
+  ``pattern`` (``re.search`` semantics with ECMA-262 ``$`` and ASCII ``\\d``/``\\w``, as in JSON Schema);
 * arrays: ``items`` (single schema), ``minItems``, ``maxItems``,
   ``uniqueItems``;
 * combinators: ``anyOf`` and ``oneOf``. ``oneOf`` detects a *discriminator*
@@ -116,18 +116,66 @@ def _is_type(value: Any, name: str) -> bool:
 
 
 def _json_equal(a: Any, b: Any) -> bool:
-    """Equality that respects the bool/number distinction (``True != 1``)."""
-    if _type_of(a) != _type_of(b) and not (_is_type(a, "number") and _is_type(b, "number")):
-        return False
-    try:
-        return canonical_json(a) == canonical_json(b)
-    except (TypeError, ValueError):
+    """JSON equality: numbers compare by value (``2 == 2.0``), never equal to booleans (``True != 1``); arrays
+    element-wise and objects key by key, recursively."""
+    ta, tb = _type_of(a), _type_of(b)
+    if ta in ("integer", "number") and tb in ("integer", "number"):
         return a == b
+    if ta != tb:
+        return False
+    if ta == "array":
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b))
+    if ta == "object":
+        return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+    return a == b
+
+
+def _unique_key(value: Any) -> str:
+    """A text key under which JSON-equal values (and only those) collide: integral floats count as integers."""
+    def norm(v: Any) -> Any:
+        if isinstance(v, float) and v.is_integer():
+            return int(v)
+        if isinstance(v, list):
+            return [norm(x) for x in v]
+        if isinstance(v, dict):
+            return {k: norm(x) for k, x in v.items()}
+        return v
+    return canonical_json(norm(value))
+
+
+def _ecma_anchors(pattern: str) -> str:
+    """``pattern`` with each unescaped ``$`` outside a character class made ``\\Z``: in JSON Schema's regex
+    dialect (ECMA-262) ``$`` matches only at the very end, while Python's also matches before a final newline."""
+    out, i, in_class = [], 0, False
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\":
+            out.append(pattern[i:i + 2])
+            i += 2
+            continue
+        if in_class:
+            if c == "]":
+                in_class = False
+        elif c == "[":
+            in_class = True
+            out.append(c)
+            i += 1
+            for lead in ("^", "]"):  # a leading ^ negates; a ] right after the opening bracket is literal
+                if i < len(pattern) and pattern[i] == lead:
+                    out.append(lead)
+                    i += 1
+            continue
+        elif c == "$":
+            c = r"\Z"
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 
 @functools.lru_cache(maxsize=512)
 def _compile(pattern: str) -> re.Pattern[str]:
-    return re.compile(pattern)
+    """ECMA-262 anchors and ASCII ``\\d``/``\\w``/``\\b`` classes, as JSON Schema specifies."""
+    return re.compile(_ecma_anchors(pattern), re.ASCII)
 
 
 # ------------------------------------------------------------- schema check
@@ -298,7 +346,7 @@ def validate(instance: Any, schema: Any, path: str = "$") -> list[str]:
         if schema.get("uniqueItems"):
             seen: set[str] = set()
             for i, item in enumerate(instance):
-                key = canonical_json(item) + "|" + _type_of(item)
+                key = _unique_key(item)
                 if key in seen:
                     errors.append(f"{path}[{i}]: duplicate item")
                 seen.add(key)
@@ -378,7 +426,11 @@ def _discriminator(branches: list[Any]) -> str | None:
         candidates = names if candidates is None else candidates & names
         if not candidates:
             return None
-    return sorted(candidates)[0] if candidates else None
+    for name in sorted(candidates or ()):  # a tag shared by two branches cannot pick one branch alone
+        tags = [b["properties"][name]["const"] for b in branches]
+        if all(not _json_equal(x, y) for i, x in enumerate(tags) for y in tags[i + 1:]):
+            return name
+    return None
 
 
 def _validate_one_of(instance: Any, branches: list[Any], path: str) -> list[str]:
