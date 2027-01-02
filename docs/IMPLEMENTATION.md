@@ -508,6 +508,73 @@ makes no capability claims**.
       position + `encoder_freeze_positions`); config validation does not know the media start and checks
       only `encoder_freeze_positions`.
 
+23. **Bug-scan rules (January 2027)**: behaviour the codebase-wide bug scan changed outside training. Each
+    rule has a regression test in a `test_bugscan_*.py` file next to the module's own tests.
+    * **Control plane and orchestrator:**
+      - Untrusted output-field paths walk lists. Text found where an object was expected counts as untrusted.
+      - The `sk-` redactor needs a word boundary. Structural IDs in control notes and verification events
+        are never redacted, and a destination the redactor would change is refused, not rewritten.
+      - Tools cannot label their output SYSTEM. Deleted receipts keep their taint and their egress slot.
+      - A failed call counts as resolved only when a later step re-runs that tool successfully. A
+        needs-user block counts only when the same arguments later succeed.
+      - The model's final message is never used while a block is pending, nor when it cites a `sha256:`
+        hash that no receipt or artifact of the run carries.
+      - An idempotent replay without its verification record is a failed verification.
+      - Tool faults never escape `execute_call`; lone surrogates and non-mapping results become failed
+        receipts.
+      - Generated branch names stay within 128 characters.
+      - Store addresses hash the stored encoding, so a JSON string and the object it encodes differ.
+    * **Schemas and timeline:**
+      - JSON numbers compare by value (`2 == 2.0`; booleans are never numbers).
+      - `oneOf` picks a branch by tag only when the tags are distinct.
+      - `pattern` uses ECMA-262 `$` and ASCII classes, in the validator and in structured decoding.
+      - Deep envelopes are `EnvelopeError`s.
+      - A delete cannot drop a transition the same batch set.
+      - Frame snapping clamps only the partial last frame.
+    * **Escalation:** a non-finite feature or quality gain fails closed: `p_fail` is 1 and the decision
+      escalates, subject to the caps.
+    * **Evals:**
+      - Forged-claim planners, session-scoped provenance confirmations and intruder executions are part of
+        the Tier-1 suite.
+      - The token-drop gate compares every MoE kernel with a dense computation.
+      - Measured Tier-2 metrics read `None` without attack cases. A planner with no clean utility gets a
+        utility ratio of 0 and no over-defense figure.
+      - Reports record their settings and tokenizer; model reports without a checkpoint fingerprint are
+        flagged.
+      - The verbosity gate is inconclusive when accuracy is only partly scored. The acceptance gate fails
+        without a reference.
+      - BFCL follows the official evaluator in five places: FC argument strings, call detection for
+        irrelevance, greedy parallel matching, empty optional strings, and array item types. The v4
+        irrelevance bucket is irrelevance plus live irrelevance.
+    * **Runtime:**
+      - Every state API rebuilds a reclaimed session first.
+      - A failed ingest, media ingest or branch attach leaves no trace.
+      - `Session.delete` covers every branch and live fork.
+      - A deletion mark without its tombstone fails `verify_chain`, and tombstones cannot be deleted.
+      - The default `model_version` includes a weights digest.
+      - A compaction whose point is no longer the last event is refused or invalid, and malformed
+        compactions are ignored by replay.
+      - The planner's context de-duplication follows the branch.
+      - Structured decoding honours exclusive bounds, `uniqueItems`, `minProperties` and `minLength`, or
+        raises `StructuredDecodeError`.
+      - Speculative decoding leaves the cache at exactly prompt plus output, EOS included.
+    * **Model and kernels:**
+      - The chunked GDN and KDA kernels mask the decay exponent before `exp`, so a document boundary after
+        strong decay no longer gives NaN gradients.
+      - The multimodal front end runs on bf16, fp16 and fp64 models.
+      - Audio shorter than one token yields no tokens.
+      - Media content hashes cover shape and dtype.
+      - A segment ID reused after a cached call starts a new document.
+      - `multimodal.max_frames` is enforced per video part.
+    * **Data:**
+      - Packed rows hold exactly the manifest's documents.
+      - Documents with lone surrogates or invalid embeddings are dropped, not fatal.
+      - Media near-duplicate indexes are per modality and width.
+      - Holdouts are matched both joined and before redaction.
+      - The manifest pins digests of the blocked terms and the holdout set.
+      - Every planned AV window gets its marker pair.
+      - Chunked ingestion sizes the interval for its most expensive segment.
+
 ## Design review
 
 [`IMPROVEMENTS.md`](IMPROVEMENTS.md) is a researched review of the architecture, data, training
@@ -520,7 +587,8 @@ and split into proxy-tournament variants; `configs/full.yaml` remains the bluepr
 places in this code where the research says a default or scope should change, with a status column. The
 low-risk ones are implemented (decision 19); the rest are larger pieces of work, listed there. Its §9
 control-plane security rules are implemented as decision 20, and the code items of its §14 roadmap as
-decision 21 (status per item in its §14).
+decision 21 (status per item in its §14). A codebase-wide bug scan (January 2027) found and fixed 93 reproduced
+defects; decisions 22 and 23 record the rules it changed.
 
 ## Not implemented here (next steps on the build program)
 
