@@ -160,7 +160,7 @@ class CandidateResult:
     systems_pass: bool = True
     gate_failures: list[str] = field(default_factory=list)
     pareto: bool = False
-    loop_eval: dict = field(default_factory=dict)  # eval loss at each loop pass count (looped candidates)
+    loop_eval: dict = field(default_factory=dict)  # eval loss per loop pass count, on the table's readout (seed mean)
     seed_losses: list = field(default_factory=list)  # mean held-out loss per training seed
     seed_std: float = 0.0  # sample std of seed_losses (0 with one seed)
     # December 2026 protocol (all empty / neutral unless enabled)
@@ -395,6 +395,8 @@ def fit_loop(cfg_dict: dict) -> dict:
 #: config it ``extends`` (its ratio to the parent's value) and that ratio is applied to the tournament base.
 SCALE_RELATIVE_TRAINING = ("peak_lr", "global_batch_tokens", "batch_ramp_start_tokens", "batch_ramp_positions",
                            "warmup_positions")
+#: Of those, the keys for which 0 is a valid setting (no warmup, no batch ramp): a 0 stays 0 (ratio 0) on every base.
+ZERO_OK = ("warmup_positions", "batch_ramp_positions")
 
 
 def _relative_training(path: Path, overrides: dict, base: M63Config) -> tuple[dict, dict]:
@@ -407,8 +409,12 @@ def _relative_training(path: Path, overrides: dict, base: M63Config) -> tuple[di
     ref = load_config(path.parent / parent).training if parent is not None else base.training
     new_tr, scales = dict(tr), {}
     for k in keys:
-        if not isinstance(tr[k], (int, float)) or isinstance(tr[k], bool) or not tr[k] > 0:
-            raise ValueError(f"{path.name}: training.{k} must be a positive number")
+        v = tr[k]
+        if not isinstance(v, (int, float)) or isinstance(v, bool) or not (v > 0 or (k in ZERO_OK and v == 0)):
+            raise ValueError(f"{path.name}: training.{k} must be a positive number" + (" or 0" if k in ZERO_OK else ""))
+        if v == 0:  # off on every base (ratio 0), whatever the parent's value
+            new_tr[k], scales[k] = 0, 0.0
+            continue
         parent_value = getattr(ref, k)
         if not parent_value > 0:
             raise ValueError(f"{path.name}: training.{k} is read relative to the config it extends "
@@ -722,6 +728,7 @@ def _std(xs: Sequence[float]) -> float:
 class _Measurement:
     losses: list  # mean LM loss per held-out batch
     bpb: Optional[BPBScores]
+    loop_eval: dict = field(default_factory=dict)  # pass count -> mean eval loss (looped candidates' readouts)
 
     def metrics(self) -> dict[str, float]:
         out = {"eval_loss": float(np.mean(self.losses))}
@@ -946,17 +953,23 @@ def run_tournament(
                         snaps.append(tr.snapshot())
 
             t0 = time.perf_counter()
+            # one router-monitor window spans the whole run (the branch inherits the stable phase's monitor), and the
+            # tail that did not fill a window is evaluated after training, so the dead-expert gate sees every step
+            window = n_steps * pos
             if n_cool:  # stable phase, then a cooldown branch from its last state
                 trainer = Trainer(model, bf, total_positions=n_stable * pos, decay_start_positions=n_stable * pos,
-                                  segmented_memory=segmented_memory)
+                                  segmented_memory=segmented_memory, router_window_tokens=window)
                 run(trainer, n_stable)  # n_stable >= 1 whenever there is a cooldown
                 trainer = trainer.cooldown_branch(n_cool, pos)
                 run(trainer, n_cool)
             else:
-                trainer = Trainer(model, bf, total_positions=n_steps * pos, segmented_memory=segmented_memory)
+                trainer = Trainer(model, bf, total_positions=n_steps * pos, segmented_memory=segmented_memory,
+                                  router_window_tokens=window)
                 run(trainer, n_steps)
+            train_s = time.perf_counter() - t0
+            tail = [a.kind for a in trainer.monitor.flush()]
             trainer.model.eval()
-            return trainer.model, trainer, hist, time.perf_counter() - t0, snaps
+            return trainer.model, trainer, hist, train_s, snaps, tail
 
         def eval_losses(model, passes: Optional[int] = None, cfg=cfg, S=S) -> list[float]:
             out_losses = []
@@ -971,10 +984,13 @@ def run_tournament(
                     out_losses.append(float(out.lm_loss))
             return out_losses
 
-        def measure_model(model, sft: bool = True, suite=suite) -> _Measurement:
+        def measure_model(model, sft: bool = True, suite=suite, loop: bool = False, cfg=cfg) -> _Measurement:
+            """Eval loss (and BPB) of ``model`` after the post-SFT hook; ``loop``: also the loss at each pass count."""
             m = post_sft(copy.deepcopy(model)).eval() if (sft and post_sft is not None) else model
+            by_passes = {p: float(np.mean(eval_losses(m, p))) for p in cfg.loop_pass_counts()} if loop else {}
             return _Measurement(eval_losses(m),
-                                score_suite(m, suite, segmented=segmented_memory) if suite is not None else None)
+                                score_suite(m, suite, segmented=segmented_memory) if suite is not None else None,
+                                by_passes)
 
         def evaluate_seed(model, snaps: list[dict]):
             """(readout measurement, per-checkpoint metrics, pre-SFT readout metrics)."""
@@ -983,7 +999,7 @@ def run_tournament(
             if readout == "merge":
                 scratch.load_state_dict(merge_state_dicts(snaps, merge_weights(len(snaps), merge_method)))
                 readout_model = copy.deepcopy(scratch)
-            meas = measure_model(readout_model)
+            meas = measure_model(readout_model, loop=cfg.loop.enabled)  # the pass-count losses read the same model
             ckpt = []
             for k, sd in enumerate(snaps):
                 if readout == "final" and k == len(snaps) - 1:
@@ -1001,19 +1017,18 @@ def run_tournament(
         model = trainer = hist = None
         train_s = 0.0
         for k in range(seeds):
-            m_k, tr_k, h_k, t_k, snaps = train_one(seed + k)
+            m_k, tr_k, h_k, t_k, snaps, tail = train_one(seed + k)
             meas, ckpt, pre = evaluate_seed(m_k, snaps)
             per_seed.append(meas)
             ckpt_per_seed.append(ckpt)
             pre_per_seed.append(pre)
-            alarm_set |= {a for h in h_k for a in h["alarms"]}
+            alarm_set |= {a for h in h_k for a in h["alarms"]} | set(tail)
             if k == 0:
                 model, trainer, hist, train_s = m_k, tr_k, h_k, t_k
         losses = [x for meas in per_seed for x in meas.losses]
         seed_losses = [float(np.mean(meas.losses)) for meas in per_seed]
-        loop_eval = {}
-        if cfg.loop.enabled:
-            loop_eval = {p: float(np.mean(eval_losses(model, p))) for p in cfg.loop_pass_counts()}
+        # per pass count, on the readout the table scores (merge / post-SFT), averaged over seeds like the table
+        loop_eval = {p: float(np.mean([meas.loop_eval[p] for meas in per_seed])) for p in per_seed[0].loop_eval}
         mean, lo, hi = bootstrap_ci(losses, seed=seed)
         if seeds > 1:
             mean = float(np.mean(seed_losses))  # each seed weighs the same

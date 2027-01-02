@@ -91,12 +91,17 @@ def cmd_capacity(a: argparse.Namespace) -> int:
 
 
 def cmd_train(a: argparse.Namespace) -> int:
+    """Train ``--steps`` steps in total: a ``--resume`` run continues from the checkpoint's step to ``--steps`` on the
+    same learning-rate schedule, so the same command line with ``--resume`` reproduces the uninterrupted run. With
+    ``--out`` the final step is always checkpointed (and every ``--checkpoint-every`` steps before it)."""
     import torch
 
     from .model.m63 import M63Omni
     from .train.checkpoint import CheckpointManager
     from .train.trainer import Trainer, synthetic_batch
 
+    if a.checkpoint_every and not a.out:
+        raise SystemExit("m63 train: --checkpoint-every needs --out")
     cfg = _cfg(a.config or str(Path(__file__).resolve().parent.parent / "configs" / "tiny.yaml"))
     cfg = cfg.replace(multimodal={"enabled": False})
     torch.manual_seed(cfg.training.seed)
@@ -108,11 +113,18 @@ def cmd_train(a: argparse.Namespace) -> int:
                       checkpoint_every=a.checkpoint_every)
     if a.resume:
         trainer.resume(a.resume)
-    for _ in range(a.steps):
+        if trainer.state.step > a.steps:
+            raise SystemExit(f"m63 train: the checkpoint is at step {trainer.state.step}, past --steps {a.steps} "
+                             "(--steps is the total, not the steps to add)")
+    remaining = a.steps - trainer.state.step
+    for _ in range(remaining):
         m = trainer.train_step()
         if m["step"] % a.log_every == 0 or m["step"] == 1:
             print(f"step {m['step']:5d} lm {m['lm']:.4f} total {m['total']:.4f} lr {m['lr']:.2e} "
                   f"gnorm {m['grad_norm']:.3f} load max/mean {m['max_over_mean']:.2f}")
+    saved = bool(a.checkpoint_every) and trainer.state.step % a.checkpoint_every == 0  # train_step wrote it
+    if trainer.ckpt is not None and remaining > 0 and not saved:
+        trainer.save()
     return 0
 
 
@@ -225,6 +237,21 @@ def cmd_verbosity_gate(a: argparse.Namespace) -> int:
     return {"pass": 0, "fail": 1, "inconclusive": 2}[rep.verdict]
 
 
+def _int_at_least(lo: int):
+    """argparse type: an integer >= ``lo``."""
+    def parse(text: str) -> int:
+        try:
+            v = int(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"expected an integer, got {text!r}") from None
+        if v < lo:
+            raise argparse.ArgumentTypeError(f"must be >= {lo}, got {v}")
+        return v
+
+    parse.__name__ = f"int>={lo}"
+    return parse
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="m63", description="M63-Omni reference implementation tools")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -244,12 +271,13 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(fn=cmd_capacity)
     s = sub.add_parser("train", help="reference training loop on synthetic data (CPU-sized configs)")
     s.add_argument("--config")
-    s.add_argument("--steps", type=int, default=100)
-    s.add_argument("--batch", type=int, default=4)
-    s.add_argument("--log-every", type=int, default=10)
-    s.add_argument("--out")
-    s.add_argument("--checkpoint-every", type=int, default=0)
-    s.add_argument("--resume")
+    s.add_argument("--steps", type=_int_at_least(1), default=100,
+                   help="total steps of the run (a --resume run trains the remaining ones)")
+    s.add_argument("--batch", type=_int_at_least(1), default=4)
+    s.add_argument("--log-every", type=_int_at_least(1), default=10)
+    s.add_argument("--out", help="checkpoint directory; the final step is always saved there")
+    s.add_argument("--checkpoint-every", type=_int_at_least(0), default=0, help="also save every N steps (needs --out)")
+    s.add_argument("--resume", help="checkpoint to continue from (same config and --batch)")
     s.set_defaults(fn=cmd_train)
     s = sub.add_parser("security", help="runtime security suite")
     s.add_argument("--config")

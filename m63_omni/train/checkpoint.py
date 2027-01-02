@@ -7,7 +7,9 @@ uninterrupted run within a defined tolerance — exactly, in this CPU reference.
 
 Two retention tiers: *rolling* checkpoints for immediate recovery (keep the
 last N) and *milestone* checkpoints frozen at a position interval for
-architecture comparisons (never rotated).
+architecture comparisons (never rotated). A save supersedes rolling
+checkpoints of later steps, so after a replay from an older checkpoint the
+rolling tier and :meth:`CheckpointManager.latest` follow the replayed run.
 """
 
 from __future__ import annotations
@@ -87,25 +89,52 @@ class CheckpointManager:
     milestone_every_positions: int = 0
 
     def __post_init__(self) -> None:
+        if self.keep_rolling < 1:
+            raise ValueError("keep_rolling must be >= 1")
         self.directory = Path(self.directory)
         (self.directory / "rolling").mkdir(parents=True, exist_ok=True)
         (self.directory / "milestones").mkdir(parents=True, exist_ok=True)
-        self._last_milestone = 0
 
     def save(self, *, positions: int, step: int, **kw) -> list[Path]:
-        written = [save_checkpoint(self.directory / "rolling" / f"step_{step:09d}.pt", positions=positions, step=step, **kw)]
-        rolling = sorted((self.directory / "rolling").glob("step_*.pt"))
-        for old in rolling[: -self.keep_rolling]:
+        """Write the rolling checkpoint of ``step`` and, at the first save in a new milestone interval, a milestone.
+
+        Both rules read the directory, not in-memory state, so a manager created for a resumed run behaves as the
+        uninterrupted run's did. A save at ``step`` supersedes rolling checkpoints of later steps: they belong to a
+        trajectory abandoned by a replay from an older checkpoint (the loss-spike protocol), and would otherwise push
+        the replay's own checkpoints out of the retention window and stay :meth:`latest`. A milestone is written when
+        no milestone before ``positions`` lies in its interval ``positions // milestone_every_positions``; a replay
+        rewrites an abandoned milestone at the same position and never deletes one.
+        """
+        written = [save_checkpoint(self.directory / "rolling" / f"step_{step:09d}.pt", positions=positions, step=step,
+                                   **kw)]
+        rolling = _numbered(self.directory / "rolling", "step")
+        for n, old in rolling:
+            if n > step:
+                old.unlink()
+        kept = [path for n, path in rolling if n <= step]
+        for old in kept[: -self.keep_rolling]:
             old.unlink()
-        if self.milestone_every_positions and positions // self.milestone_every_positions > self._last_milestone:
-            self._last_milestone = positions // self.milestone_every_positions
-            written.append(save_checkpoint(self.directory / "milestones" / f"pos_{positions:015d}.pt",
-                                           positions=positions, step=step, **kw))
+        every = self.milestone_every_positions
+        if every:
+            done = max((n // every for n, _ in _numbered(self.directory / "milestones", "pos") if n < positions), default=0)
+            if positions // every > done:
+                written.append(save_checkpoint(self.directory / "milestones" / f"pos_{positions:015d}.pt",
+                                               positions=positions, step=step, **kw))
         return written
 
     def latest(self) -> Optional[Path]:
-        rolling = sorted((self.directory / "rolling").glob("step_*.pt"))
-        return rolling[-1] if rolling else None
+        rolling = _numbered(self.directory / "rolling", "step")
+        return rolling[-1][1] if rolling else None
 
     def milestones(self) -> list[Path]:
-        return sorted((self.directory / "milestones").glob("pos_*.pt"))
+        return [path for _, path in _numbered(self.directory / "milestones", "pos")]
+
+
+def _numbered(directory: Path, prefix: str) -> list[tuple[int, Path]]:
+    """``(number, path)`` of the ``<prefix>_<number>.pt`` checkpoints in ``directory``, in numeric order."""
+    out = []
+    for path in directory.glob(f"{prefix}_*.pt"):
+        digits = path.stem[len(prefix) + 1:]
+        if digits.isdigit():
+            out.append((int(digits), path))
+    return sorted(out)
