@@ -4,9 +4,11 @@ The runtime "returns a signed or hashed receipt" and must "redact secrets"
 before a receipt is appended to the event log or shown to the model (§10).
 
 * :class:`Redactor` removes secrets by key name (``api_key``, ``password``...),
-  by well-known credential shapes (``sk-...``, ``AKIA...``, bearer tokens,
-  PEM private keys) and by exact registered secret values. Redaction happens
-  *before* hashing, so a signed receipt can be shared without leaking.
+  by well-known credential shapes (``sk-...`` at the start of a token, ``AKIA...``,
+  bearer tokens, PEM private keys) and by exact registered secret values. Redaction
+  happens *before* hashing, so a signed receipt can be shared without leaking.
+* :func:`storable_text` / :func:`storable` escape what UTF-8 cannot encode (lone
+  surrogates), so tool-originated text can always be hashed, signed and logged.
 * :class:`ReceiptSigner` computes ``receipt_hash = content_hash(body)`` and an
   HMAC-SHA256 signature over it with a control-plane key. Previous keys can be
   kept for verification during key rotation. Verification uses constant-time
@@ -22,7 +24,7 @@ from typing import Any, Iterable, Mapping, Optional
 
 from ..common import content_hash
 
-__all__ = ["REDACTED", "Redactor", "ReceiptSigner"]
+__all__ = ["REDACTED", "Redactor", "ReceiptSigner", "storable_text", "storable"]
 
 REDACTED = "[REDACTED]"
 
@@ -31,12 +33,28 @@ _SECRET_KEY_RE = re.compile(
     r"refresh[_-]?token|session[_-]?token|private[_-]?key|credential|authorization|cookie|signing[_-]?key)"
 )
 _SECRET_VALUE_RES = (
-    re.compile(r"sk-[A-Za-z0-9_\-]{16,}"),
+    re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_\-]{16,}"),  # not inside a word: "task-force-...", "desk-..."
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"),
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/\-]{16,}=*"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
 )
+
+
+def storable_text(text: str) -> str:
+    """``text`` with anything UTF-8 cannot encode (lone surrogates, e.g. from ``os.fsdecode``) backslash-escaped."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def storable(obj: Any) -> Any:
+    """Copy of a JSON-like value with every string (keys included) passed through :func:`storable_text`."""
+    if isinstance(obj, str):
+        return storable_text(obj)
+    if isinstance(obj, Mapping):
+        return {storable_text(k) if isinstance(k, str) else k: storable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [storable(v) for v in obj]
+    return obj
 
 
 class Redactor:

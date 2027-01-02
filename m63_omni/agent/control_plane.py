@@ -21,10 +21,11 @@ powers" (§2). :class:`ControlPlane` is that component. For every proposed
    the same key with different arguments is rejected;
 4. **executes in a sandbox** — a daemon worker thread with a timeout taken
    from the call's timeout class, a deep copy of the arguments, and a
-   read-only :class:`~m63_omni.agent.tools.ToolContext`; exceptions and
-   timeouts become *failed receipts* with an error class and never propagate
-   (a production deployment would use process/container isolation; the
-   contract is the same);
+   read-only :class:`~m63_omni.agent.tools.ToolContext`; exceptions,
+   timeouts and malformed results become *failed receipts* with an error class
+   and never propagate, and tool text that UTF-8 cannot encode is escaped so it
+   can be signed (a production deployment would use process/container
+   isolation; the contract is the same);
 5. **issues receipts** — secrets redacted, hashed, HMAC-signed, labelled with
    the tool's output trust (``untrusted`` unless the spec says otherwise) and
    appended to the event log;
@@ -53,8 +54,9 @@ Security rules (``docs/RESEARCH_2026-12.md`` §9), all deterministic:
   ``irreversible`` and ``privileged`` calls always need one. ``reversible_local``
   edits are never gated, so editing stays possible when the context is tainted.
 * **Trust only goes down (R3).** A receipt is as trusted as the least trusted of
-  its tool's output label and its input artifacts; rejection messages never echo
-  argument strings; precheck messages never echo untrusted artifact content.
+  its tool's output label and its input artifacts, and an executed receipt is never
+  ``SYSTEM`` (that label marks rejections); rejection messages never echo argument
+  strings or expected-hash keys; precheck messages never echo untrusted artifact content.
 * **Explicit delegation (R4).** Media and documents are ingested untrusted by
   default; :meth:`delegate` elevates one exact artifact version.
 * **Signed control notes.** Destination, delegation, confirmation and manifest
@@ -92,7 +94,7 @@ from .schemas import (
     ToolRefError,
     VerificationResult,
 )
-from .security import Redactor, ReceiptSigner
+from .security import Redactor, ReceiptSigner, storable, storable_text
 from .tools import (ArtifactOutput, ToolContext, ToolRegistry, ToolResult, ToolSpec, UnknownToolError, UnknownToolVersionError,
                     extract_fields, lint_tool_description, verify_tool_signature)
 from .verifiers import VerificationContext, VerifierRegistry, default_verifier_registry
@@ -108,6 +110,7 @@ __all__ = [
     "AuditReport",
     "BranchError",
     "ControlPlane",
+    "child_branch_name",
 ]
 
 #: Timeout class → seconds. Calls may request a class no longer than their tool's.
@@ -119,7 +122,23 @@ DEFAULT_TIMEOUT_CLASSES: dict[str, float] = {
 }
 
 
-_BRANCH_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:\-]{0,127}")
+MAX_BRANCH_NAME = 128
+_BRANCH_NAME_RE = re.compile(rf"[A-Za-z0-9][A-Za-z0-9_.:\-]{{0,{MAX_BRANCH_NAME - 1}}}")
+
+
+def child_branch_name(parent: str, suffix: str) -> str:
+    """Name for a branch derived from ``parent`` (``"main"`` + ``".undo-1a2b"``), within the name limit.
+
+    Nested undo/repair branches would otherwise grow by a suffix per level until names are refused; past
+    the limit the name is the parent's root, a hash of the full parent name, then the suffix.
+    """
+    name = f"{parent}{suffix}"
+    if _BRANCH_NAME_RE.fullmatch(name):
+        return name
+    root = parent.split(".", 1)[0][:32]
+    if not _BRANCH_NAME_RE.fullmatch(root):
+        root = "br"
+    return f"{root}.{short_id(parent, n=12)}{suffix}"[:MAX_BRANCH_NAME]
 
 
 class BranchError(RuntimeError):
@@ -309,6 +328,26 @@ class AuditReport:
         return self.chain_ok and not self.bad_receipts and not self.foreign_receipts
 
 
+def _storable_result(r: VerificationResult) -> VerificationResult:
+    """A verifier's result as the log can store it: strings escaped; evidence that is not JSON fails the check."""
+    try:
+        return VerificationResult(**storable(r.to_dict()))
+    except Exception as exc:  # noqa: BLE001 - a verifier's odd evidence is a failed check, never a crash
+        return VerificationResult(storable_text(str(r.probe)), False,
+                                  {"error": f"verifier evidence is not storable JSON ({type(exc).__name__})"},
+                                  deterministic=bool(r.deterministic), target_artifact=storable_text(str(r.target_artifact)),
+                                  receipt_hash=str(r.receipt_hash))
+
+
+def _exception_text(exc: BaseException) -> str:
+    """``"Type: message"`` for a tool's or precheck's exception, always storable (never raises)."""
+    try:
+        text = f"{type(exc).__name__}: {exc}"
+    except Exception:  # noqa: BLE001 - an exception whose __str__ fails
+        text = f"{type(exc).__name__}: <unprintable>"
+    return storable_text(text)
+
+
 class _Rejection(Exception):
     def __init__(self, error_class: ErrorClass, message: str) -> None:
         super().__init__(message)
@@ -361,6 +400,8 @@ class _ProvState:
 
 #: Notes that grant something; they count only with a valid control-plane signature.
 _CONTROL_NOTES = frozenset({"destination", "delegation", "confirmation", "manifest_pin"})
+#: Fields of control notes that name what the note is about; stored as given, never rewritten by the redactor.
+_NOTE_IDENTIFIERS = ("artifact_id", "artifact_hash", "destination", "tool", "args_hash", "principal_id")
 _TOOL_ORIGIN_ERRORS = frozenset({ErrorClass.TOOL_EXCEPTION.value, ErrorClass.INVALID_OUTPUT.value})
 _DESTINATION_RE = re.compile(r"[^\s\x00-\x1f\x7f]{1,512}\Z")
 _IDENT_RE = re.compile(r"[a-z][a-z0-9_:.-]{0,63}")
@@ -567,7 +608,13 @@ class ControlPlane:
         return ok
 
     def _append_control_note(self, session: Session, payload: Mapping[str, Any], *, trust: Trust) -> Event:
-        signed = self._signed(session, self.redactor.redact(dict(payload)))
+        """Sign and append a control note. Free text is redacted; the identifiers a note grants something for
+        are stored as given (a redacted artifact ID or destination would grant it to a different name). They
+        are already in the clear in ingest events and receipts; destinations that would be redacted are refused
+        by :meth:`register_destination`."""
+        payload = dict(payload)
+        kept = {k: payload.pop(k) for k in _NOTE_IDENTIFIERS if k in payload}
+        signed = self._signed(session, {**self.redactor.redact(payload), **kept})
         return session.event_log.append("note", signed, branch_id=session.branch_id, trust=trust)
 
     def record(self, session: Session, kind: str, payload: Mapping[str, Any], *, trust: Trust | str = Trust.SYSTEM) -> Event:
@@ -679,11 +726,17 @@ class ControlPlane:
         """Register a destination (export target, share link, endpoint) that egress tools may send to.
 
         Only the user can register one; registrations survive replay and apply on every branch of the
-        session. The planner's decoder is constrained to these values (:meth:`tool_manifest`).
+        session. The planner's decoder is constrained to these values (:meth:`tool_manifest`). A destination
+        that is not valid Unicode, or that carries something the redactor would remove (a credential), is
+        refused: it is stored exactly as given or not at all.
         """
         principal = self._require_user_principal(session, principal, "register destinations")
         if not isinstance(destination, str) or not _DESTINATION_RE.match(destination):
             raise ValueError("a destination must be 1-512 characters with no whitespace or control characters")
+        if storable_text(destination) != destination:
+            raise ValueError("a destination must be valid Unicode text (it holds a lone surrogate)")
+        if self.redactor.redact_text(destination) != destination:
+            raise ValueError("the destination appears to contain a credential; register it without one")
         self._append_control_note(
             session, {"type": "destination", "destination": destination, "principal_id": principal.principal_id},
             trust=Trust.USER,
@@ -751,11 +804,15 @@ class ControlPlane:
         log = session.event_log
         p, trust = ev.payload, Trust(ev.trust)
         if log.is_deleted(ev.event_id):  # content gone; kind and trust survive: fail closed on both
-            if ev.kind in ("ingest", "receipt") and not trust.at_least(Trust.USER):
+            if ev.kind == "ingest" and not trust.at_least(Trust.USER):
                 st.base_taint = True
             if ev.kind == "verification":  # it may have committed an untrusted version
                 st.base_taint = True
-            if ev.kind == "receipt" and trust is not Trust.SYSTEM:  # rejected receipts are SYSTEM
+            # rejected receipts are SYSTEM and executed ones never are (ToolSpec refuses SYSTEM output trust and
+            # _derived_trust floors it): an executed receipt may have carried untrusted output fields whatever
+            # its label, and may have been egress
+            if ev.kind == "receipt" and trust is not Trust.SYSTEM:
+                st.base_taint = True
                 st.egress += 1
             return
         if ev.kind == "ingest":
@@ -979,9 +1036,10 @@ class ControlPlane:
             raise _Rejection(ErrorClass.UNKNOWN_VERIFIER, f"unknown verifier(s) {unknown}")
         artifact_fields = {arguments[f] for f in (*spec.reads, *spec.writes) if isinstance(arguments.get(f), str)}
         for label, mapping in (("expected_input_hashes", call.expected_input_hashes), ("expected_output_hashes", call.expected_output_hashes)):
-            for aid in (mapping or {}):
-                if aid not in artifact_fields:
-                    raise _Rejection(ErrorClass.SCHEMA_INVALID, f"{label} names artifact {aid!r} that this call does not touch")
+            for i, aid in enumerate(mapping or {}):
+                if aid not in artifact_fields:  # the key is model text: name the entry, never quote it
+                    raise _Rejection(ErrorClass.SCHEMA_INVALID,
+                                     f"{label} entry {i + 1} names an artifact that this call does not touch")
         write_ids = frozenset(arguments[f] for f in spec.writes if isinstance(arguments.get(f), str))
         return _Prepared(spec, arguments, call.args_hash, write_ids=write_ids)
 
@@ -1022,10 +1080,12 @@ class ControlPlane:
             ctx = self._context(session, prepared, branch_id)
             try:
                 errs = list(spec.precheck(copy.deepcopy(args), ctx))
-            except Exception as exc:  # a crashing precheck must not allow execution
-                errs = [f"precheck raised {type(exc).__name__}: {exc}"]
-            if errs:
                 message = "; ".join(str(e) for e in errs[:20])
+            except Exception as exc:  # a crashing precheck must not allow execution
+                errs = ["precheck raised"]
+                message = f"precheck raised {_exception_text(exc)}"
+            if errs:
+                message = storable_text(message)  # precheck text can quote filenames etc. (lone surrogates)
                 if any(prepared.input_trust.get(aid) == Trust.UNTRUSTED.value for aid in readable):
                     # never echo untrusted artifact content back as control-plane text, not even in pieces
                     message = (f"precondition failed ({len(errs)} problem(s)); details withheld because an input "
@@ -1235,15 +1295,18 @@ class ControlPlane:
             status, error_class = ReceiptStatus.FAILED, ErrorClass.TIMEOUT
             error_message = f"{spec.ref} exceeded timeout class {call.timeout_class!r} ({timeout_s:g}s)"
         elif "error" in box:
-            exc = box["error"]
             status, error_class = ReceiptStatus.FAILED, ErrorClass.TOOL_EXCEPTION
-            error_message = f"{type(exc).__name__}: {exc}"
+            error_message = _exception_text(box["error"])
         else:
             try:
                 data, outputs, tool_metrics = self._normalise_result(box.get("result"), spec, prepared)
                 metrics.update(tool_metrics)
             except _Rejection as rej:
                 status, error_class, error_message = ReceiptStatus.FAILED, rej.error_class, rej.message
+            except Exception as exc:  # noqa: BLE001 - whatever a tool returns, the fault becomes a receipt
+                status, error_class = ReceiptStatus.FAILED, ErrorClass.INVALID_OUTPUT
+                error_message = f"tool result could not be processed ({type(exc).__name__})"
+                data, outputs = {}, {}
 
         artifact_refs: list[dict[str, Any]] = []
         output_hashes: dict[str, str] = {}
@@ -1267,8 +1330,14 @@ class ControlPlane:
 
     @staticmethod
     def _derived_trust(prepared: _Prepared) -> Trust:
-        """Trust only goes down (§9 rule 3): the least trusted of the tool's output label and its inputs."""
+        """Trust only goes down (§9 rule 3): the least trusted of the tool's output label and its inputs.
+
+        Never ``SYSTEM`` (that label marks rejections, which neither taint nor count as egress): a spec
+        that carries it anyway (ToolSpec refuses it) is floored to ``DEVELOPER``.
+        """
         trust = prepared.spec.output_trust
+        if trust is Trust.SYSTEM:
+            trust = Trust.DEVELOPER
         for label in prepared.input_trust.values():
             t = Trust(label)
             if t.rank > trust.rank:
@@ -1284,6 +1353,10 @@ class ControlPlane:
             result = ToolResult(data=dict(result))
         if not isinstance(result, ToolResult):
             raise _Rejection(ErrorClass.INVALID_OUTPUT, f"tool returned {type(result).__name__}, expected ToolResult")
+        for part in ("data", "outputs", "metrics"):
+            if not isinstance(getattr(result, part), Mapping):
+                raise _Rejection(ErrorClass.INVALID_OUTPUT,
+                                 f"ToolResult.{part} is {type(getattr(result, part)).__name__}, expected a mapping")
         data = dict(result.data)
         errs = json_value_errors(data, "$.data")
         if errs:
@@ -1301,6 +1374,8 @@ class ControlPlane:
                 raise _Rejection(ErrorClass.INVALID_OUTPUT, f"output {aid!r} is not an ArtifactOutput")
             if not spec.side_effect or aid not in prepared.write_ids:
                 raise _Rejection(ErrorClass.INVALID_OUTPUT, f"{spec.ref} attempted to write artifact {aid!r} it was not granted")
+            if not isinstance(out.kind, str) or json_value_errors(out.kind):
+                raise _Rejection(ErrorClass.INVALID_OUTPUT, f"output {aid!r} has a kind that is not valid text")
             errs = json_value_errors(out.content, f"$.outputs.{aid}")
             if errs:
                 raise _Rejection(ErrorClass.INVALID_OUTPUT, "; ".join(errs[:5]))
@@ -1308,7 +1383,7 @@ class ControlPlane:
         metrics: dict[str, float] = {}
         for k, v in dict(result.metrics).items():
             if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
-                metrics[f"tool.{k}"] = float(v)
+                metrics[storable_text(f"tool.{k}")] = float(v)
         return data, outputs, metrics
 
     def _verify_and_commit(
@@ -1347,24 +1422,25 @@ class ControlPlane:
                     target_artifact=target, receipt_hash=receipt.receipt_hash,
                 )
             )
+        results = [_storable_result(r) for r in results]
         passed = all(r.passed for r in results)
         committed = tuple(
             ArtifactRef(r["artifact_id"], r["kind"], r["hash"], receipt.trust) for r in receipt.artifact_refs
         ) if passed else ()
+        # only the verifiers' evidence is redacted: the key and committed IDs must match the signed receipt
+        # (which stores them in the clear), or replays and heads would name something else
         vev = session.event_log.append(
             "verification",
-            self.redactor.redact(
-                {
-                    "type": "tool_verification",
-                    "receipt_hash": receipt.receipt_hash,
-                    "receipt_event": receipt_event_id,
-                    "tool": receipt.tool,
-                    "idempotency_key": receipt.idempotency_key,
-                    "results": [r.to_dict() for r in results],
-                    "passed": passed,
-                    "committed": [{**c.to_dict(), "receipt_hash": receipt.receipt_hash} for c in committed],
-                }
-            ),
+            {
+                "type": "tool_verification",
+                "receipt_hash": receipt.receipt_hash,
+                "receipt_event": receipt_event_id,
+                "tool": receipt.tool,
+                "idempotency_key": receipt.idempotency_key,
+                "results": self.redactor.redact([r.to_dict() for r in results]),
+                "passed": passed,
+                "committed": [{**c.to_dict(), "receipt_hash": receipt.receipt_hash} for c in committed],
+            },
             branch_id=branch_id,
             trust=Trust.SYSTEM,
         )
@@ -1393,8 +1469,8 @@ class ControlPlane:
         security: Optional[Mapping[str, Any]] = None,
     ) -> ToolReceipt:
         n = next(self._counter)
-        if error_message is not None:
-            error_message = self.redactor.redact_text(error_message)[: self.limits.max_error_chars]
+        if error_message is not None:  # tool, precheck and verifier text may hold lone surrogates
+            error_message = self.redactor.redact_text(storable_text(str(error_message)))[: self.limits.max_error_chars]
         unsigned = ToolReceipt(
             receipt_id="rc_" + short_id(session.tenant_id, session.session_id, call.idempotency_key, args_hash, n),
             tenant_id=session.tenant_id,
@@ -1464,6 +1540,8 @@ class ControlPlane:
                 echoes.append(("<call.tool>", call.tool.rsplit("@", 1)[0]))  # registry errors quote the bare name
             if call.timeout_class not in self.timeout_classes:
                 echoes.append(("<call.timeout_class>", call.timeout_class))
+            for label in ("expected_input_hashes", "expected_output_hashes"):  # keys are model-chosen IDs
+                echoes += [(f"<call.{label}#{i}>", k) for i, k in enumerate(getattr(call, label) or {})]
             echoes += [(f"<call.verify[{i}]>", v) for i, v in enumerate(call.verify) if v in set(self.verifiers.unknown(call.verify))]
             message = scrub_echoes(message, call.arguments, schema)
             for i, text in sorted(enumerate(third_party), key=lambda e: -len(e[1])):
@@ -1504,7 +1582,11 @@ class ControlPlane:
         return self._signer.verify(d)
 
     def _find_prior(self, session: Session, idempotency_key: str, branch_id: str) -> Optional[CallOutcome]:
-        """Most recent executed receipt for this key in the branch lineage (with its verification)."""
+        """Most recent executed receipt for this key in the branch lineage, with its verification record.
+
+        An executed receipt whose record is missing (deleted, or never written) comes back with a failed
+        ``verification_record`` check, never as a vacuous verified success.
+        """
         found: Optional[tuple[ToolReceipt, str]] = None
         verif: dict[str, Event] = {}
         for ev in session.event_log.replay(branch_id):
@@ -1514,8 +1596,8 @@ class ControlPlane:
                 if not self._signer.verify(ev.payload):
                     raise _Rejection(ErrorClass.IDEMPOTENCY_CONFLICT, "stored receipt for this key failed signature verification")
                 found = (ToolReceipt.from_dict(ev.payload), ev.event_id)
-            elif ev.kind == "verification" and ev.payload.get("idempotency_key") == idempotency_key:
-                verif[ev.payload.get("receipt_hash", "")] = ev
+            elif ev.kind == "verification":  # matched by receipt hash, whatever its key says (replay skips deleted)
+                verif[str(ev.payload.get("receipt_hash", ""))] = ev
         if found is None:
             return None
         receipt, rev_id = found
@@ -1528,6 +1610,12 @@ class ControlPlane:
                 ArtifactRef(c["artifact_id"], c["kind"], c["hash"], c["trust"], vev.event_id)
                 for c in vev.payload.get("committed", [])
             )
+        elif receipt.ok:  # executed, but its verification record is gone: nothing vouches for it (fail closed)
+            results = (VerificationResult(
+                "verification_record", False,
+                {"reason": "no verification record for this receipt on this branch (deleted or never written)"},
+                target_artifact=f"receipt:{receipt.receipt_hash}", receipt_hash=receipt.receipt_hash,
+            ),)
         return CallOutcome(receipt, results, committed, False, rev_id, vev.event_id if vev else None)
 
     # ================================================================ branches
@@ -1597,7 +1685,7 @@ class ControlPlane:
         parent = parents[-1]
         expected = {aid: ref.hash for aid, ref in self.artifacts_at(session, parent.event_id).items()}
         if name is None:
-            name = f"{session.branch_id}.undo-{short_id(parent.event_id, len(session.event_log), n=8)}"
+            name = child_branch_name(session.branch_id, f".undo-{short_id(parent.event_id, len(session.event_log), n=8)}")
         return self.create_branch(
             session,
             BranchRequest(parent.event_id, reason, name=name, expected_state=expected, memory_snapshot_id=memory_snapshot_id),

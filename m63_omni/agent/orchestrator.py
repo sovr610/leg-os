@@ -20,7 +20,8 @@ Guarantees:
   carries over into later runs' context (§6 request-scoped quarantine);
 * **repair/branch** — a failed step is fed back for a bounded repair; if the
   failed plan had already committed some calls, the repair starts on a new
-  named branch from the pre-plan state instead of reversing anything;
+  named branch from the pre-plan state instead of reversing anything (and if no
+  branch can be created, the run stops instead of repairing on that state);
 * **escalation** — on failure (or a hard rule) the calibrated router decides
   between repair and handoff; the model's own flag is only a feature. Once the
   planner has seen untrusted content, nothing the model produced (hedging text,
@@ -37,8 +38,11 @@ Guarantees:
   run ends, however it ends (an exception included);
 * **honest finalisation** — :class:`~m63_omni.agent.schemas.FinalResponse`
   status, completed artifacts and receipts are derived from receipts and
-  verification results; the model's message is used only when everything it
-  could be claiming is backed by a successful, verified receipt;
+  verification results. A failed call counts as resolved only when a later
+  step redid it (the same tool succeeded; for a needs-user block, the very same
+  call), so an unrelated success never forgives it. The model's message is used
+  only when everything it could be claiming is backed by a successful, verified
+  receipt and no needs-user block is still waiting;
 * **recorded** — every path (success, failure, recovered, escalated) is in
   the event log, and :meth:`Orchestrator.export_trajectories` returns redacted
   trajectories for later training after review (§8, §10).
@@ -54,7 +58,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..common import Trust, canonical_json, content_hash, short_id
-from .control_plane import BranchError, CallOutcome, ControlPlane, PreflightReport, RunBudget, Session
+from .control_plane import BranchError, CallOutcome, ControlPlane, PreflightReport, RunBudget, Session, child_branch_name
 from .provenance import ProvenanceReport
 from .escalation import (
     EscalationContext,
@@ -76,6 +80,7 @@ from .schemas import (
     ReceiptStatus,
     parse_envelope,
 )
+from .security import storable_text
 from .timeline import TIMELINE_KIND, summarize_timeline
 from .tools import UnknownToolError, extract_fields, strip_fields
 
@@ -348,8 +353,9 @@ class Orchestrator:
         """Apply the user turn's grants. One that cannot be applied (invalid destination, a delegation
         whose artifact changed since the user reviewed it, a stale report) is recorded and skipped:
         the run goes on without it, failing closed."""
-        def refused(kind: str, what: str, exc: Exception) -> None:
-            self.cp.record(session, "note", {"type": kind, "what": what[:200], "reason": f"{type(exc).__name__}: {str(exc)[:200]}"})
+        def refused(kind: str, what: str, exc: Exception) -> None:  # the user's text may not even be storable
+            self.cp.record(session, "note", {"type": kind, "what": storable_text(what[:200]),
+                                             "reason": storable_text(f"{type(exc).__name__}: {str(exc)[:200]}")})
 
         for destination in req.destinations:
             try:
@@ -367,8 +373,8 @@ class Orchestrator:
             try:
                 granted.append(self.cp.confirm(session, tool_ref, args, provenance=shown))
             except Exception as exc:  # noqa: BLE001 - stale, understated or malformed: fail closed, keep a record
-                self.cp.record(session, "note", {"type": "stale_confirmation", "tool": str(tool_ref)[:200],
-                                                 "reason": f"{type(exc).__name__}: {str(exc)[:200]}"})
+                self.cp.record(session, "note", {"type": "stale_confirmation", "tool": storable_text(str(tool_ref)[:200]),
+                                                 "reason": storable_text(f"{type(exc).__name__}: {str(exc)[:200]}")})
 
     def _run(self, session: Session, req: UserRequest, run_id: str, budget: RunBudget, start_branch: str,
              intake: Any, granted: list[str]) -> RunResult:
@@ -414,7 +420,10 @@ class Orchestrator:
                 if budget.repairs_left <= 0:
                     break
                 budget.repairs_used += 1
-                branch = self._maybe_branch_for_repair(session, run_id, record, budget)
+                try:
+                    branch = self._maybe_branch_for_repair(session, run_id, record, budget)
+                except BranchError:  # never repair on top of the failed plan's partial commit
+                    break
                 if branch:
                     steps[-1] = _with(record, branch_created=branch)
                 decision = None
@@ -653,6 +662,8 @@ class Orchestrator:
 
         Not when the only failures are "needs user" blocks: the committed calls stand, and the report the
         user is asked to confirm names their result (a branch from the pre-plan state would make it stale).
+        If the named branch cannot be created an automatically named one is tried; if that fails too,
+        :class:`BranchError` propagates and the run stops rather than repairing on the failed plan's state.
         """
         if not any(o.committed and not o.cached for o in record.outcomes):
             return None
@@ -663,19 +674,17 @@ class Orchestrator:
         if plan_ev.parent_id is None:
             return None
         expected = {aid: ref.hash for aid, ref in self.cp.artifacts_at(session, plan_ev.parent_id).items()}
+        request = BranchRequest(
+            parent_event=plan_ev.parent_id,
+            reason=f"repair {budget.repairs_used} after failed plan "
+            f"{record.envelope.plan_id if record.envelope else record.plan_event_id}",
+            name=child_branch_name(session.branch_id, f".{run_id}-repair{budget.repairs_used}"),
+            expected_state=expected,
+        )
         try:
-            return self.cp.create_branch(
-                session,
-                BranchRequest(
-                    parent_event=plan_ev.parent_id,
-                    reason=f"repair {budget.repairs_used} after failed plan "
-                    f"{record.envelope.plan_id if record.envelope else record.plan_event_id}",
-                    name=f"{session.branch_id}.{run_id}-repair{budget.repairs_used}",
-                    expected_state=expected,
-                ),
-            )
-        except BranchError:
-            return None
+            return self.cp.create_branch(session, request)
+        except BranchError:  # e.g. the name is taken: the event log names it instead
+            return self.cp.create_branch(session, dataclasses.replace(request, name=None))
 
     def undo(self, session: Session, *, steps: int = 1, name: Optional[str] = None, reason: str = "user undo") -> str:
         """Undo the last ``steps`` committed edits by switching to a new named branch."""
@@ -843,13 +852,23 @@ class Orchestrator:
         last_ok = max((i for i, s in enumerate(action_steps) if s.succeeded), default=-1)
         lineage = {e.event_id for e in session.event_log.replay(session.branch_id)}
         current = {aid: ref.hash for aid, ref in self.cp.artifacts(session).items()}
+        # A failed call is resolved only when it was redone: a later step ran the same tool successfully (a
+        # repair may fix its arguments). A "needs user" block is resolved only by the *same* call (args hash)
+        # succeeding later; otherwise it waits for the user, whatever else succeeded.
+        later_tools: list[set[str]] = [set() for _ in action_steps]
+        later_calls: list[set[str]] = [set() for _ in action_steps]
+        for i in range(len(action_steps) - 2, -1, -1):
+            ok = [o.receipt for o in action_steps[i + 1].outcomes if o.succeeded]
+            later_tools[i] = later_tools[i + 1] | {_tool_name(r.tool) for r in ok}
+            later_calls[i] = later_calls[i + 1] | {r.args_hash for r in ok}
 
         summary: list[dict[str, Any]] = []
         issues: list[str] = []
         completed: dict[str, CompletedArtifact] = {}
         backing: list[str] = []
+        waiting_for_user = False
         for i, s in enumerate(action_steps):
-            resolved = s.succeeded or i < last_ok
+            resolved = s.succeeded or i < last_ok  # for plans that were rejected as a whole (no call to redo)
             if s.parse_errors:
                 summary.append({"step": s.step, "plan_rejected": True, "errors": list(s.parse_errors)[:5], "resolved": resolved})
                 if not resolved:
@@ -860,6 +879,14 @@ class Orchestrator:
                     issues.append(f"step {s.step}: the plan was rejected ({s.preflight_errors[0]})")
             for o in s.outcomes:
                 r = o.receipt
+                needs_user = not o.succeeded and r.error_class in _NEEDS_USER
+                if o.succeeded:
+                    call_resolved = True
+                elif needs_user:
+                    call_resolved = r.args_hash in later_calls[i]
+                else:
+                    call_resolved = _tool_name(r.tool) in later_tools[i]
+                waiting_for_user = waiting_for_user or (needs_user and not call_resolved)
                 summary.append(
                     {
                         "step": s.step,
@@ -872,7 +899,7 @@ class Orchestrator:
                         "verified": o.succeeded,
                         "cached": o.cached,
                         "checks": {v.probe: v.passed for v in o.verifications},
-                        "resolved": o.succeeded or resolved,
+                        "resolved": call_resolved,
                     }
                 )
                 if o.succeeded:
@@ -884,12 +911,12 @@ class Orchestrator:
                             completed[c.artifact_id] = CompletedArtifact(
                                 c.artifact_id, c.kind, c.hash, r.receipt_hash, r.tool, r.idempotency_key
                             )
-                elif not resolved:
+                elif not call_resolved:
                     issues.append(self._describe_failure(o))
             if s.envelope is not None and not s.parse_errors and not s.preflight_errors:
-                skipped = len(s.envelope.calls) - len(s.outcomes)
-                if skipped > 0 and not resolved:
-                    issues.append(f"step {s.step}: {skipped} later call(s) were not executed after a failure")
+                skipped = [c for c in s.envelope.calls[len(s.outcomes):] if _tool_name(c.tool) not in later_tools[i]]
+                if skipped:
+                    issues.append(f"step {s.step}: {len(skipped)} later call(s) were not executed after a failure")
 
         escalated = decision is not None and decision.escalate
         if escalated:
@@ -912,7 +939,8 @@ class Orchestrator:
             for o in st.outcomes:
                 known |= {o.receipt.receipt_hash, *o.receipt.input_hashes.values(), *o.receipt.output_hashes.values()}
         unbacked = set(_CITED_HASH.findall(model_message or "")) - known
-        use_model = status == "succeeded" and bool(model_message) and not model_asked_escalation and not unbacked
+        use_model = (status == "succeeded" and bool(model_message) and not model_asked_escalation and not unbacked
+                     and not waiting_for_user)  # the model may be claiming the blocked call happened
         message = model_message if use_model else self._grounded_message(status, completed, issues)
 
         final = FinalResponse(
@@ -944,6 +972,9 @@ class Orchestrator:
     @staticmethod
     def _describe_failure(o: CallOutcome) -> str:
         r = o.receipt
+        if r.error_class in _NEEDS_USER:
+            detail = f": {r.error_message}" if r.error_message else ""
+            return f"{r.tool} [{r.idempotency_key}] is waiting for user confirmation and was not executed ({r.error_class}){detail}"
         if r.status != ReceiptStatus.OK.value:
             detail = f"{r.status} ({r.error_class})"
             if r.status == ReceiptStatus.REJECTED.value and r.error_message:
@@ -1001,3 +1032,8 @@ class Orchestrator:
 
 def _with(record: StepRecord, **changes: Any) -> StepRecord:
     return dataclasses.replace(record, **changes)
+
+
+def _tool_name(tool_ref: str) -> str:
+    """``"timeline.apply_edit@2"`` -> ``"timeline.apply_edit"`` (a repair may move to another version)."""
+    return str(tool_ref).rsplit("@", 1)[0]
