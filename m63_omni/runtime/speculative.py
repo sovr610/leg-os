@@ -174,9 +174,10 @@ class MTPCache:
     Depth ``j`` (1-based) at position ``i`` is committed once its inputs are final:
     depth ``j-1``'s output at ``i`` and token ``x_{i+j}``. With ``L`` committed
     transcript positions plus the target's next token ``x_L``, depth ``j`` commits
-    positions ``< L - j + 1``; its last ``j - 1`` positions depend on drafts and
-    are computed functionally on top of the cache, never stored, so a rejected
-    draft needs no MTP rollback.
+    positions ``< max(0, L - j + 1)``; its remaining positions (the last ``j - 1``,
+    or all ``L`` when the transcript is that short) depend on drafts and are computed
+    functionally on top of the cache, never stored, so a rejected draft needs no MTP
+    rollback.
     """
 
     states: list = field(default_factory=list)  # per depth: Optional[KVLayerState]
@@ -230,8 +231,8 @@ def _draft_cached(model: M63Omni, mc: MTPCache, hidden: torch.Tensor, ids: list[
     computed = 0
     for j in range(1, k + 1):
         mod = model.mtp.at(j)
-        prev = hidden if j == 1 else mc.hidden[j - 2]
-        c, n = L - j + 1, mc.n[j - 1]  # depth j commits positions [0, c)
+        prev = hidden if j == 1 else mc.hidden[j - 2]  # None while depth j-1 has committed nothing
+        c, n = max(0, L - j + 1), mc.n[j - 1]  # depth j commits positions [0, c)
         if c > n:
             out, mc.states[j - 1] = mod(prev[n:c].unsqueeze(0), _embed(model, ext, ext_trust, n + j, c + j, dev),
                                         _stream_at(n, c - n, dev), mc.states[j - 1])
@@ -240,12 +241,12 @@ def _draft_cached(model: M63Omni, mc: MTPCache, hidden: torch.Tensor, ids: list[
             computed += c - n
         if j == 1:
             spec, h_last = spec_prev, mc.hidden[0][-1]
-        else:  # positions c..L-1: depth j-1 committed at c, speculative after
-            spec_in = torch.cat([prev[c:], spec_prev], 0)
+        else:  # positions c..L-1: depth j-1 committed up to its own count (c or c + 1), speculative after
+            spec_in = spec_prev if prev is None else torch.cat([prev[c:], spec_prev], 0)
             out, _ = mod(spec_in.unsqueeze(0), _embed(model, ext, ext_trust, c + j, L + j, dev),
-                         _stream_at(c, j - 1, dev), mc.states[j - 1])
+                         _stream_at(c, L - c, dev), mc.states[j - 1])
             spec, h_last = out[0], out[0, -1]
-            computed += j - 1
+            computed += L - c
         t, q = _emit(model, h_last, temperature, gen)
         drafts.append(int(t))
         qs.append(q)
@@ -276,7 +277,9 @@ def generate(
 ) -> tuple[torch.Tensor, HybridCache, SpecStats]:
     """Generate for a single sequence (B=1). Returns (new token IDs [n], final cache, stats).
 
-    Neural memory is read-only throughout (states are marked frozen).
+    The returned cache holds exactly the prompt plus the returned tokens, on every path; with ``eos_id`` the
+    output ends at the first EOS, and that EOS is committed to the cache (as :meth:`Session.generate` feeds it),
+    while accepted drafts after it are not. Neural memory is read-only throughout (states are marked frozen).
     ``use_mtp_cache=False`` selects the full-recompute drafter (the reference).
     ``adaptive``: an :class:`AdaptiveDraftPolicy`, ``True`` for one built from the model, ``False`` for a fixed
     ``draft_tokens``; ``None`` follows ``mtp.adaptive_draft``. ``draft_tokens`` caps the adaptive choice.
@@ -310,10 +313,8 @@ def generate(
     produced: list[int] = []
     while len(produced) < max_new_tokens:
         produced.append(int(next_tok))
-        if eos_id is not None and int(next_tok) == eos_id:
-            break
-        if len(produced) >= max_new_tokens:
-            # commit the final token to the cache so the cache matches the transcript
+        if len(produced) >= max_new_tokens or (eos_id is not None and int(next_tok) == eos_id):
+            # commit the final token (an EOS included) to the cache so the cache matches the transcript
             o = model.forward(next_tok.view(1, 1), cache=cache, use_cache=True, memory=frozen, memory_enabled=memory_enabled)
             stats.target_forwards += 1
             cache = o.cache
@@ -345,7 +346,10 @@ def generate(
         if policy is not None and drafts:
             policy.update(len(drafts), n_acc)
         accepted = [int(next_tok)] + drafts[:n_acc]
-        if n_acc == len(drafts):
+        hit_eos = eos_id is not None and eos_id in accepted
+        if hit_eos:  # the transcript ends at the EOS: accepted drafts after it are dropped, cache included
+            accepted = accepted[: accepted.index(eos_id) + 1]
+        if len(accepted) == 1 + len(drafts):
             cache = o.cache
             hist_h.append(o.hidden_raw[0])
         else:
@@ -359,10 +363,9 @@ def generate(
         hist_ids.extend(accepted)
         if hist_trust is not None:
             hist_trust.extend([USER_ID] * len(accepted))
-        produced.extend(drafts[:n_acc])
+        produced.extend(accepted[1:])
         next_tok = replacement
-        if eos_id is not None and eos_id in drafts[:n_acc]:
-            produced = produced[: produced.index(eos_id) + 1]
+        if hit_eos:
             break
     produced = produced[:max_new_tokens]
     return torch.tensor(produced, dtype=torch.long), cache, stats

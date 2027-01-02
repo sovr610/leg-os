@@ -168,6 +168,37 @@ def test_runtime_session_follows_control_plane_branches(lm, tok):
     torch.testing.assert_close(fresh.next_logits(), rt.next_logits(), atol=1e-5, rtol=1e-5)
 
 
+def test_planner_context_dedup_follows_the_branch(lm, tok):
+    """Regression (bug scan): the planner's de-dup sets were not branch-aware, so on a branch forked before its
+    ingests the artifact references and summaries ingested on the old branch were skipped and the model planned
+    without ever seeing the timeline. Back on the old branch they are still there and are not repeated."""
+    cp, who = _control_plane()
+    cps, rt = open_model_session(cp, who, "edit-3", lm)
+    art = cp.ingest_artifact(cps, "asset_91", "timeline", _timeline().to_dict())
+    planner = ModelPlanner(rt, tok, PlannerConfig(max_calls=1))
+    bundles = []
+
+    def recorded(b):
+        bundles.append(b)
+        return planner(b)
+
+    Orchestrator(cp, recorded).run(cps, "Trim c_17")
+    cp.create_branch(cps, BranchRequest(art.event_id, "try another cut", name="alt"))
+    Orchestrator(cp, planner).run(cps, "Use a fade instead")
+
+    def ingests(branch, needle):
+        return sum(needle in tok.decode(e.payload["tokens"], skip_special=True) for e in rt.log.replay(branch)
+                   if e.kind == "ingest" and "tokens" in e.payload)
+
+    for needle in ('"artifacts"', '"summary"'):
+        assert ingests("main", needle) >= 1
+        assert ingests("alt", needle) >= 1, needle  # the alt lineage holds none of main's ingests: render them again
+    before = ingests("main", '"artifacts"'), ingests("main", '"summary"'), ingests("main", '"tools"')
+    parse_envelope(planner(bundles[0]))  # main again: its lineage already holds this run and these artifacts
+    assert rt.branch_id == "main"
+    assert (ingests("main", '"artifacts"'), ingests("main", '"summary"'), ingests("main", '"tools"')) == before
+
+
 class _SynthTok:
     """A stub tokenizer with a large synthetic vocabulary (for mask equivalence and timing)."""
 

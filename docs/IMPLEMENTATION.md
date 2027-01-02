@@ -99,7 +99,9 @@ makes no capability claims**.
     so memory ablations are identical there by construction.
 11. **Speculative rollback.** Rejected MTP drafts restore the pre-verification snapshot and
     replay the accepted tokens — exact by construction; production kernels may checkpoint
-    per token instead, but must match this reference.
+    per token instead, but must match this reference. The returned cache is always prompt +
+    output: an EOS is committed (as `Session.generate` feeds it), and accepted drafts after
+    it are rolled back the same way.
 12. **Tournament selection is noise-aware.** TPOT is the median of repeated measurements and
     Pareto dominance requires a margin beyond tolerance (eval loss: median bootstrap CI
     half-width; TPOT: 15% relative), so timing jitter cannot crown a winner among

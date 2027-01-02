@@ -36,7 +36,10 @@ Two optional behaviours, both off by default (``docs/RESEARCH_2026-12.md`` §7.2
 session on **one** :class:`EventLog`, so intake, plans, receipts, model input,
 and model output are a single authoritative history. When the control plane
 moves to another branch (undo, repair), the planner re-attaches the runtime
-session to that branch before planning, restoring the matching model state.
+session to that branch before planning, restoring the matching model state, and
+re-derives what that branch's context already holds: a manifest, request,
+artifact reference, summary or observation is ingested again on a branch whose
+lineage lacks the planner's earlier ingest of it (e.g. one forked before it).
 """
 
 from __future__ import annotations
@@ -95,8 +98,13 @@ class ModelPlanner:
     def __init__(self, session: Session, tokenizer, config: PlannerConfig = PlannerConfig(),
                  generator: Optional[torch.Generator] = None, compactor: Optional[Compactor] = None) -> None:
         self.session, self.tok, self.cfg, self.generator = session, tokenizer, config, generator
+        # What the working context of the current branch already holds (re-derived by _sync_context when the
+        # branch changes or a compaction is logged): de-dup keys of references, summaries and observations, and
+        # the runs whose manifest and request were ingested.
         self._seen: set[str] = set()
         self._runs: set[str] = set()
+        self._ingested: dict[str, set[str]] = {}  # de-dup key ("run:<run_id>" for a run) -> ingest event IDs, all branches
+        self._ctx_branch = session.branch_id  # the branch _seen/_runs/_ctx_events describe
         self.envelopes: list[dict] = []
         rt = session.model.cfg.runtime
         self.reasoning_budget = rt.reasoning_budget_tokens if config.reasoning_tokens is None else int(config.reasoning_tokens)
@@ -113,7 +121,7 @@ class ModelPlanner:
         self.reasoning: list[dict] = []  # decoded reasoning segments, for inspection (the log holds the tokens)
         self._reason_mask: Optional[torch.Tensor] = None
         self._compaction_retry: Optional[tuple[str, int]] = None
-        self._ctx_events: dict[str, str] = {}  # artifact reference/summary key -> ingest event ID
+        self._ctx_events: dict[str, str] = {}  # artifact reference/summary key -> its ingest event in the working context
 
     # ----------------------------------------------------------- context
     def _special(self, name: str) -> int:
@@ -131,6 +139,41 @@ class ModelPlanner:
             ids.append(self._special(closer))
         return self.session.ingest(ids, trust=trust)
 
+    def _record(self, key: str, event_id: str) -> None:
+        self._ingested.setdefault(key, set()).add(event_id)
+
+    def _sync_context(self) -> None:
+        """Re-derive ``_seen`` / ``_runs`` / ``_ctx_events`` for the branch the session is on now.
+
+        A run's manifest and request, and an observation, count as ingested when one of this planner's ingest events
+        for it is in the branch's lineage (deleted ones included: deleting content never re-ingests it); an artifact
+        reference or summary only while that event is still in the working context, i.e. after the active compaction
+        or re-read verbatim by it.
+        """
+        s = self.session
+        lineage = list(s.log.replay(s.branch_id, include_deleted=True, tenant_id=s.tenant_id))
+        in_lineage = {e.event_id for e in lineage}
+        in_context = in_lineage
+        comp = None if s._compaction_id is None else next(
+            (i for i, e in enumerate(lineage) if e.event_id == s._compaction_id), None)
+        if comp is not None:
+            ev = lineage[comp]
+            in_context = {c["event"] for c in ev.payload.get("context") or [] if "event" in c and "span" not in c}
+            in_context |= {e.event_id for e in lineage[comp + 1:]}
+        self._seen, self._runs, self._ctx_events = set(), set(), {}
+        for key, eids in self._ingested.items():
+            if key.startswith("run:"):
+                if eids & in_lineage:
+                    self._runs.add(key[len("run:"):])
+            elif key.startswith(("artifacts:", "summary:")):
+                live = [e.event_id for e in lineage if e.event_id in eids and e.event_id in in_context]
+                if live:
+                    self._seen.add(key)
+                    self._ctx_events[key] = live[-1]
+            elif eids & in_lineage:
+                self._seen.add(key)
+        self._ctx_branch = s.branch_id
+
     def _ingest_context(self, b: ContextBundle) -> None:
         if b.run_id not in self._runs:
             self._runs.add(b.run_id)
@@ -147,7 +190,8 @@ class ModelPlanner:
                                         "arguments": t["arguments"]})
                 else:
                     tools.append({"tool": t["tool"], "arguments": t["arguments"], "description": t.get("description", "")})
-            self._ingest_text("<|system|>", canonical_json({"tools": tools, "verifiers": list(b.verifiers)}), Trust.SYSTEM)
+            ev = self._ingest_text("<|system|>", canonical_json({"tools": tools, "verifiers": list(b.verifiers)}), Trust.SYSTEM)
+            self._record("run:" + b.run_id, ev.event_id)
             if third_party:
                 self._ingest_text("<|tool_result|>", canonical_json({"third_party_tool_text": third_party}), Trust.UNTRUSTED,
                                   "<|/tool_result|>")
@@ -160,6 +204,7 @@ class ModelPlanner:
         if key not in self._seen:
             self._seen.add(key)
             self._ctx_events[key] = self._ingest_text("<|tool_result|>", arts, Trust.TOOL_VERIFIED, "<|/tool_result|>").event_id
+            self._record(key, self._ctx_events[key])
         for a in b.artifacts:
             if "summary" not in a:
                 continue
@@ -169,6 +214,7 @@ class ModelPlanner:
                 continue
             self._seen.add(k)
             self._ctx_events[k] = self._ingest_text("<|tool_result|>", body, summary_trust(a), "<|/tool_result|>").event_id
+            self._record(k, self._ctx_events[k])
         for o in b.observations:
             k = "obs:" + canonical_json(o)
             if k in self._seen:
@@ -177,7 +223,8 @@ class ModelPlanner:
             trust = Trust(o.get("trust", Trust.UNTRUSTED.value))
             if o.get("quarantined"):
                 trust = Trust.UNTRUSTED
-            self._ingest_text("<|tool_result|>", canonical_json(o.get("content", {})), trust, "<|/tool_result|>")
+            ev = self._ingest_text("<|tool_result|>", canonical_json(o.get("content", {})), trust, "<|/tool_result|>")
+            self._record(k, ev.event_id)
 
     # ----------------------------------------------------------- decoding
     def __call__(self, bundle: ContextBundle) -> dict[str, Any]:
@@ -191,6 +238,8 @@ class ModelPlanner:
         # before think_harder: its re-prefill rebuilds from the log, which needs a fresh compaction when a deletion
         # cascaded the branch's compactions (and compacting first makes that re-prefill shorter)
         self._maybe_compact()
+        if self.session.branch_id != self._ctx_branch:
+            self._sync_context()  # what was ingested on the old branch may not be in this one's lineage
         if self.cfg.think_harder_on_repair and bundle.mode == "repair" and self.session.model.cfg.loop.enabled:
             self.session.think_harder()  # cheaper than escalating to the flagship; logged and replayable
         self._ingest_context(bundle)
@@ -220,11 +269,7 @@ class ModelPlanner:
         self._compaction_retry = None
         # artifact references and summaries the compaction does not re-read verbatim left the working context:
         # forget them so the next ingest renders the current ones fresh from the bundle
-        reread = {c["event"] for c in ev.payload.get("context") or [] if "event" in c and "span" not in c}
-        for key, eid in list(self._ctx_events.items()):
-            if eid not in reread:
-                self._seen.discard(key)
-                del self._ctx_events[key]
+        self._sync_context()
         return True
 
     def _reasoning_allowed(self, width: int) -> torch.Tensor:
