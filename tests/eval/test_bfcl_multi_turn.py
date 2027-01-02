@@ -168,7 +168,7 @@ def test_files_round_trip_and_v4_weighted_summary(tmp_path):
         bfcl.load_bfcl(q, bad_answers)
 
 
-def test_live_relevance_completes_the_hallucination_bucket(tmp_path):
+def test_live_relevance_is_scored_and_reported_without_v4_weight(tmp_path):
     fn = {"name": "f", "parameters": {"type": "dict", "required": [], "properties": {"x": {"type": "integer"}}}}
     q = _jsonl(tmp_path / "rel.jsonl", [{"id": "live_relevance_0-0-0", "question": [], "function": [fn]}])
     (item,) = bfcl.load_bfcl(q)  # no answer file needed
@@ -176,4 +176,6 @@ def test_live_relevance_completes_the_hallucination_bucket(tmp_path):
     assert bfcl.score_item(item, "f(x=1)").correct and not bfcl.score_item(item, "I would not call anything.").correct
     res = [bfcl.score_item(item, "f()"), bfcl.BFCLResult("irrelevance_0", "irrelevance", False)]
     s = bfcl.summarize_v4(res)
-    assert s["categories"] == {"live_relevance": 1.0, "irrelevance": 0.0} and s["buckets"] == {"irrelevance": 0.5}
+    assert s["categories"] == {"live_relevance": 1.0, "irrelevance": 0.0}
+    assert s["buckets"] == {"irrelevance": 0.0, "relevance": 1.0}  # BFCL's overall does not weight live_relevance
+    assert s["v4_weight_evaluated"] == pytest.approx(0.1) and s["v4_overall_evaluated"] == 0.0

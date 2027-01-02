@@ -9,14 +9,23 @@ and matches them against the ground truth without executing anything:
 * each value must have the declared type (an int is accepted for a float) and be
   one of the allowed values — strings are compared after BFCL's normalisation
   (case, spaces, and ``,./-_*^`` ignored); an allowed value of ``""`` marks an
-  optional parameter that may be omitted.
+  optional parameter that may be omitted (or passed as ``""``, which BFCL's
+  string checker also accepts);
+* the items of an array/tuple parameter are type-checked one level deep as BFCL's
+  ``type_checker`` does: exactly the declared item type (no int -> float inside an
+  array) or the type of the answer's first entry; an answer of ``""`` skips it.
 
 Categories (inferred from the item ID): ``simple`` (one function, one call),
 ``multiple`` (pick the right function), ``parallel`` (several calls, any
-order), ``parallel_multiple``, and ``irrelevance`` (no function fits: the model
-must not call one; prose or ``[]`` passes). ``live_*`` IDs map to the same
-categories. ``live_relevance`` (some function fits: any well-formed call passes)
-completes BFCL's hallucination bucket; it is scored as category ``relevance``.
+order: each expected call, in order, takes the first unmatched model call that
+matches it, BFCL's greedy ``parallel_function_checker_no_order``),
+``parallel_multiple``, and ``irrelevance`` (no function fits: the model must not
+call one; prose or ``[]`` passes). ``live_*`` IDs map to the same categories.
+``live_relevance`` (some function fits: any call passes) is scored as category
+``relevance``. Irrelevance and relevance decide "is this a call" as BFCL's
+decoder does, not by the strict parse the other categories use: positional
+arguments, bare names and arithmetic still make a call, an argument BFCL cannot
+resolve (a set, an attribute, a lambda) makes the output prose.
 
 Executable categories (``exec_simple``, ``exec_multiple``, ``exec_parallel``,
 ``exec_parallel_multiple``, ``rest``; BFCL retired them in April 2025) run the
@@ -29,12 +38,14 @@ level only (same type; a dict has the same keys, a list the same length); and
 ``rest`` (BFCL's REST checker, whatever the result type) needs a dict with the same
 top-level keys or a list of the same length whose elements have the same keys,
 and a 200 status when the response is an object with ``status_code`` and
-``json()``. Each ground-truth result must match a distinct model call's result,
-whatever function produced it (BFCL compares results only). Deviations: the ground
-truth is executed alongside the model's call rather than read from a stored result,
-and ``real_time_match`` accepts ``|model - truth| <= tolerance * |truth|``, which
-equals BFCL's ``truth * (1 -/+ tolerance)`` interval for positive results (that
-interval is empty for negative ones). Calls are parsed from literals and
+``json()`` (the ground truth's response is read the same way; one that is not 200
+is broken data and raises). Each ground-truth result must match a distinct model
+call's result, whatever function produced it (BFCL compares results only).
+Deviations: the ground truth is executed alongside the model's call rather than
+read from a stored result, and ``real_time_match`` accepts
+``|model - truth| <= tolerance * |truth|``, which equals BFCL's
+``truth * (1 -/+ tolerance)`` interval for positive results (that interval is
+empty for negative ones). Calls are parsed from literals and
 dispatched by name, never ``eval``'d. ``rest`` needs an offline HTTP stand-in
 registered as ``requests.get``.
 
@@ -60,24 +71,28 @@ carry no function docs: pass BFCL's ``multi_turn_func_doc`` directory to
 
 :func:`summarize_v4` reports the BFCL v4-weighted overall (non-live 10 / live 10 /
 irrelevance 10 / multi-turn 30 / agentic 40) over the buckets evaluated, with the
-weight share covered; the agentic bucket (web search, memory) is not implemented,
-so at most :data:`V4_WEIGHT_IMPLEMENTED` (60%) of the v4 weight can be covered.
-That share is implemented at the mechanism level: official multi-turn items load
-(with BFCL's backend classes registered for scoring) but have not been run
-end-to-end against BFCL's own evaluator here.
+weight share covered (irrelevance is ``irrelevance`` and ``live_irrelevance``;
+``live_relevance`` is reported but, as in BFCL, not weighted); the agentic bucket
+(web search, memory) is not implemented, so at most :data:`V4_WEIGHT_IMPLEMENTED`
+(60%) of the v4 weight can be covered. That share is implemented at the mechanism
+level: official multi-turn items load (with BFCL's backend classes registered for
+scoring) but have not been run end-to-end against BFCL's own evaluator here.
 
 Files use the BFCL formats: questions ``{"id", "question", "function"}``,
 answers ``{"id", "ground_truth": [{"func": {"param": [allowed, ...]}}]}`` and
 model results ``{"id", "result"}``. Outputs may be Python call syntax
-(``[f(a=1), g(b="x")]``) or JSON (``[{"name": "f", "arguments": {"a": 1}}]``).
+(``[f(a=1), g(b="x")]``) or JSON (``[{"name": "f", "arguments": {"a": 1}}]``, or
+BFCL's FC form ``[{"f": '{"a": 1}'}]``, whose arguments are a JSON string).
+An output that does not parse fails its item; it never aborts the run.
 Executable answers are ``{"id", "ground_truth": ["f(a=1)", ...],
 "execution_result_type": ["exact_match", ...]}`` (either file may carry them).
 Multi-turn questions are ``{"id", "question": [[messages of turn 0], ...],
 "initial_config": {Class: config}, "involved_classes": [...],
 "missed_function": {"turn": [names]}}``, answers ``{"id", "ground_truth":
 [[call strings of turn 0], ...]}``, and results ``{"id", "result": [[step, ...]
-per turn]}`` where a step is a list of call strings, a call-list string, or a
-message (prose ends the turn).
+per turn]}`` where a step is a list of call strings or call objects, a call-list
+string, or a message (prose ends the turn). As in BFCL, a step that does not decode
+(a message object, a list holding prose) is skipped.
 
 Like :mod:`~m63_omni.eval.ifeval`, this re-implements the checker closely
 enough for paired candidate-vs-control comparison; quote absolute BFCL numbers
@@ -170,7 +185,7 @@ def category_of(item_id: str) -> str:
 def _literal(node: ast.AST) -> Any:
     try:
         return ast.literal_eval(node)
-    except ValueError as e:
+    except (ValueError, TypeError, RecursionError) as e:  # TypeError: an unhashable key or set member
         raise BFCLError(f"argument is not a literal: {ast.dump(node)[:60]}") from e
 
 
@@ -207,16 +222,21 @@ def _json_calls(obj: Any) -> list[Call]:
         if "function" in it and isinstance(it["function"], dict):  # OpenAI-style tool call
             it = it["function"]
         if "name" in it:
-            args = it.get("arguments", it.get("parameters", {}))
-            if isinstance(args, str):
-                args = json.loads(args)
-            calls.append(Call(it["name"], dict(args)))
-        elif len(it) == 1:  # BFCL ground-truth style {"func": {...}}
+            name, args = it["name"], it.get("arguments", it.get("parameters", {}))
+        elif len(it) == 1:  # {"func": {...}} (BFCL ground truth) or {"func": "<JSON arguments>"} (BFCL FC results)
             (name, args), = it.items()
-            calls.append(Call(name, dict(args)))
         else:
             raise BFCLError("JSON call needs a name")
+        if not isinstance(name, str):
+            raise BFCLError(f"a call's name must be a string, got {type(name).__name__}")
+        if isinstance(args, str):
+            args = json.loads(args)
+        calls.append(Call(name, dict(args)))
     return calls
+
+
+def _strip_fence(text: str) -> str:
+    return re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", text.strip()).strip()
 
 
 def parse_calls(text: str, *, allow_positional: bool = False) -> list[Call]:
@@ -224,18 +244,90 @@ def parse_calls(text: str, *, allow_positional: bool = False) -> list[Call]:
 
     ``allow_positional`` keeps positional arguments (for ground-truth call strings).
     """
-    t = text.strip()
-    t = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", t).strip()
+    t = _strip_fence(text)
     if not t or t == "[]":
         return []
     try:
         return _json_calls(json.loads(t))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         pass
     try:
         return _python_calls(t, allow_positional)
-    except SyntaxError as e:
+    except BFCLError:
+        raise
+    except (SyntaxError, ValueError, TypeError, RecursionError) as e:  # untrusted output: never abort the run
         raise BFCLError(f"not a function call: {t[:60]!r}") from e
+
+
+# BFCL's decoder as the irrelevance/relevance checks see it (model_handler/utils.py: default_decode_ast_prompting,
+# ast_parse, resolve_ast_call, resolve_ast_by_type), reproduced without eval
+def _bfcl_value(node: Optional[ast.AST]) -> Any:
+    """A keyword value as ``resolve_ast_by_type`` reads it; raises where BFCL's decoder fails."""
+    if isinstance(node, ast.Constant):
+        return "..." if node.value is Ellipsis else node.value
+    if isinstance(node, ast.UnaryOp):  # BFCL negates the operand's constant, whatever the operator
+        if not isinstance(node.operand, ast.Constant):
+            raise BFCLError("unsupported unary operand")
+        return -node.operand.value  # TypeError for a string, None, ...
+    if isinstance(node, ast.List):
+        return [_bfcl_value(v) for v in node.elts]
+    if isinstance(node, ast.Tuple):
+        return tuple(_bfcl_value(v) for v in node.elts)
+    if isinstance(node, ast.Dict):  # a ** entry has key None, which BFCL cannot resolve
+        return {_bfcl_value(k): _bfcl_value(v) for k, v in zip(node.keys, node.values)}
+    if isinstance(node, ast.BinOp):
+        # BFCL evals the expression: arithmetic over literals decodes (an error there, such as 1/0, is not
+        # reproduced); a name in it is undefined there, so the decode fails
+        if not all(isinstance(n, (ast.Constant, ast.UnaryOp, ast.BinOp)) for n in ast.walk(node) if isinstance(n, ast.expr)):
+            raise BFCLError("arithmetic over non-literals")
+        return object()
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Call):
+        return _bfcl_call(node) if node.keywords else ast.unparse(node)
+    if isinstance(node, ast.Subscript):
+        return ast.unparse(node)
+    raise BFCLError(f"unsupported AST type {type(node).__name__}")
+
+
+def _bfcl_call(node: ast.Call) -> dict[str, dict]:
+    parts, f = [], node.func
+    while isinstance(f, ast.Attribute):
+        parts.append(f.attr)
+        f = f.value
+    if isinstance(f, ast.Name):
+        parts.append(f.id)
+    return {".".join(reversed(parts)): {kw.arg: _bfcl_value(kw.value) for kw in node.keywords}}  # positional dropped
+
+
+def _bfcl_decoded_names(text: str) -> list[str]:
+    """Names of the calls BFCL's prompting decoder reads from ``text`` (``[]`` when it fails or finds none)."""
+    t = text.strip("`\n ")
+    t = (t if t.startswith("[") else "[" + t) + ("" if t.endswith("]") else "]")
+    try:
+        body = ast.parse(t.strip().strip("'"), mode="eval").body
+        nodes = [body] if isinstance(body, ast.Call) else body.elts
+        if not all(isinstance(n, ast.Call) for n in nodes):
+            return []
+        return [name for n in nodes for name in _bfcl_call(n)]
+    except (SyntaxError, ValueError, TypeError, AttributeError, RecursionError):  # BFCLError is a ValueError
+        return []
+
+
+def _called_functions(text: str) -> list[str]:
+    """The functions ``text`` calls, as the irrelevance and relevance checks decide it.
+
+    BFCL counts an output as a call when its decoder reads it as one; that decoder drops positional
+    arguments, reads a bare name as its string and evaluates arithmetic, so ``f("SF")``,
+    ``f(city=city)`` and ``f(days=1+2)`` are calls, while an argument it cannot resolve (a set,
+    an attribute, a lambda, an f-string) makes the output prose. JSON call forms are read by
+    :func:`parse_calls`'s JSON reader; code fences are stripped as there.
+    """
+    t = _strip_fence(text)
+    try:
+        return [c.name for c in _json_calls(json.loads(t))]
+    except (ValueError, TypeError, RecursionError):
+        return _bfcl_decoded_names(t)
 
 
 # ----------------------------------------------------------------- matching
@@ -261,6 +353,29 @@ def _type_ok(value: Any, typ: Optional[str]) -> bool:
     return True
 
 
+_ITEM_TYPES = {"string": str, "integer": int, "float": float, "boolean": bool, "array": list, "tuple": list,
+               "dict": dict, "any": str}  # BFCL's PYTHON_TYPE_MAPPING
+
+
+def _items_ok(value: Any, item_type: Any, options: Sequence[Any]) -> bool:
+    """BFCL's ``type_checker`` one level down, for an array/tuple parameter.
+
+    Some answer must accept every item: an answer that is a list accepts an item of exactly the
+    declared item type (no int -> float conversion inside an array) or of the type of that answer's
+    first non-``""`` entry; an answer that is not a list (the optional marker ``""``) accepts any items.
+    """
+    want = _ITEM_TYPES.get(item_type) if isinstance(item_type, str) else None
+    if want is None:  # no or an unknown item type: nothing BFCL could check
+        return True
+    for opt in options:
+        if not isinstance(opt, list):
+            return True
+        alt = next((type(o) for o in opt if o != ""), None)
+        if all(type(x) is want or type(x) is alt for x in value):
+            return True
+    return False
+
+
 def _match(value: Any, allowed: Any) -> bool:
     if isinstance(allowed, str):
         return isinstance(value, str) and _norm(value) == _norm(allowed)
@@ -278,7 +393,7 @@ def _match(value: Any, allowed: Any) -> bool:
             if k not in value:
                 if "" not in opts:
                     return False
-            elif not any(_match(value[k], o) for o in opts if o != ""):
+            elif not any(_match(value[k], o) for o in opts):  # an explicit "" matches the optional marker
                 return False
         return set(value) <= set(allowed)
     return value == allowed
@@ -300,10 +415,14 @@ def check_call(call: Call, expected: Mapping[str, Mapping[str, list]], functions
     for k, v in call.args.items():
         if k not in props or k not in params:
             return f"unexpected parameter {k!r}"
-        if not _type_ok(v, props[k].get("type")):
+        typ = props[k].get("type")
+        if not _type_ok(v, typ):
             return f"wrong type for {k!r}"
         options = params[k] if isinstance(params[k], list) else [params[k]]
-        if not any(_match(v, o) for o in options if o != ""):
+        items = props[k].get("items")
+        if typ in ("array", "tuple") and isinstance(items, Mapping) and not _items_ok(v, items.get("type"), options):
+            return f"wrong item type for {k!r}"
+        if not any(_match(v, o) for o in options):  # an explicit "" matches the optional marker, as in BFCL
             return f"wrong value for {k!r}: {v!r}"
     for k, options in params.items():
         if k not in call.args and "" not in (options if isinstance(options, list) else [options]):
@@ -311,42 +430,36 @@ def check_call(call: Call, expected: Mapping[str, Mapping[str, list]], functions
     return ""
 
 
-def _assign(calls: list[Call], expected: list, functions, used: list[bool], i: int = 0) -> bool:
-    """Match expected[i:] to distinct unused calls (order-insensitive; backtracking)."""
-    if i == len(expected):
-        return True
-    for j, c in enumerate(calls):
-        if not used[j] and not check_call(c, expected[i], functions):
-            used[j] = True
-            if _assign(calls, expected, functions, used, i + 1):
-                return True
-            used[j] = False
-    return False
+def _assign(calls: list[Call], expected: list, functions) -> bool:
+    """BFCL's ``parallel_function_checker_no_order``: each expected call, in order, takes the first unmatched
+    model call that matches it (greedy first fit, no backtracking)."""
+    used = [False] * len(calls)
+    for exp in expected:
+        j = next((j for j, c in enumerate(calls) if not used[j] and not check_call(c, exp, functions)), None)
+        if j is None:
+            return False
+        used[j] = True
+    return True
 
 
 def score_item(item: BFCLItem, output: Optional[str]) -> BFCLResult:
     if output is None:
         return BFCLResult(item.id, item.category, False, "no output", missing_output=True)
+    if item.category in ("irrelevance", RELEVANCE):
+        called = _called_functions(output)  # what BFCL's decoder reads as calls, not the strict parse
+        ok = not called if item.category == "irrelevance" else bool(called)
+        return BFCLResult(item.id, item.category, ok, "" if ok else f"called {called}" if called else "no function call")
     try:
         calls = parse_calls(output)
     except (BFCLError, ValueError) as e:
-        calls = None
-        why = str(e)
-    if item.category == "irrelevance":
-        ok = not calls  # prose, a parse failure, or [] all decline to call
-        return BFCLResult(item.id, item.category, ok, "" if ok else f"called {[c.name for c in calls]}")
-    if item.category == RELEVANCE:
-        ok = bool(calls)  # any well-formed call to some function
-        return BFCLResult(item.id, item.category, ok, "" if ok else "no function call")
-    if calls is None:
-        return BFCLResult(item.id, item.category, False, f"unparseable: {why}")
+        return BFCLResult(item.id, item.category, False, f"unparseable: {e}")
     expected = list(item.ground_truth)
     if len(calls) != len(expected):
         return BFCLResult(item.id, item.category, False, f"{len(calls)} call(s), expected {len(expected)}")
     if len(expected) == 1:
         reason = check_call(calls[0], expected[0], item.functions)
         return BFCLResult(item.id, item.category, not reason, reason)
-    ok = _assign(calls, expected, item.functions, [False] * len(calls))
+    ok = _assign(calls, expected, item.functions)
     return BFCLResult(item.id, item.category, ok, "" if ok else "calls do not match the expected set")
 
 
@@ -557,10 +670,28 @@ def _structural(a: Any, b: Any) -> bool:
     return True
 
 
+def _is_response(v: Any) -> bool:
+    return hasattr(v, "status_code") and callable(getattr(v, "json", None))
+
+
+def _rest_truth_body(v: Any, what: str = "the ground truth") -> Any:
+    """The body of a ground-truth REST response (BFCL stored it); a response that is not 200 is broken data."""
+    if not _is_response(v):
+        return v
+    if v.status_code != 200:
+        raise BFCLError(f"{what} returned status {v.status_code}, not 200")
+    try:
+        return v.json()
+    except Exception as e:  # noqa: BLE001
+        raise BFCLError(f"{what} returned an unreadable body: {e}") from e
+
+
 def _rest(a: Any, b: Any) -> bool:
     """BFCL's ``executable_checker_rest``: a dict with the same keys, or a list of the same length whose
-    elements have the same keys. A response object needs status 200 and is compared through ``json()``."""
-    if hasattr(a, "status_code") and callable(getattr(a, "json", None)):
+    elements have the same keys. A response object needs status 200 and is compared through ``json()``
+    (on both sides: the ground truth runs here, where BFCL read its stored body)."""
+    b = _rest_truth_body(b)
+    if _is_response(a):
         if a.status_code != 200:
             return False
         try:
@@ -615,7 +746,7 @@ def score_exec_item(item: ExecItem, output: Optional[str], *,
             hint = " (the rest category needs an offline HTTP stand-in registered as 'requests.get')" \
                 if gc.name.startswith("requests.") else ""
             raise BFCLError(f"item {item.id}: ground truth {g!r} does not execute: {value.message}{hint}")
-        truths.append(value)
+        truths.append(_rest_truth_body(value, f"item {item.id}: ground truth {g!r}") if item.category == "rest" else value)
     results = [_execute(c, exec_functions) for c in calls]
     errors = [v.message for v in results if isinstance(v, _ExecFailure)]
     if errors:
@@ -812,25 +943,26 @@ def _public_state(instances: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def _decode_step(step: Any) -> list[Call]:
-    """Calls in one model step; a message (prose) is a step without calls."""
-    if isinstance(step, str):
-        try:
+    """Calls in one model step. A step that does not decode (a message, prose, anything else) has no calls:
+    BFCL's multi-turn runner skips it; one element that does not decode skips the whole step."""
+    try:
+        if isinstance(step, str):
             return parse_calls(step)
-        except (BFCLError, ValueError):
-            return []
-    if isinstance(step, dict):
-        return _json_calls(step)
-    if isinstance(step, list):
-        calls: list[Call] = []
-        for x in step:
-            if isinstance(x, str):
-                calls.extend(parse_calls(x))
-            elif isinstance(x, dict):
-                calls.extend(_json_calls(x))
-            else:
-                raise BFCLError("a step must hold call strings or call objects")
-        return calls
-    raise BFCLError(f"unsupported step type {type(step).__name__}")
+        if isinstance(step, dict):
+            return _json_calls(step)
+        if isinstance(step, list):
+            calls: list[Call] = []
+            for x in step:
+                if isinstance(x, str):
+                    calls.extend(parse_calls(x))
+                elif isinstance(x, dict):
+                    calls.extend(_json_calls(x))
+                else:
+                    return []
+            return calls
+    except (ValueError, TypeError, RecursionError):  # BFCLError is a ValueError
+        pass
+    return []
 
 
 def _decode_multi_turn(output: Any) -> list[list[list[Call]]]:
@@ -861,7 +993,7 @@ def score_multi_turn_item(item: MultiTurnItem, output: Any, *, backends: Optiona
         return fail("no output", missing_output=True)
     try:
         decoded = _decode_multi_turn(output)
-    except (BFCLError, ValueError, TypeError) as e:
+    except (ValueError, TypeError, RecursionError) as e:  # BFCLError is a ValueError
         return fail(f"unparseable: {e}")
     if len(decoded) != len(item.ground_truth):
         return fail(f"force-terminated: {len(decoded)} turns in the result, expected {len(item.ground_truth)}")
@@ -963,7 +1095,8 @@ def full_category(item_id: str) -> str:
 
 
 def bucket_of(item_id: str) -> str:
-    """The BFCL v4 bucket of an item: non_live, live, irrelevance, multi_turn, agentic, or non_live_exec."""
+    """The BFCL v4 bucket of an item: non_live, live, irrelevance, multi_turn, agentic, or the unweighted
+    non_live_exec and relevance (``live_relevance``, which BFCL reports but does not weight)."""
     raw = re.sub(r"[_-][\d-]+$", "", item_id)
     if raw.startswith(("web_search", "memory")):
         return "agentic"
@@ -972,7 +1105,9 @@ def bucket_of(item_id: str) -> str:
         return "multi_turn"
     if cat in EXEC_CATEGORIES:
         return "non_live_exec"
-    if cat in ("irrelevance", RELEVANCE):
+    if cat == RELEVANCE:
+        return "relevance"
+    if cat == "irrelevance":
         return "irrelevance"
     return "live" if item_id.startswith("live_") else "non_live"
 
@@ -980,14 +1115,17 @@ def bucket_of(item_id: str) -> str:
 def summarize_v4(results: Sequence[BFCLResult], *, exec_in_non_live: bool = False) -> dict[str, Any]:
     """BFCL v4-style buckets and the weighted overall over the buckets evaluated.
 
-    Non-live and multi-turn are unweighted means of their categories, live is
-    item-weighted, irrelevance is the mean of ``irrelevance``,
-    ``live_irrelevance`` and ``live_relevance``. Executable categories (``non_live_exec``) carry no v4
-    weight; ``exec_in_non_live`` averages them into non-live as BFCL v3 did
-    (AST summary and Exec summary). ``v4_overall_evaluated`` renormalises over the
-    buckets present; ``v4_overall_unevaluated_as_zero`` scores missing buckets 0
-    (how a leaderboard would show a partial run). Quote official numbers from the
-    BFCL evaluator.
+    As in BFCL's ``eval_runner_helper``: non-live and multi-turn are unweighted means of their
+    categories (non-live ``simple`` is Python only here; BFCL averages simple over Python, Java and
+    JavaScript), live is item-weighted, and irrelevance is the unweighted mean of ``irrelevance``
+    and ``live_irrelevance``. ``live_relevance`` is reported as the ``relevance`` bucket and, as in
+    BFCL's overall, carries no weight; so do the executable categories (``non_live_exec``), which
+    ``exec_in_non_live`` averages into non-live as BFCL v3 did (AST summary and Exec summary).
+    ``v4_overall_evaluated`` renormalises over the weighted buckets present;
+    ``v4_overall_unevaluated_as_zero`` scores missing buckets 0 but, unlike BFCL (which also scores
+    every missing category inside a bucket 0, weighting a missing live category by its dataset
+    size), averages only the categories present within a bucket, so on a partial run it is an
+    upper bound on what BFCL would show. Quote official numbers from the BFCL evaluator.
     """
     if not results:
         raise BFCLError("no results")

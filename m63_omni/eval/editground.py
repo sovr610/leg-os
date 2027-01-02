@@ -27,8 +27,10 @@ non-finite ``near_s``, ``window_s <= 0``, a non-finite ``t_s``, a span for a poi
 item or the reverse, a prediction row that does not parse) comes from the model
 under test, so it scores as a failure rather than aborting the eval: unresolved,
 not within ±1 frame or tolerance, a wrong anchor choice where the item has a gold
-anchor, tIoU 0 for spans; :func:`summarize` counts them. Malformed *items* (gold
-data) still raise :class:`EditGroundError`.
+anchor, tIoU 0 for spans; :func:`summarize` counts them. A *missing* prediction
+fails too: not within ±1 frame or tolerance, a wrong anchor choice where the item
+has a gold anchor, tIoU 0 for spans. Malformed *items* (gold data) still raise
+:class:`EditGroundError`.
 
 Local file formats (JSONL; the in-house set is ≥1,000 points on licensed
 footage, split by source event, and is not bundled):
@@ -277,8 +279,9 @@ def _malformed_result(item: EGItem, reason: str) -> EGResult:
 
 
 def _score_one(item: EGItem, pred: Optional[EGPrediction], tolerance_s: float) -> EGResult:
-    if pred is None:
-        return EGResult(item.id, item.is_span, missing=True, split=item.split)
+    if pred is None:  # a failure, like a malformed prediction: a wrong anchor choice where the item has a gold anchor
+        return EGResult(item.id, item.is_span, missing=True, split=item.split,
+                        anchor_correct=None if item.is_span or item.gold_anchor is None else False)
     problem = _prediction_problem(item, pred)
     if problem:
         return _malformed_result(item, problem)
