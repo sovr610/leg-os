@@ -279,7 +279,7 @@ class M63Omni(nn.Module):
     def update_router_biases(self, stats: list[RouterStats]) -> None:
         """Apply the auxiliary-loss-free bias update from (globally reduced) per-MoE-layer loads."""
         for block, s in zip(self.moe_blocks, stats):
-            block.moe.router.update_bias(s.counts)
+            block.moe.router.update_bias(s.counts, s.modality_counts)
 
     # --------------------------------------------------------------- forward
     def forward(

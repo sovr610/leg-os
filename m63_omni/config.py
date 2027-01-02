@@ -26,6 +26,9 @@ RECURRENT_KINDS = (GDN, KDA)  # constant-size state; share the ``gdn`` shape sec
 # Residual-stream kinds (docs/RESEARCH_2026-12.md §4.2; implemented in ``model/residual.py``).
 PRENORM, BLOCK_ATTNRES, GATED_RESIDUAL, MHC = "prenorm", "block_attnres", "gated", "mhc"
 RESIDUAL_KINDS = (PRENORM, BLOCK_ATTNRES, GATED_RESIDUAL, MHC)
+# MoE router affinity: Sqrt(Softplus(x)) (DeepSeek-V4 / V4.1, the default) or Sigmoid(x) (DeepSeek-V3, the blueprint)
+SIGMOID_ROUTER, SQRT_SOFTPLUS_ROUTER = "normalized_sigmoid_with_load_bias", "normalized_sqrt_softplus_with_load_bias"
+ROUTER_KINDS = (SQRT_SOFTPLUS_ROUTER, SIGMOID_ROUTER)
 TRUST_CONDITIONING = ("none", "aside_rotate", "additive")  # §9 per-token trust signal (``model/trust.py``)
 LOOP_MODES = ("optional", "always")
 
@@ -127,20 +130,30 @@ class AttentionConfig:
 
 @dataclass(frozen=True)
 class MoEConfig:
-    routed_experts: int = 64
+    # DeepSeek-V4.1-Flash's MoE (docs/IMPLEMENTATION.md decision 24) at this model's budget: every layer MoE, one
+    # shared expert as wide as a routed expert, top-6 of fine-grained routed experts, Sqrt(Softplus) affinities,
+    # auxiliary-loss-free bias balancing plus a slight sequence-wise loss, normalised top-k weights x 1.5, no node
+    # limit, a separate bias per media group, SwiGLU clamp 10. 160 x 640 top-6 keeps the blueprint's 64 x 1536
+    # top-2 + 1 x 1536 active parameters (-1%) and routed parameters (+4%); DeepSeek's own widths (384 x 2304 at
+    # d = 5120) would need about twice the active parameters at top-6.
+    routed_experts: int = 160
     shared_experts: int = 1
-    top_k: int = 2
-    expert_hidden: int = 1536
+    top_k: int = 6
+    expert_hidden: int = 640
     activation: str = "swiglu"
-    router: str = "normalized_sigmoid_with_load_bias"
-    max_nodes_per_token: int = 2
-    experts_per_node: int = 8  # 64 experts over 8 expert-parallel nodes
+    router: str = "normalized_sqrt_softplus_with_load_bias"  # or normalized_sigmoid_with_load_bias (DeepSeek-V3)
+    max_nodes_per_token: int = 8  # = every node: DeepSeek-V4 removed the node limit
+    experts_per_node: int = 20  # 160 experts over 8 expert-parallel nodes
     token_dropping: bool = False
-    bias_update_rate: float = 1e-3  # auxiliary-loss-free balancing step (DeepSeek-V3 style)
-    aux_loss_coef: float = 1e-4  # small global-batch balancing loss for warm-up / fallback
+    bias_update_rate: float = 1e-3  # auxiliary-loss-free balancing step (DeepSeek-V3/V4: 0.001)
+    aux_loss_coef: float = 1e-4  # slight balancing loss (DeepSeek-V4: 0.0001), per sequence by default
+    balance_loss: str = "sequence"  # "sequence" (DeepSeek-V3/V4: per row, averaged) or "batch" (over all valid tokens)
+    # Separate load-balancing biases for media tokens (DeepSeek-V4.1's image-span bias): text (and tool / memory
+    # positions), vision (image and video) and audio each select with their own bias, updated from their own loads.
+    modality_bias: bool = True
     z_loss_coef: float = 0.0  # enabled if router logits drift
-    routed_scaling_factor: float = 1.0  # multiplies the normalised routed weights (DeepSeek/Ling use ~2.5 at top-k >= 4)
-    ffn_clamp: float = 0.0  # > 0: SwiGLU gate capped at +c and linear branch clamped to [-c, c] (DeepSeek-V4 uses 10)
+    routed_scaling_factor: float = 1.5  # multiplies the normalised routed weights (DeepSeek-V4: 1.5 at top-6)
+    ffn_clamp: float = 10.0  # > 0: SwiGLU gate capped at +c and linear branch clamped to [-c, c] (DeepSeek-V4: 10)
     # LatentMoE (NVIDIA; Nemotron 3 Super alpha = 4, Kimi K3 alpha = 2): routed experts run in a latent of width
     # hidden_size / latent_ratio behind shared down/up projections; the router and shared experts stay at hidden_size.
     # 0 = off. A ratio (not a width) so a tournament variant keeps its compression on every base shape.
@@ -684,6 +697,10 @@ def validate(cfg: M63Config) -> None:
     errs += _validate_sparse(a)
     if moe.top_k > moe.routed_experts or moe.top_k < 1:
         errs.append("moe.top_k must be in [1, routed_experts]")
+    if moe.router not in ROUTER_KINDS:
+        errs.append(f"moe.router must be one of {ROUTER_KINDS}")
+    if moe.balance_loss not in ("sequence", "batch"):
+        errs.append("moe.balance_loss must be 'sequence' or 'batch'")
     if moe.routed_experts % moe.experts_per_node != 0:
         errs.append("moe.routed_experts must be divisible by experts_per_node")
     if moe.max_nodes_per_token * moe.experts_per_node < moe.top_k:
@@ -973,8 +990,23 @@ def _validate_sparse(a: AttentionConfig) -> list[str]:
 
 # ---------------------------------------------------------------------- presets
 def reference() -> M63Config:
-    """The full 62.48B-resident reference configuration from the blueprint."""
+    """The full reference configuration: the blueprint with DeepSeek-V4.1-style MoE (about 64.4B resident)."""
     return M63Config()
+
+
+#: The blueprint's MoE, which decision 24 replaced: 64 x 1536 top-2 + 1 shared on 8 nodes with at most 2 per token,
+#: DeepSeek-V3 sigmoid routing, unscaled weights, a batch-wide balance loss, one bias, no SwiGLU clamp.
+BLUEPRINT_MOE: Mapping[str, Any] = {
+    "routed_experts": 64, "top_k": 2, "expert_hidden": 1536, "experts_per_node": 8, "max_nodes_per_token": 2,
+    "router": SIGMOID_ROUTER, "routed_scaling_factor": 1.0, "balance_loss": "batch", "modality_bias": False,
+    "ffn_clamp": 0.0,
+}
+
+
+def blueprint() -> M63Config:
+    """The blueprint's own 62.48B-resident configuration (its MoE, :data:`BLUEPRINT_MOE`); everything else as
+    :func:`reference`."""
+    return reference().replace(moe=dict(BLUEPRINT_MOE))
 
 
 def tiny(**sections: Mapping[str, Any]) -> M63Config:
@@ -993,7 +1025,7 @@ def tiny(**sections: Mapping[str, Any]) -> M63Config:
         },
         "gdn": {"heads": 2, "key_dim": 16, "value_dim": 16, "inner_width": 32, "train_chunk": 8},
         "attention": {"query_heads": 4, "kv_heads": 2, "head_dim": 16, "rotary_dims": 8, "rope_theta": 10000.0},
-        "moe": {"routed_experts": 8, "top_k": 2, "expert_hidden": 32, "experts_per_node": 2, "max_nodes_per_token": 2},
+        "moe": {"routed_experts": 8, "top_k": 2, "expert_hidden": 32, "experts_per_node": 2, "max_nodes_per_token": 4},
         "memory": {"anchors": [4, 8], "read_tokens_per_anchor": 4, "update_segment_tokens": 16, "mlp_shape": [16, 32, 16]},
         "mtp": {"dense_ffn_hidden": 96},
         "multimodal": {

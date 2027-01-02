@@ -22,8 +22,9 @@ def test_bias_changes_selection_not_output_weights():
     idx1, w1, s1, _ = r(h)
     assert (idx1 == 3).any(-1).all()
     expected = s1.gather(-1, idx1)
-    torch.testing.assert_close(w1, expected / expected.sum(-1, keepdim=True))
-    torch.testing.assert_close(w1.sum(-1), torch.ones(64))
+    sf = cfg.routed_scaling_factor  # 1.5 (DeepSeek-V4) by default
+    torch.testing.assert_close(w1, sf * expected / expected.sum(-1, keepdim=True))
+    torch.testing.assert_close(w1.sum(-1), torch.full((64,), sf))
 
 
 def test_node_limited_routing():
@@ -92,7 +93,7 @@ def test_selection_breaks_ties_toward_the_lower_expert_index():
 
 def test_routed_scaling_factor_scales_only_the_routed_path():
     torch.manual_seed(0)
-    base = tiny(moe={"shared_experts": 0}).moe
+    base = tiny(moe={"shared_experts": 0, "routed_scaling_factor": 1.0}).moe
     layer = MoELayer(16, base)
     layer.reset_parameters(0.3, 0.3)
     x = torch.randn(2, 5, 16)
@@ -111,7 +112,7 @@ def test_ffn_clamp_bounds_routed_and_shared_experts():
     layer.reset_parameters(1.0, 1.0)
     x = torch.randn(2, 5, 16) * 4
     clamped, _ = layer(x)
-    layer.cfg = tiny().moe
+    layer.cfg = tiny(moe={"ffn_clamp": 0.0}).moe
     for sh in layer.shared:
         sh.clamp = 0.0
     plain, _ = layer(x)

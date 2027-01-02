@@ -1,0 +1,6 @@
+# Control arm for decision 24: the blueprint's DeepSeek-V3 routing on the DeepSeek-V4.1 expert layout. Sigmoid
+# affinities, unscaled normalised weights, a batch-wide balance loss, one bias for every modality and no SwiGLU
+# clamp; experts and top-k stay the base's, so it isolates the router and balancing changes.
+extends: ../proxy_faithful.yaml
+moe: {router: normalized_sigmoid_with_load_bias, routed_scaling_factor: 1.0, balance_loss: batch, modality_bias: false,
+      ffn_clamp: 0.0}

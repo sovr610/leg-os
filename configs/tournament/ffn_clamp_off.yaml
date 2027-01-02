@@ -1,0 +1,5 @@
+# Stability ablation: no SwiGLU clamp. The base clamps routed and shared experts as DeepSeek-V4 does (gate <= 10,
+# linear in [-10, 10], decision 24); the clamp is expected to be loss-neutral, with fewer outlier-driven spikes and
+# FP8/FP4-friendly activations.
+extends: ../proxy_1b3.yaml
+moe: {ffn_clamp: 0.0}

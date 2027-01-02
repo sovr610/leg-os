@@ -5,7 +5,7 @@ import math
 import pytest
 import torch
 
-from m63_omni.config import ConfigError, reference, tiny
+from m63_omni.config import ConfigError, blueprint, reference, tiny
 from m63_omni.model.m63 import M63Omni
 from m63_omni.runtime import speculative
 from m63_omni.runtime.speculative import AdaptiveDraftPolicy, SpecStats, expected_distinct_experts, moe_verify_cost
@@ -28,10 +28,14 @@ def test_expert_byte_arithmetic_matches_the_research():
     assert expected_distinct_experts(64, 2, 2) == pytest.approx(3.94, abs=0.01)  # k = 1 drafts 2 tokens
     assert expected_distinct_experts(64, 2, 4) == pytest.approx(7.63, abs=0.01)  # k = 3 drafts 4 tokens
     with torch.device("meta"):
-        m = M63Omni(reference())
+        m = M63Omni(blueprint())  # the research's arithmetic is for the blueprint's 64 x 1536 top-2
+        ref = M63Omni(reference())
     costs = [moe_verify_cost(m, k) for k in range(4)]
     assert costs[0] == 1.0 and all(a < b for a, b in zip(costs, costs[1:]))
     assert 1.3 < costs[1] < 1.6 and 2.0 < costs[3] < 2.5  # verification + one MTP depth and the head per draft
+    # decision 24's top-6 of 160 touches more distinct experts per verified token: drafts cost a little more
+    ref_costs = [moe_verify_cost(ref, k) for k in range(4)]
+    assert ref_costs[0] == 1.0 and all(r > c for r, c in zip(ref_costs[1:], costs[1:])) and ref_costs[3] < 2.7
 
 
 def test_policy_maximises_expected_tokens_per_unit_cost():

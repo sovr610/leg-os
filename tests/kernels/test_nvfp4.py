@@ -115,10 +115,11 @@ def test_capacity_accounts_for_nvfp4_experts():
     m = build_manifest(cfg)
     q = cap.quantized_weight_bytes(cfg, m)
     routed = m.resident["routed_experts"]
-    assert q["routed_experts"] == pytest.approx(routed * 0.5625 + 4 * 3 * 48 * 64)
-    assert q["routers"] == 48 * 64 * 4096 * 4  # router kept in FP32
+    E = cfg.moe.routed_experts  # 160 (decision 24)
+    assert q["routed_experts"] == pytest.approx(routed * 0.5625 + 4 * 3 * 48 * E)
+    assert q["routers"] == 48 * E * 4096 * 4  # router kept in FP32
     assert q["total"] == pytest.approx(q["routed_experts"] + q["routers"] + q["other"])
-    assert q["saving"] == pytest.approx(m.total * 2 - q["total"]) and 35e9 < q["total"] < 45e9  # vs ~125 GB BF16
+    assert q["saving"] == pytest.approx(m.total * 2 - q["total"]) and 35e9 < q["total"] < 45e9  # vs ~129 GB BF16
     bf16 = cap.sessions_per_deployment(cfg, m.total, 1, 80e9, 32768)
     fp4 = cap.sessions_per_deployment(cfg, m.total, 1, 80e9, 32768, weights=q["total"])
     assert fp4 > bf16 == 0  # BF16 weights alone exceed one 80 GB GPU; NVFP4 experts leave room for sessions

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from m63_omni.config import ConfigError, load_config, reference, tiny
+from m63_omni.config import ConfigError, blueprint, load_config, reference, tiny
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -18,7 +18,14 @@ def test_reference_shape_matches_blueprint():
     c = reference()
     assert c.layer_kinds() == ["gdn", "gdn", "gdn", "gated_gqa"] * 12
     assert c.memory_anchor_indices() == [15, 31, 47]
-    assert (c.moe.routed_experts, c.moe.shared_experts, c.moe.top_k, c.moe.expert_hidden) == (64, 1, 2, 1536)
+    # decision 24: DeepSeek-V4.1-style MoE at the blueprint's budget (the blueprint's own is blueprint())
+    assert (c.moe.routed_experts, c.moe.shared_experts, c.moe.top_k, c.moe.expert_hidden) == (160, 1, 6, 640)
+    assert (c.moe.router, c.moe.routed_scaling_factor, c.moe.balance_loss, c.moe.ffn_clamp) == (
+        "normalized_sqrt_softplus_with_load_bias", 1.5, "sequence", 10.0)
+    assert c.moe.modality_bias and c.moe.max_nodes_per_token * c.moe.experts_per_node == c.moe.routed_experts
+    b = blueprint().moe
+    assert (b.routed_experts, b.shared_experts, b.top_k, b.expert_hidden, b.router) == (
+        64, 1, 2, 1536, "normalized_sigmoid_with_load_bias")
     assert (c.attention.query_heads, c.attention.kv_heads, c.attention.head_dim, c.attention.rotary_dims) == (32, 8, 128, 32)
 
 

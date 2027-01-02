@@ -27,14 +27,19 @@ attention:
   rotary_dims: 32
   qk_norm: true
   output_gate: true
-moe:
-  routed_experts: 64
+moe:  # DeepSeek-V4.1-Flash's MoE at this model's budget (docs/IMPLEMENTATION.md decision 24)
+  routed_experts: 160  # fine-grained experts, top-6 + 1 shared as wide as one routed expert
   shared_experts: 1
-  top_k: 2
-  expert_hidden: 1536
+  top_k: 6
+  expert_hidden: 640  # 160 x 640 top-6 keeps the blueprint 64 x 1536 top-2 active parameters (-1%)
   activation: swiglu
-  router: normalized_sigmoid_with_load_bias
-  max_nodes_per_token: 2
+  router: normalized_sqrt_softplus_with_load_bias  # Sqrt(Softplus) affinities (DeepSeek-V4)
+  experts_per_node: 20
+  max_nodes_per_token: 8  # no node limit (DeepSeek-V4)
+  routed_scaling_factor: 1.5
+  balance_loss: sequence  # aux-loss-free bias (rate 0.001) + a slight sequence-wise loss (0.0001)
+  modality_bias: true  # vision and audio positions select with their own biases (DeepSeek-V4.1's image bias)
+  ffn_clamp: 10.0  # SwiGLU clamp (DeepSeek-V4)
   token_dropping: false
 memory:
   enabled: true

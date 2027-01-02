@@ -92,10 +92,11 @@ def test_isoactive_arms_match_kda_on_the_base_they_run_on(base_file):
     if base_file == "proxy_faithful.yaml":  # already 0.5x: the half arm is the kda arm, the 1x arm is grouped heads
         assert cands["kda_width_half"].cfg.fingerprint() == cands["kda"].cfg.fingerprint()
         assert cands["kda_gva1x"].cfg.gdn.value_heads == 8 and cands["kda_gva1x"].cfg.gdn.heads == 4
-        assert cands["kda_gva2x_isoactive"].cfg.moe.expert_hidden < cands["kda_gva1x_isoactive"].cfg.moe.expert_hidden < 384
+        assert (cands["kda_gva2x_isoactive"].cfg.moe.expert_hidden < cands["kda_gva1x_isoactive"].cfg.moe.expert_hidden
+                < base.moe.expert_hidden)
     else:  # proxy_1b3 runs 1x: the stand-alone expert widths are its solutions, and the 1x arm is the kda arm
-        assert cands["kda_width_half_isoactive"].cfg.moe.expert_hidden == 1208
-        assert cands["kda_gva2x_isoactive"].cfg.moe.expert_hidden == 832
+        assert cands["kda_width_half_isoactive"].cfg.moe.expert_hidden == 528
+        assert cands["kda_gva2x_isoactive"].cfg.moe.expert_hidden == 368
         assert cands["kda_gva1x"].cfg.fingerprint() == cands["kda"].cfg.fingerprint()
 
 
@@ -132,7 +133,7 @@ def test_tournament_directives_are_validated_and_ignored_by_the_loader(tmp_path)
     for p in sorted(VARIANTS.glob("*.yaml")):
         variant_directives(p)  # every shipped directive is valid
     assert variant_directives(VARIANTS / "kda_gva2x_isoactive.yaml") == {"match_active": "kda"}
-    assert load_config(VARIANTS / "kda_gva2x_isoactive.yaml").moe.expert_hidden == 832  # stand-alone: proxy_1b3 value
+    assert load_config(VARIANTS / "kda_gva2x_isoactive.yaml").moe.expert_hidden == 368  # stand-alone: proxy_1b3 value
     bad = tmp_path / "bad.yaml"
     bad.write_text("tournament: {match_activ: kda}\n")
     with pytest.raises(ValueError, match="tournament directives"):

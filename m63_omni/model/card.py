@@ -6,7 +6,7 @@ number is computed from the config and the code-generated parameter manifest.
 
 from __future__ import annotations
 
-from ..config import GATED_GQA, GDN, KDA, M63Config
+from ..config import GATED_GQA, GDN, KDA, SQRT_SOFTPLUS_ROUTER, M63Config
 from ..runtime import capacity as cap
 from .manifest import BLUEPRINT_REFERENCE, ParameterManifest, build_manifest
 
@@ -38,7 +38,12 @@ def model_card(cfg: M63Config, manifest: ParameterManifest | None = None) -> dic
                 "expert_hidden": cfg.moe.expert_hidden, "token_dropping": cfg.moe.token_dropping,
                 "latent_dim": cfg.moe_latent_dim(), "latent_norm": cfg.moe.latent_norm,
                 "first_dense_layers": cfg.moe.first_dense_layers,
-                "dense_ffn_hidden": cfg.dense_ffn_hidden() if cfg.moe.first_dense_layers else 0},
+                "dense_ffn_hidden": cfg.dense_ffn_hidden() if cfg.moe.first_dense_layers else 0,
+                "router": cfg.moe.router, "routed_scaling_factor": cfg.moe.routed_scaling_factor,
+                "balance_loss": cfg.moe.balance_loss, "modality_bias": cfg.moe.modality_bias,
+                "ffn_clamp": cfg.moe.ffn_clamp,
+                "nodes": cfg.moe.routed_experts // cfg.moe.experts_per_node,
+                "max_nodes_per_token": cfg.moe.max_nodes_per_token},
         "residual": {"kind": cfg.model.residual,
                      "bytes_per_token_bf16": cap.residual_stream_bytes_per_token(cfg, loop_passes=cfg.default_loop_passes()),
                      **({"blocks": cfg.model.residual_blocks} if cfg.model.residual == "block_attnres" else {}),
@@ -183,7 +188,16 @@ def model_card_markdown(cfg: M63Config) -> str:
         f"({c['backbone']['gdn_layers']} GDN, "
         + (f"{c['backbone']['kda_layers']} KDA, " if c["backbone"]["kda_layers"] else "")
         + f"{c['backbone']['attention_layers']} gated GQA)",
-        f"- MoE: {c['moe']['routed']} routed + {c['moe']['shared']} shared, top-{c['moe']['top_k']}, dropless"
+        f"- MoE: {c['moe']['routed']} x {c['moe']['expert_hidden']} routed + {c['moe']['shared']} shared, "
+        f"top-{c['moe']['top_k']}, dropless; "
+        + ("Sqrt(Softplus)" if c["moe"]["router"] == SQRT_SOFTPLUS_ROUTER else "sigmoid")
+        + f" router, normalised top-k weights x {c['moe']['routed_scaling_factor']:g}, bias balancing"
+        + (" with vision and audio biases" if c["moe"]["modality_bias"] else "")
+        + f" and a {c['moe']['balance_loss']}-wise balance loss"
+        + (", no node limit" if c["moe"]["max_nodes_per_token"] >= c["moe"]["nodes"] else
+           f", at most {c['moe']['max_nodes_per_token']} of {c['moe']['nodes']} nodes per token"
+           + (f" (never binding at top-{c['moe']['top_k']})" if c["moe"]["top_k"] <= c["moe"]["max_nodes_per_token"] else ""))
+        + (f", SwiGLU clamp {c['moe']['ffn_clamp']:g}" if c["moe"]["ffn_clamp"] else "")
         + (f"; routed experts in a {c['moe']['latent_dim']}-wide latent (LatentMoE"
            + (", RMSNorm" if c["moe"]["latent_norm"] == "rmsnorm" else "") + ")" if c["moe"]["latent_dim"] else "")
         + (f"; first {c['moe']['first_dense_layers']} layer(s) dense (FFN {c['moe']['dense_ffn_hidden']})"

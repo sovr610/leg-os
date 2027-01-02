@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from m63_omni.config import ConfigError, GDNConfig, load_config, reference, tiny
+from m63_omni.train.tournament import ISOACTIVE_TOLERANCE
 from m63_omni.model.gdn import GatedDeltaNet
 from m63_omni.model.kda import KimiDeltaAttention
 from m63_omni.model.m63 import M63Omni
@@ -115,7 +116,7 @@ def test_full_scale_width_costs_match_the_research():
     extra = m_wide.active_excl_head - m_rec.active_excl_head
     assert 0.55e9 < extra < 0.7e9
     assert abs(m_iso.active_excl_head - m_rec.active_excl_head) < 2e6  # iso-active within 2M
-    assert 1150 < iso.moe.expert_hidden < 1200  # the research's "about 1190"
+    assert iso.moe.expert_hidden == 488  # decision 24's 640-wide experts (the blueprint's 1536 -> ~1190, §4.1)
     assert cap.gdn_state_bytes(rec) == 18 * MiB and cap.gdn_state_bytes(wide) == 36 * MiB
     assert cap.gdn_state_bytes(wide, 4) == 72 * MiB  # FP32 serving state
     f_rec, f_wide = cap.serving_footprint(rec, 131072), cap.serving_footprint(wide, 131072)
@@ -132,7 +133,7 @@ def test_width_arms_on_the_proxy_are_iso_active():
         un = build_manifest(load_config(ROOT / "configs" / "tournament" / f"{name}.yaml")).active_excl_head
         iso = build_manifest(load_config(ROOT / "configs" / "tournament" / f"{name}_isoactive.yaml")).active_excl_head
         assert sign * (un - ref) > 0.1 * ref  # the un-trimmed arm moves active parameters by > 10%
-        assert abs(iso - ref) < 2e-3 * ref, name  # within 0.2% (expert widths kept at multiples of 8)
+        assert abs(iso - ref) < ISOACTIVE_TOLERANCE * ref, name  # widths at multiples of 8: a step is 1.2% at top-6 + 1
     widths = {n: load_config(ROOT / "configs" / "tournament" / f"{n}.yaml").gdn for n in ("kda_width_half", "kda", "kda_gva2x")}
     assert [w.inner_width / 1024 for w in widths.values()] == [0.5, 1.0, 2.0]
     assert widths["kda_gva2x"].heads == 8 and widths["kda_gva2x"].num_value_heads == 16

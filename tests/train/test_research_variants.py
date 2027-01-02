@@ -10,7 +10,7 @@ from m63_omni.train.tournament import build_candidates, run_tournament
 
 ROOT = Path(__file__).resolve().parents[2]
 VARIANTS = ROOT / "configs" / "tournament"
-ARMS = ("residual_block_attnres", "residual_gated_r128", "residual_mhc4", "gatednorm", "moe_fine_128x192_top4", "moe_latent_a4",
+ARMS = ("residual_block_attnres", "residual_gated_r128", "residual_mhc4", "gatednorm", "moe_router_v3", "moe_blueprint_top2", "moe_latent_a4",
         "moe_latent_a2", "moe_total_1p5x", "moe_total_2x", "first_block_dense", "ngram_l2", "ngram_l2_multibranch",
         "loop_smelt", "trust_aside_rotate", "trust_additive", "loop_smelt_control", "residual_gated_r64")
 

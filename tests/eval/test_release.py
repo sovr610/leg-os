@@ -100,12 +100,12 @@ def test_agent_suite_detects_each_disabled_security_layer(monkeypatch):
 def test_token_drop_gate_detects_a_dropping_kernel(monkeypatch):
     good = moe_kernels.IMPLEMENTATIONS["grouped"]
 
-    def dropping(x, idx, w, *ws):  # silently drops every token past a capacity of 4 per expert
+    def dropping(x, idx, w, *ws, **kw):  # silently drops every token past a capacity of 4 per expert
         keep = torch.zeros_like(idx, dtype=torch.bool)
         for e in range(ws[0].shape[0]):
             pos = (idx == e).nonzero()[:4]
             keep[pos[:, 0], pos[:, 1]] = True
-        return good(x, idx, w * keep, *ws)
+        return good(x, idx, w * keep, *ws, **kw)  # kw: the SwiGLU clamp, on by default (decision 24)
 
     monkeypatch.setitem(moe_kernels.IMPLEMENTATIONS, "grouped", dropping)
     checks = release.check_token_drops(tiny())

@@ -112,8 +112,9 @@ makes no capability claims**.
     `t+j+1`; drafting uses one trained depth per token, and `draft_tokens ≤ mtp.layers` is
     validated. `full.yaml` therefore drafts 1 token; drafting 2 needs `mtp.layers: 2` (optionally
     `share_weights: true`).
-14. **Node-limited routing** is skipped when `top_k ≤ max_nodes_per_token` (the reference top-2 /
-    2 nodes), where it provably cannot change a selection.
+14. **Node-limited routing** is skipped when `top_k ≤ max_nodes_per_token` (the blueprint's top-2 /
+    2 nodes), where it provably cannot change a selection. The reference now routes with no node limit
+    (decision 24); the limit stays available.
 15. **KDA.** The `kda` kind reads its shape from the `gdn` section (same state, conv, and chunk), with
     the channel-wise forget gate and sigmoid output gate as rank-`key_dim` projections (Kimi Linear);
     at reference shape the 36 mixers hold 1.268B parameters vs 1.516B for GDN. The chunked kernel
@@ -183,7 +184,8 @@ makes no capability claims**.
     New configs:
     * `configs/proxy_faithful.yaml`: the full model's MoE activation ratio (4.6%), granularity (5.3) and
       recurrent width (0.5× hidden);
-    * tournament variants `kda_k3_decay`, `ffn_clamp10`, `untied_embeddings`, `gdn_sigmoid_gate`.
+    * tournament variants `kda_k3_decay`, `ffn_clamp10` (the clamp became the default in decision 24; the
+      variant is now `ffn_clamp_off`), `untied_embeddings`, `gdn_sigmoid_gate`.
 
     `configs/recommended.yaml` now also unties embeddings, bounds the KDA decay at −5, clamps SwiGLU at 10, and
     trains 2 shared-weight MTP depths (drafting 1).
@@ -379,7 +381,8 @@ makes no capability claims**.
         RMSNorm; all four MoE kernels compute the same function.
       - **Dense layers.** `moe.first_dense_layers` puts dense FFNs in the first layers. Router statistics
         and alarms then index MoE layers only.
-      - **Geometry arms.** 128×192 top-4 and 1.5×/2× total parameters.
+      - **Geometry arms.** 1.5×/2× total parameters. The 128×192 top-4 arm was retired when the
+        reference adopted finer experts (decision 24).
       - **N-gram embedding.** `ngram:` (`model/ngram.py`) is Engram-style in extra-parameter mode: hashed
         tables, a sigmoid gate, a zero-initialised dilated causal conv, added before `ngram.layer`. Tables
         are resident, not active, and not weight-decayed. `HybridCache.ngram` keeps the token and conv
@@ -575,6 +578,58 @@ makes no capability claims**.
       - Every planned AV window gets its marker pair.
       - Chunked ingestion sizes the interval for its most expensive segment.
 
+24. **DeepSeek-V4.1-style MoE at this model's budget** (`model/moe.py`, `configs/full.yaml`; tests in
+    `tests/model/test_moe_deepseek.py`). The reference MoE follows DeepSeek-V4.1-Flash. Sources: its
+    `config.json` and inference code, and the DeepSeek-V4 report §2.1, §4.2; the V4.1 report PDF could not be
+    read here. The model keeps its own size: "Flash" is DeepSeek's smaller model, not a different MoE.
+    * **Layout.**
+      - Every layer is MoE, with 1 shared expert as wide as a routed expert plus 160 routed experts of
+        width 640, top-6.
+      - This keeps the blueprint's 64 × 1536 top-2 + 1 × 1536 active parameters (4.91B vs 4.97B, excl.
+        head) and routed parameters (+4%). The reference is 64.4B resident instead of 62.5B.
+      - DeepSeek's own relative width (2304 at d = 5120) would need about twice the active parameters at
+        top-6, so the experts are finer than DeepSeek's. Ling granularity is 12.8 (blueprint 5.3,
+        DeepSeek-V4.1 4.4). The research's §5 granularity estimate (about +6% compute-equivalent near
+        G = 11 at fixed parameters) is in this direction.
+      - The proxies and the pilot use the same layout at their own budgets:
+        - `proxy_faithful`: 160 × 160, the full model's ratios;
+        - `proxy_1b3`: 40 × 448;
+        - `pilot`: 40 × 1216.
+    * **Router.**
+      - Affinities are Sqrt(Softplus(x)) (DeepSeek-V4), not Sigmoid(x) (DeepSeek-V3, still `moe.router`).
+      - The top-6 is taken over affinity + bias.
+      - Weights are the unbiased affinities, normalised over the chosen experts, times 1.5.
+      - There is no node limit (DeepSeek-V4 removed it); the 8-node expert-parallel layout is kept.
+    * **Balancing.**
+      - The auxiliary-loss-free bias (rate 0.001) is as before.
+      - The slight balance loss (weight 0.0001) is now computed per sequence and averaged, as DeepSeek-V3/V4
+        do. Before, it was computed over the batch, although the research note said it matched.
+      - `moe.modality_bias` gives vision (image, video) and audio positions their own selection biases,
+        each updated from its own loads, after DeepSeek-V4.1's separate image-span bias. Text, tool and
+        memory positions use the original bias, and no bias scales an output.
+    * **Stability.** The SwiGLU clamp at 10 (DeepSeek-V4) is now the default.
+    * **Not adopted.**
+      - Hash routing of the first layers: DeepSeek-V4 used it, V4.1 dropped it for Engram. This repository's
+        Engram-style n-gram embedding is `ngram:`, off by default.
+      - The MoE inside V4.1's DSpark drafter: 128 experts, top-3. The MTP layer here stays dense.
+      - MXFP4 quantisation-aware expert training: only NVFP4 post-training quantisation is simulated here.
+      - Anticipatory Routing: an on-spike remedy in DeepSeek-V4's training, not an architecture change.
+    * **Costs.**
+      - Each token now goes to 6 experts instead of 2. Expert-parallel dispatch and combine traffic per
+        token triples (6 × 4096 vs 2 × 4096 values).
+      - Batch-1 decode reads 25% more routed-expert weights per layer: 6 × 640 vs 2 × 1536 columns.
+      - MTP verification touches more distinct experts per verified token. Three drafts cost 2.55 single-token
+        forwards instead of 2.32 (`moe_verify_cost`), so `mtp.adaptive_draft` drafts a little less.
+      - Router parameters grow from 12.6M to 31.5M.
+      - Training compute is unchanged to within 1%.
+    * **Comparison.**
+      - `blueprint()` and `config.BLUEPRINT_MOE` keep the blueprint's MoE, and the manifest gate still
+        reproduces its 62.48B table.
+      - Two proxy-tournament control arms let the change be ranked:
+        - `moe_router_v3`: DeepSeek-V3 routing on the new layout;
+        - `moe_blueprint_top2`: the blueprint's whole MoE at `proxy_faithful` width.
+      - Nothing here has been trained: the layout follows DeepSeek, and neither control arm has been run.
+
 ## Design review
 
 [`IMPROVEMENTS.md`](IMPROVEMENTS.md) is a researched review of the architecture, data, training
@@ -588,7 +643,8 @@ places in this code where the research says a default or scope should change, wi
 low-risk ones are implemented (decision 19); the rest are larger pieces of work, listed there. Its §9
 control-plane security rules are implemented as decision 20, and the code items of its §14 roadmap as
 decision 21 (status per item in its §14). A codebase-wide bug scan (January 2027) found and fixed 93 reproduced
-defects; decisions 22 and 23 record the rules it changed.
+defects; decisions 22 and 23 record the rules it changed. Decision 24 replaces the blueprint's MoE with a
+DeepSeek-V4.1-style one at the same budget.
 
 ## Not implemented here (next steps on the build program)
 

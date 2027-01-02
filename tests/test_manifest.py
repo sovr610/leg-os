@@ -1,11 +1,12 @@
-"""Step 1 gate: the manifest reproduces the 62.48B reference when instantiated at full shape (§3, §12)."""
+"""Step 1 gate: the manifest reproduces the blueprint's 62.48B reference when instantiated at full shape (§3, §12),
+and counts the DeepSeek-V4.1-style reference MoE (decision 24) in closed form."""
 
 from pathlib import Path
 
 import pytest
 import torch
 
-from m63_omni.config import load_config, reference, tiny
+from m63_omni.config import blueprint, load_config, reference, tiny
 from m63_omni.model.card import model_card, model_card_markdown
 from m63_omni.model.m63 import M63Omni
 from m63_omni.model.manifest import BLUEPRINT_REFERENCE, analytic_backbone, build_manifest
@@ -15,7 +16,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 @pytest.fixture(scope="module")
 def full():
-    return build_manifest(reference())
+    """The blueprint's own configuration (its MoE), whose table the manifest must reproduce."""
+    return build_manifest(blueprint())
 
 
 def test_total_and_active_match_blueprint(full):
@@ -36,10 +38,25 @@ def test_encoders_and_mtp_close_to_reference(full):
 
 
 def test_module_counts_equal_closed_form(full):
-    a = analytic_backbone(reference())
+    a = analytic_backbone(blueprint())
     for k in ("routed_experts", "shared_experts", "gdn_mixers", "gqa_mixers", "embedding"):
         assert full.resident[k] == a[k], k
     assert full.resident["routed_experts"] == 48 * 64 * 3 * 4096 * 1536
+
+
+def test_the_reference_moe_keeps_the_blueprint_budget(full):
+    """Decision 24: 160 x 640 top-6 + 1 x 640 shared in every layer, within 1% of the blueprint's active parameters
+    and 4% of its routed parameters (DeepSeek-V4.1's layout at this model's size, not a smaller model)."""
+    ref = build_manifest(reference())
+    a = analytic_backbone(reference())
+    for k in ("routed_experts", "shared_experts", "gdn_mixers", "gqa_mixers", "embedding"):
+        assert ref.resident[k] == a[k], k
+    assert ref.resident["routed_experts"] == 48 * 160 * 3 * 4096 * 640
+    assert ref.resident["shared_experts"] == 48 * 3 * 4096 * 640
+    assert ref.resident["routers_memory"] - full.resident["routers_memory"] == 48 * (160 - 64) * 4096  # wider routers
+    assert ref.active_excl_head == pytest.approx(full.active_excl_head, rel=0.015)
+    assert ref.resident["routed_experts"] == pytest.approx(full.resident["routed_experts"], rel=0.05)
+    assert ref.total == pytest.approx(full.total, rel=0.035)
 
 
 def test_manifest_counts_real_instantiated_model():

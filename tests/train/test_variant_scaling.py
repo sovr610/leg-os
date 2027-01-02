@@ -25,7 +25,7 @@ def test_scale_multiplies_the_parent_values_before_the_explicit_keys(tmp_path):
                                    "routed_scaling_factor: 2}, attention: {kv_heads: 0.5}}\nmoe: {top_k: 3}\n")
     c = load_config(p)
     assert (c.moe.routed_experts, c.moe.expert_hidden, c.moe.top_k, c.attention.kv_heads) == (16, 16, 3, 1)
-    assert isinstance(c.moe.expert_hidden, int) and c.moe.routed_scaling_factor == 2.0
+    assert isinstance(c.moe.expert_hidden, int) and c.moe.routed_scaling_factor == 2 * tiny().moe.routed_scaling_factor
     no_parent = load_config(_write(tmp_path, "r.yaml", "scale: {moe: {routed_experts: 2, experts_per_node: 2}}\n"))
     assert no_parent.moe.routed_experts == 2 * reference().moe.routed_experts  # relative to the reference defaults
     assert no_parent.model == reference().model
@@ -56,7 +56,8 @@ def test_scale_and_explicit_value_for_the_same_key_is_rejected(tmp_path):
     with pytest.raises(ConfigError, match="v.yaml: scale"):
         load_config(_write(tmp_path, "v.yaml", "extends: base.yaml\nscale: {moe: {top_k: 2}}\nmoe: {top_k: 4}\n"))
     with pytest.raises(ConfigError, match="node-limited"):  # the scaled config is validated like any other
-        load_config(_write(tmp_path, "w.yaml", "extends: base.yaml\nscale: {moe: {top_k: 3}}\n"))
+        load_config(_write(tmp_path, "w.yaml", "extends: base.yaml\nmoe: {max_nodes_per_token: 1}\n"
+                                               "scale: {moe: {top_k: 2}}\n"))
 
 
 def test_build_candidates_applies_scale_to_the_run_base():
@@ -99,22 +100,25 @@ def test_gated_residual_arms_state_their_proxy_cost():
 
 def test_latent_arms_follow_track_b():
     a4, a2 = load_config(VARIANTS / "moe_latent_a4.yaml"), load_config(VARIANTS / "moe_latent_a2.yaml")
-    assert (a4.moe_latent_dim(), a4.moe.routed_experts, a4.moe.expert_hidden, a4.moe.top_k) == (256, 256, 384, 8)
-    assert a4.moe.latent_norm == "rmsnorm" and a4.moe.routed_scaling_factor == 1.0  # inert under the norm
-    assert (a2.moe_latent_dim(), a2.moe.routed_experts, a2.moe.expert_hidden, a2.moe.top_k) == (512, 128, 384, 4)
+    assert (a4.moe_latent_dim(), a4.moe.routed_experts, a4.moe.expert_hidden, a4.moe.top_k) == (256, 640, 160, 24)
+    assert a4.moe.latent_norm == "rmsnorm" and a4.moe.routed_scaling_factor == 1.5  # the base's; inert under the norm
+    assert (a2.moe_latent_dim(), a2.moe.routed_experts, a2.moe.expert_hidden, a2.moe.top_k) == (512, 320, 160, 12)
     assert a2.moe.latent_norm == "none" and a2.moe.routed_scaling_factor == 2.5  # Track B §4.2: a2 has no norm
 
 
 def test_calibration_notes_flag_absolute_values_written_for_another_base():
     t = tiny()
     by = {c.name: c for c in build_candidates(t, [VARIANTS / f"{n}.yaml" for n in
-                                                   ("residual_gated_r128", "moe_fine_128x192_top4", "moe_total_2x",
+                                                   ("residual_gated_r128", "moe_total_1p5x", "moe_total_2x",
                                                     "loop_smelt", "top4", "untied_embeddings")])}
     cache: dict = {}
     (note,) = candidate_calibration(by["residual_gated_r128"], cache)
-    assert "written for proxy_1b3.yaml" in note and "active parameters per token +453.6% here vs +16.5% there" in note
-    for name in ("moe_fine_128x192_top4", "moe_total_2x", "loop_smelt", "top4", "untied_embeddings"):
+    assert "written for proxy_1b3.yaml" in note and "active parameters per token +453.6% here vs +16.2% there" in note
+    for name in ("moe_total_1p5x", "moe_total_2x", "loop_smelt", "untied_embeddings"):
         assert candidate_calibration(by[name], cache) == [], name  # ratios carry over, or the effect agrees
+    # top4 is absolute: fewer experts than proxy_1b3's top-6 there, more than tiny's top-2 here
+    (top4,) = candidate_calibration(by["top4"], cache)
+    assert "active parameters per token +37.5% here vs -18.8% there" in top4
     proxy = load_config(ROOT / "configs" / "proxy_1b3.yaml")
     (own,) = build_candidates(proxy, [VARIANTS / "residual_gated_r128.yaml"])
     assert candidate_calibration(own) == []  # on its own base there is nothing to note

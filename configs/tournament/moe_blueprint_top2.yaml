@@ -1,0 +1,9 @@
+# Control arm for decision 24: the blueprint's whole MoE, the layout the DeepSeek-V4.1-style MoE replaced. 64
+# experts top-2 + 1 shared (granularity 5.3, activation 4.6%), 8 experts per node with at most 2 nodes per
+# token, and DeepSeek-V3 routing (as moe_router_v3). Absolute values at proxy_faithful's width (64 x 384, iso-active
+# with the new 160 x 160 top-6 +1): a scale: section cannot express 160 -> 64 on every base. Decision-grade on
+# --base configs/proxy_faithful.yaml.
+extends: ../proxy_faithful.yaml
+moe: {routed_experts: 64, top_k: 2, expert_hidden: 384, experts_per_node: 8, max_nodes_per_token: 2,
+      router: normalized_sigmoid_with_load_bias, routed_scaling_factor: 1.0, balance_loss: batch, modality_bias: false,
+      ffn_clamp: 0.0}

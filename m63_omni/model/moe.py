@@ -1,10 +1,13 @@
-"""Sparse MoE FFN with shared expert and bias-balanced sigmoid router (§4, §7).
+"""Sparse MoE FFN with shared expert and bias-balanced router (§4, §7; DeepSeek-V4.1-style, decision 24).
 
-Router: ``s = sigmoid(W h)`` in FP32. Selection uses the top-k of ``s + b``
-where ``b`` is a load-balancing bias (a buffer, not a gradient-trained
-parameter, checkpointed with the model). Output weights use the *original*
-affinities normalised over the selected experts, so the bias never scales
-expert outputs, then multiplied by ``routed_scaling_factor`` (1.0 by default).
+Router: ``s = sqrt(softplus(W h))`` (DeepSeek-V4 / V4.1; ``moe.router`` selects DeepSeek-V3's ``sigmoid``) in
+FP32. Selection uses the top-k of ``s + b`` where ``b`` is a load-balancing bias (a buffer, not a gradient-trained
+parameter, checkpointed with the model). With ``moe.modality_bias`` vision (image, video) and audio positions
+select with their own bias vectors, each updated from its own modality's loads (DeepSeek-V4.1 gives image-span
+tokens a separate bias); text, tool and memory positions use ``b``. Output weights use the *original*
+affinities normalised over the selected experts, so no bias ever scales expert outputs, then multiplied by
+``routed_scaling_factor`` (1.5 by default, DeepSeek-V4's value at top-6). The slight balancing loss is computed
+per sequence (DeepSeek-V3/V4) or over the whole batch (``moe.balance_loss``).
 Node-limited routing restricts each token to experts on at most
 ``max_nodes_per_token`` expert-parallel nodes. Computation is dropless.
 
@@ -29,12 +32,16 @@ import torch
 import torch.nn as nn
 
 from ..common import Modality
-from ..config import MoEConfig
+from ..config import SQRT_SOFTPLUS_ROUTER, MoEConfig
 from ..kernels.precision import acc
 from ..kernels.moe import IMPLEMENTATIONS, TokenDropError, expert_counts, latent_moe
 from .layers import SwiGLU
 
 NUM_MODALITIES = len(Modality)
+# modality -> balancing group with ``moe.modality_bias``: 0 text (text, tool, memory), 1 vision (image, video), 2 audio
+BIAS_GROUPS = ("text", "vision", "audio")
+_BIAS_GROUP = torch.tensor([{Modality.IMAGE: 1, Modality.VIDEO: 1, Modality.AUDIO: 2}.get(Modality(m), 0)
+                            for m in range(NUM_MODALITIES)], dtype=torch.long)
 
 
 def stable_topk_indices(x: torch.Tensor, k: int) -> torch.Tensor:
@@ -60,14 +67,26 @@ class Router(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.weight = nn.Parameter(torch.empty(cfg.routed_experts, d_model))
-        self.register_buffer("bias", torch.zeros(cfg.routed_experts, dtype=torch.float32))
+        self.register_buffer("bias", torch.zeros(cfg.routed_experts, dtype=torch.float32))  # text (and tool, memory)
+        if cfg.modality_bias:  # vision and audio selection biases (BIAS_GROUPS[1:])
+            self.register_buffer("media_bias", torch.zeros(len(BIAS_GROUPS) - 1, cfg.routed_experts, dtype=torch.float32))
 
-    def forward(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """h: [N, d] -> (idx [N,k], weights [N,k] fp32, affinity [N,E] fp32, logits [N,E] fp32)."""
+    def affinity(self, logits: torch.Tensor) -> torch.Tensor:
+        """Expert affinities from FP32 router logits: Sqrt(Softplus(x)) (DeepSeek-V4) or Sigmoid(x) (DeepSeek-V3)."""
+        return torch.nn.functional.softplus(logits).sqrt() if self.cfg.router == SQRT_SOFTPLUS_ROUTER else torch.sigmoid(logits)
+
+    def forward(self, h: torch.Tensor, modality_ids: Optional[torch.Tensor] = None
+                ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """h: [N, d] (``modality_ids`` [N] picks each position's selection bias) -> (idx [N,k], weights [N,k] fp32,
+        affinity [N,E] fp32, logits [N,E] fp32)."""
         cfg = self.cfg
         logits = acc(h) @ acc(self.weight).t()
-        s = torch.sigmoid(logits)
-        sel = s + self.bias
+        s = self.affinity(logits)
+        if cfg.modality_bias and modality_ids is not None:
+            table = torch.cat([self.bias.unsqueeze(0), self.media_bias])  # [groups, E]
+            sel = s + table[_BIAS_GROUP.to(modality_ids.device)[modality_ids.long().clamp(0, NUM_MODALITIES - 1)]]
+        else:
+            sel = s + self.bias
         n_nodes = cfg.routed_experts // cfg.experts_per_node
         if self.node_limited:
             per_node = sel.view(-1, n_nodes, cfg.experts_per_node)
@@ -97,17 +116,30 @@ class Router(nn.Module):
         return cfg.routed_experts // cfg.experts_per_node > cfg.max_nodes_per_token and cfg.top_k > cfg.max_nodes_per_token
 
     @torch.no_grad()
-    def update_bias(self, counts: torch.Tensor) -> None:
+    def update_bias(self, counts: torch.Tensor, modality_counts: Optional[torch.Tensor] = None) -> None:
         """Auxiliary-loss-free balancing: raise the bias of under-loaded experts (DeepSeek-V3).
 
-        A frozen router (``weight.requires_grad`` False, e.g. the QSA indexer-only warm-up) keeps its routing.
+        With ``moe.modality_bias`` and ``modality_counts`` [M, E], each bias group (text, vision, audio) moves by its
+        own modality loads, and a group with no tokens in the step keeps its bias. A frozen router
+        (``weight.requires_grad`` False, e.g. the QSA indexer-only warm-up) keeps its routing.
         """
         if not self.weight.requires_grad:
             return
-        c = counts.to(device=self.bias.device, dtype=self.bias.dtype)
-        if c.sum() <= 0:
+        rate = self.cfg.bias_update_rate
+
+        def step(bias: torch.Tensor, c: torch.Tensor) -> None:
+            c = c.to(device=bias.device, dtype=bias.dtype)
+            if c.sum() > 0:
+                bias.add_(rate * torch.sign(c.mean() - c))
+
+        if not self.cfg.modality_bias or modality_counts is None:
+            step(self.bias, counts)
             return
-        self.bias.add_(self.cfg.bias_update_rate * torch.sign(c.mean() - c))
+        by_group = torch.zeros(len(BIAS_GROUPS), counts.shape[-1], dtype=torch.float64)
+        by_group.index_add_(0, _BIAS_GROUP, modality_counts.detach().cpu().to(torch.float64))
+        step(self.bias, by_group[0])
+        for g in range(1, len(BIAS_GROUPS)):
+            step(self.media_bias[g - 1], by_group[g])
 
 
 class MoELayer(nn.Module):
@@ -145,7 +177,8 @@ class MoELayer(nn.Module):
         B, T, d = x.shape
         flat = x.reshape(-1, d)
         N = flat.shape[0]
-        idx, w, s, logits = self.router(flat)
+        mod_flat = None if modality_ids is None else modality_ids.reshape(-1)
+        idx, w, s, logits = self.router(flat, mod_flat)
         # ``clamp`` is passed only when on, so a registered kernel without clamp support keeps working
         # unclamped and fails loudly (TypeError) rather than silently ignoring a requested clamp.
         kw = {"clamp": self.cfg.ffn_clamp} if self.cfg.ffn_clamp > 0 else {}
@@ -172,11 +205,33 @@ class MoELayer(nn.Module):
         if n_valid:
             s_v = s[vmask]
             p = s_v / s_v.sum(-1, keepdim=True).clamp(min=1e-9)
-            f = counts.float() * (E / (self.cfg.top_k * n_valid))
-            aux = (f * p.mean(0)).sum()
+            if self.cfg.balance_loss == "sequence":
+                aux = _sequence_balance_loss(s, idx, vmask.view(B, T), E, self.cfg.top_k)
+            else:
+                f = counts.float() * (E / (self.cfg.top_k * n_valid))
+                aux = (f * p.mean(0)).sum()
             z = torch.logsumexp(logits[vmask], dim=-1).pow(2).mean()
             ent = -(p * p.clamp(min=1e-9).log()).sum(-1).mean()
         else:
             aux = z = ent = flat.new_zeros((), dtype=torch.float32)
         stats = RouterStats(counts, modality_counts.view(NUM_MODALITIES, E), n_valid, aux, z, ent)
         return out.view(B, T, d), stats
+
+
+def _sequence_balance_loss(s: torch.Tensor, idx: torch.Tensor, valid: torch.Tensor, E: int, k: int) -> torch.Tensor:
+    """DeepSeek-V3's sequence-wise balance loss, averaged over the rows that hold valid tokens.
+
+    For row b with T_b valid tokens: ``f_i = E / (k T_b) * #{t : i in topk(t)}`` and ``P_i = mean_t s'_{i,t}`` with
+    ``s'`` the affinities normalised over all experts; the row's loss is ``sum_i f_i P_i`` (1 when balanced).
+    ``s`` [N, E], ``idx`` [N, k], ``valid`` [B, T].
+    """
+    B, T = valid.shape
+    vm = valid.to(s.dtype)
+    n = vm.sum(1)  # [B]
+    hits = torch.zeros(B, E, dtype=s.dtype, device=s.device)
+    hits.scatter_add_(1, idx.reshape(B, T * k), vm.repeat_interleave(k, dim=1))
+    p = s / s.sum(-1, keepdim=True).clamp(min=1e-9)
+    P = (p.view(B, T, E) * vm.unsqueeze(-1)).sum(1) / n.clamp(min=1).unsqueeze(-1)
+    f = hits * (E / (k * n.clamp(min=1))).unsqueeze(-1)
+    rows = n > 0
+    return (f * P).sum(-1)[rows].mean() if rows.any() else s.new_zeros(())

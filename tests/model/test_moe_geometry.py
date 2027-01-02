@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from m63_omni.config import ConfigError, load_config, reference, tiny
+from m63_omni.config import ConfigError, blueprint, load_config, reference, tiny
 from m63_omni.kernels.moe import IMPLEMENTATIONS, latent_moe, swiglu_act
 from m63_omni.model.card import model_card_markdown
 from m63_omni.model.m63 import M63Omni
@@ -162,16 +162,16 @@ def test_manifest_and_card_account_for_latent_and_dense_layers():
         for k in ("routed_experts", "shared_experts", "dense_ffn", "moe_latent"):
             assert m.resident[k] == a[k], (over, k)
         assert m.active["moe_latent"] == m.resident["moe_latent"]  # the projections run for every token
-    full = reference().replace(moe={"latent_ratio": 4, "latent_norm": "rmsnorm", "routed_experts": 256, "top_k": 8})
-    fm, ref = build_manifest(full), build_manifest(reference())
-    # Track B's instantiation: 256 x 1536 top-8 in a 1024 latent has the reference's routed parameters and FLOPs,
+    full = blueprint().replace(moe={"latent_ratio": 4, "latent_norm": "rmsnorm", "routed_experts": 256, "top_k": 8})
+    fm, ref = build_manifest(full), build_manifest(blueprint())
+    # Track B's instantiation: 256 x 1536 top-8 in a 1024 latent has the blueprint's routed parameters and FLOPs,
     # plus 8.4M of down/up projections per layer (~0.4B)
     assert fm.resident["routed_experts"] == ref.resident["routed_experts"]
     assert fm.active["routed_experts"] == ref.active["routed_experts"]
     assert fm.resident["moe_latent"] == 48 * (2 * 4096 * 1024 + 1024)
     md = model_card_markdown(full)
     assert "1024-wide latent (LatentMoE, RMSNorm)" in md
-    assert "dense (FFN 4608)" in model_card_markdown(reference().replace(moe={"first_dense_layers": 1}))
+    assert "dense (FFN 4480)" in model_card_markdown(reference().replace(moe={"first_dense_layers": 1}))  # 7 x 640
 
 
 def test_geometry_variants_keep_the_intended_active_and_total_parameters():
@@ -181,24 +181,23 @@ def test_geometry_variants_keep_the_intended_active_and_total_parameters():
         m = build_manifest(load_config(VARIANTS / f"{name}.yaml"))
         return getattr(m, which)[key] / getattr(base, which)[key]
 
-    for name in ("moe_fine_128x192_top4", "moe_latent_a4", "moe_latent_a2", "moe_total_1p5x", "moe_total_2x"):
+    for name in ("moe_latent_a4", "moe_latent_a2", "moe_total_1p5x", "moe_total_2x"):
         assert ratio(name, "routed_experts", "active") == pytest.approx(1.0), name  # same routed FLOPs per token
-    assert ratio("moe_fine_128x192_top4", "routed_experts") == pytest.approx(1.0)
-    assert ratio("moe_fine_128x192_top4", "shared_experts") == pytest.approx(1.0)  # 2 x 192 = 1 x 384
     assert ratio("moe_latent_a4", "routed_experts") == pytest.approx(1.0)
     assert ratio("moe_latent_a2", "routed_experts") == pytest.approx(1.0)
     assert ratio("moe_total_1p5x", "routed_experts") == pytest.approx(1.5)
     assert ratio("moe_total_2x", "routed_experts") == pytest.approx(2.0)
-    fine = load_config(VARIANTS / "moe_fine_128x192_top4.yaml")
-    assert 2 * fine.model.hidden_size / fine.moe.expert_hidden == pytest.approx(10.67, abs=0.01)  # Ling G 5.3 -> 10.7
+    faithful = load_config(ROOT / "configs" / "proxy_faithful.yaml")
+    assert 2 * faithful.model.hidden_size / faithful.moe.expert_hidden == 2 * 4096 / reference().moe.expert_hidden
     lat = load_config(VARIANTS / "moe_latent_a4.yaml")
-    assert lat.moe_latent_dim() == 256 and lat.moe.top_k == 8 and lat.moe.latent_norm == "rmsnorm"
+    assert lat.moe_latent_dim() == 256 and lat.moe.top_k == 24 and lat.moe.latent_norm == "rmsnorm"
 
 
 def test_geometry_and_dense_variants_map_onto_the_tiny_base():
     from m63_omni.train.tournament import build_candidates
 
-    names = ("moe_fine_128x192_top4", "moe_latent_a4", "moe_latent_a2", "moe_total_1p5x", "moe_total_2x", "first_block_dense")
+    names = ("moe_latent_a4", "moe_latent_a2", "moe_total_1p5x", "moe_total_2x", "first_block_dense", "moe_router_v3",
+             "moe_blueprint_top2")
     by = {c.name: c.cfg for c in build_candidates(tiny(), [VARIANTS / f"{n}.yaml" for n in names])}
     assert by["moe_latent_a4"].moe_latent_dim() == 16 and by["moe_latent_a2"].moe_latent_dim() == 32  # ratios keep alpha
     assert by["first_block_dense"].moe.first_dense_layers == 1
@@ -253,9 +252,9 @@ def test_routed_scaling_factor_is_inert_under_the_latent_rmsnorm():
 
 BASES = ("tiny", "proxy_1b3", "proxy_faithful")
 #: Track B §4.2 / §5 arms: (routed total, routed active, shared total, all-to-all bytes per token) relative to the
-#: base they are applied to. Fine-grained top-4 doubles the dispatch; LatentMoE keeps it.
-GEOMETRY = {"moe_fine_128x192_top4": (1.0, 1.0, 1.0, 2.0), "moe_latent_a4": (1.0, 1.0, 1.0, 1.0),
-            "moe_latent_a2": (1.0, 1.0, 1.0, 1.0), "moe_total_1p5x": (1.5, 1.0, 1.0, 2.0), "moe_total_2x": (2.0, 1.0, 1.0, 1.0)}
+#: base they are applied to. LatentMoE keeps the dispatch bytes; more experts at the same width keep everything else.
+GEOMETRY = {"moe_latent_a4": (1.0, 1.0, 1.0, 1.0), "moe_latent_a2": (1.0, 1.0, 1.0, 1.0),
+            "moe_total_1p5x": (1.5, 1.0, 1.0, 1.0), "moe_total_2x": (2.0, 1.0, 1.0, 1.0)}
 
 
 @pytest.mark.parametrize("base_name", BASES)
@@ -277,4 +276,3 @@ def test_geometry_arms_keep_their_ratios_on_every_base(base_name):
     by = {c.name: c.cfg for c in build_candidates(base, [VARIANTS / f"{n}.yaml" for n in GEOMETRY])}
     d = base.model.hidden_size
     assert by["moe_latent_a4"].moe_latent_dim() == d // 4 and by["moe_latent_a2"].moe_latent_dim() == d // 2
-    assert 2 * d / by["moe_fine_128x192_top4"].moe.expert_hidden == 2 * (2 * d / base.moe.expert_hidden)  # granularity x2

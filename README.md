@@ -2,9 +2,9 @@
 
 A from-scratch PyTorch reference implementation of the **M63-Omni mid-tier hybrid
 multimodal orchestrator** blueprint ([`docs/blueprint.md`](docs/blueprint.md)): a
-native-multimodal, autoregressive orchestrator with ~62.5B resident and ~5.0B active
+native-multimodal, autoregressive orchestrator with ~64.4B resident and ~4.9B active
 parameters per text token, built from a 3:1 Gated DeltaNet / gated-GQA hybrid backbone,
-a 64-expert sparse MoE, bounded session-scoped neural memory, and a deterministic
+a DeepSeek-V4.1-style sparse MoE (160 experts, top-6, 1 shared), bounded session-scoped neural memory, and a deterministic
 tool-orchestration control plane.
 
 ![architecture](docs/media/architecture.png)
@@ -20,14 +20,14 @@ tool-orchestration control plane.
 
 | Package | Contents |
 |---|---|
-| `m63_omni/model` | GDN, KDA (tournament alternative), and gated-GQA mixers (optional grouped value heads, optional QSA sparse attention with dense → sparse conversion), dropless MoE with bias-balanced sigmoid router, deterministic tie-breaking and node-limited routing (optional LatentMoE and dense first layers), Titans-style memory anchors, sequential multi-depth MTP, an optional second pass over the middle layers ("think harder", off by default) or an always-on loop, residual-stream options (Block AttnRes, gated residual, mHC), a hashed n-gram embedding, per-token trust conditioning (ASIDE rotation), ViT/resampler/temporal/audio encoders (optional tubelets and an AuT-compatible audio front end with a checkpoint loader), time-aligned AV interleaving (embedding or text timestamps, any window length, optional per-frame-group stamps), the full `M63Omni` model, code-generated parameter manifest and model card |
+| `m63_omni/model` | GDN, KDA (tournament alternative), and gated-GQA mixers (optional grouped value heads, optional QSA sparse attention with dense → sparse conversion), dropless DeepSeek-V4.1-style MoE (Sqrt-Softplus router, bias balancing with separate vision and audio biases, a sequence-wise balance loss, deterministic tie-breaking; sigmoid and node-limited routing, LatentMoE and dense first layers optional), Titans-style memory anchors, sequential multi-depth MTP, an optional second pass over the middle layers ("think harder", off by default) or an always-on loop, residual-stream options (Block AttnRes, gated residual, mHC), a hashed n-gram embedding, per-token trust conditioning (ASIDE rotation), ViT/resampler/temporal/audio encoders (optional tubelets and an AuT-compatible audio front end with a checkpoint loader), time-aligned AV interleaving (embedding or text timestamps, any window length, optional per-frame-group stamps), the full `M63Omni` model, code-generated parameter manifest and model card |
 | `m63_omni/kernels` | Naive references + optimised forms: chunkwise-parallel GDN and KDA (exact segment-aware resets, grouped value heads), attention, QSA block selection, sort-based and padded-bmm grouped MoE, closed-form memory gradients, NVFP4 PTQ simulation |
 | `m63_omni/data` | Byte-level BPE + 256 reserved special IDs, exact/near dedup, decontamination with source-event holdouts, PII/quality filters, provenance ledger and immutable manifests, the ten-stage §8 pipeline, token budgeting and AV chunk planning, Stage A–D mixtures, sequence packing |
 | `m63_omni/train` | Combined objective, WSD schedule (linear or minus-sqrt decay, cosine control) and batch ramp, AdamW or Muon, reference trainer with cooldown branches and an encoder freeze schedule, checkpoint merging, exact checkpoint/resume with rolling + milestone tiers, router/numerics/spike monitors, distributed-layout validation, the proxy tournament (BPB vector, checkpoint and seed noise, end-of-decay comparison, post-SFT readout) |
 | `m63_omni/runtime` | Authoritative hash-chained event log with branches and verified deletion, sessions (governed memory writes, media ingest via the artifact store, frozen-memory generation, CoW forks, branch adoption, replay, TTL reclaim), event-log-anchored context compaction (optional), schema-guided decoding (class-trie token masks) and the `ModelPlanner` that drives the orchestrator (optional bounded reasoning slot), paged KV with copy-on-write, safety- and trust-keyed prefix cache, MTP speculative decoding with full state rollback and adaptive draft length, capacity and training-compute arithmetic |
 | `m63_omni/agent` | `m63.actions/v1` envelopes, tool registry with action classes and signed third-party contracts, deterministic control plane (static validation, permissions, idempotency, sandboxed execution, signed receipts, signed per-session manifest pins, an argument-provenance gate for egress/irreversible/privileged tools, trust that only goes down, explicit delegation), anchored edit points (`timeline.apply_edit@3`) and the `media.inspect` zoom tool, verifiers, calibrated escalation with taint-aware caps, orchestration loop |
 | `m63_omni/eval` | Bootstrap CIs and per-cohort reports, scorer self-tests, release gates, IFEval/BFCL (incl. multi-turn and executable), τ²-bench, Timeline-Bench, FrontierCutBench and EditGround scorers and the instruction-following parity gate against a text-only control, bits-per-byte suites, compaction, verbosity and termination gates, multimodal-injection and adaptive-attack evals, long-context probes, efficiency and runtime-security suites |
-| `configs/` | `full.yaml` (the blueprint §11 config), `text_control.yaml` (the parity gate's text-only control), `recommended.yaml` (the researched low-risk defaults: KDA with a lower-bounded decay, 4 KV heads, untied embeddings, SwiGLU clamp, memory off, 2 shared-weight MTP depths, text timestamps, 2-s AV windows), `long_context`, `serving`, `pilot` (10.6B/2.3B active), `proxy_1b3`, `proxy_300m`, `proxy_faithful` (keeps the full model's MoE sparsity and recurrent width), `long_context_qsa` (Stage C/D sparse-attention warm-up), `recommended_value_heads32` (+ iso-active), `aut_audio`, and 60 proxy-tournament variants (hybrid ratios, KDA, attention and KV-head arms, memory, MoE geometry and LatentMoE, residual streams, n-gram, loops, NoPE, trust conditioning, recurrent width, optimizer, batch/LR and schedule arms, multimodal encoder and timestamp arms, reasoning and compaction arms, all recommended defaults); see `IMPLEMENTATION.md` decision 21 |
+| `configs/` | `full.yaml` (the blueprint §11 config), `text_control.yaml` (the parity gate's text-only control), `recommended.yaml` (the researched low-risk defaults: KDA with a lower-bounded decay, 4 KV heads, untied embeddings, SwiGLU clamp, memory off, 2 shared-weight MTP depths, text timestamps, 2-s AV windows), `long_context`, `serving`, `pilot` (11.0B/2.3B active), `proxy_1b3`, `proxy_300m`, `proxy_faithful` (keeps the full model's MoE sparsity and recurrent width), `long_context_qsa` (Stage C/D sparse-attention warm-up), `recommended_value_heads32` (+ iso-active), `aut_audio`, and 61 proxy-tournament variants (hybrid ratios, KDA, attention and KV-head arms, memory, MoE geometry, LatentMoE and blueprint-MoE controls, residual streams, n-gram, loops, NoPE, trust conditioning, recurrent width, optimizer, batch/LR and schedule arms, multimodal encoder and timestamp arms, reasoning and compaction arms, all recommended defaults); see `IMPLEMENTATION.md` decision 21 |
 
 ## Quick start
 
@@ -83,17 +83,19 @@ parameter from code:
 
 | Component | Resident | Active per text token |
 |---|---:|---:|
-| routed experts | 57.982B | 1.812B |
-| shared experts | 0.906B | 0.906B |
+| routed experts (160 × 640, top-6) | 60.398B | 2.265B |
+| shared experts (1 × 640) | 0.377B | 0.377B |
 | GDN mixers | 1.516B | 1.516B |
 | gated GQA mixers | 0.705B | 0.705B |
 | embedding (tied) | 0.537B | 0.537B as head |
 | multimodal encoders | 0.637B | input-dependent |
 | MTP | 0.177B | 0 in ordinary decoding |
-| routers + memory | 0.026B | 0.026B |
-| **total** | **62.486B** | **4.965B (5.501B incl. head)** |
+| routers + memory | 0.045B | 0.045B |
+| **total** | **64.392B** | **4.908B (5.445B incl. head)** |
 
-Blueprint reference: 62.481B / 4.96B / 5.501B.
+Blueprint reference: 62.481B / 4.96B / 5.501B. The blueprint's own MoE (64 × 1536 top-2 + 1 × 1536,
+`config.blueprint()`) reproduces it to 0.01%; the reference replaced that MoE with a DeepSeek-V4.1-style one
+at the same active budget (`docs/IMPLEMENTATION.md` decision 24).
 
 ## Using the model
 

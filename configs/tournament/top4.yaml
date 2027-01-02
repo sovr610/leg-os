@@ -1,3 +1,3 @@
-# Router ablation: top-4.
+# Router ablation: top-4 (the base routes top-6; fewer active parameters).
 extends: ../proxy_1b3.yaml
 moe: {top_k: 4}

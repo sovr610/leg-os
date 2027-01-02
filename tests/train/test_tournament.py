@@ -34,7 +34,7 @@ def test_every_tournament_variant_maps_onto_the_tiny_base():
     assert loop.enabled and (loop.first_layer, loop.last_layer) == (1, 4)
     # 2026-12 research variants (docs/RESEARCH_2026-12.md §4-§5)
     assert by["kda_k3_decay"].gdn.kda_decay_lower_bound == -5.0 and by["kda_k3_decay"].layer_kinds().count("kda") == 6
-    assert by["ffn_clamp10"].moe.ffn_clamp == 10.0 and not by["untied_embeddings"].model.tie_embeddings
+    assert by["ffn_clamp_off"].moe.ffn_clamp == 0.0 and not by["untied_embeddings"].model.tie_embeddings
     assert by["gdn_sigmoid_gate"].gdn.output_gate_activation == "sigmoid"
     assert not rec.model.tie_embeddings and rec.gdn.kda_decay_lower_bound == -5.0 and rec.moe.ffn_clamp == 10.0
     assert rec.mtp.layers == 2 and rec.mtp.share_weights and rec.mtp.draft_tokens == 1
