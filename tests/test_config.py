@@ -87,3 +87,63 @@ def test_extends_applies_parent_first():
     assert c.model.hidden_size == 1024  # from proxy_1b3
     assert c.model.hybrid_pattern.count("gdn") == 7
     assert c.memory.anchors == (8, 16)
+
+
+@pytest.mark.parametrize("training, message", [
+    ({"peak_lr": -1e-3}, "peak_lr must be a positive"),
+    ({"peak_lr": 0.0}, "peak_lr must be a positive"),
+    ({"min_lr_ratio": -1.0}, "min_lr_ratio must be in"),
+    ({"min_lr_ratio": 3.0}, "min_lr_ratio must be in"),
+    ({"betas": [0.9]}, "betas must be two numbers"),
+    ({"betas": [0.9, 1.0]}, "betas must be two numbers"),
+    ({"betas": [0.9, "x"]}, "betas must be two numbers"),
+    ({"eps": -1.0}, "eps must be > 0"),
+    ({"weight_decay": -0.1}, "weight_decay must be >= 0"),
+    ({"seq_len": 0}, "seq_len must be >= 1"),
+    ({"clip_grad_norm": -1.0}, "clip_grad_norm must be > 0"),
+    ({"clip_grad_norm": 0.0}, "clip_grad_norm must be > 0"),  # clip_grad_norm_(max_norm=0) zeroes every gradient
+    ({"lambda_mtp": -5.0}, "loss weights must be finite and >= 0: lambda_mtp"),
+    ({"warmup_positions": -1}, "warmup_positions and batch_ramp_positions must be >= 0"),
+    ({"global_batch_tokens": 0}, "global_batch_tokens and batch_ramp_start_tokens must be >= 1"),
+])
+def test_training_hyperparameters_are_validated(training, message):
+    with pytest.raises(ConfigError, match=message):
+        tiny(training=training)
+
+
+def test_training_edge_values_that_stay_valid():
+    t = tiny(training={"warmup_positions": 0, "min_lr_ratio": 1.0, "clip_grad_norm": float("inf"), "lambda_mtp": 0.0,
+                       "betas": [0.0, 0.999], "batch_ramp_positions": 0}).training
+    assert t.warmup_positions == 0 and t.clip_grad_norm == float("inf") and t.betas == (0.0, 0.999)
+
+
+@pytest.mark.parametrize("section, key", [("moe", "top_k"), ("training", "warmup_positions"), ("model", "layers")])
+def test_bools_are_not_integers(section, key):
+    with pytest.raises(ConfigError, match=f"{section}.{key}: expected int"):
+        reference().replace(**{section: {key: True}})
+
+
+@pytest.mark.parametrize("override, message", [
+    ({"moe": {"experts_per_node": 0}}, "experts_per_node must be >= 1"),
+    ({"attention": {"kv_heads": 0}}, "kv_heads must be >= 1"),
+    ({"model": {"hybrid_pattern": []}}, "hybrid_pattern must not be empty"),
+    ({"gdn": {"heads": 0, "value_heads": 4}}, "gdn.heads must be >= 1"),
+    ({"multimodal": {"hop_ms": 0.0}}, "hop_ms must be > 0"),
+    ({"multimodal": {"audio_downsample": 0}}, "audio_downsample >= 1"),
+    ({"multimodal": {"av_chunk_ms": 2000, "audio_chunk_tokens": 0}}, "audio_chunk_tokens >= 1"),
+])
+def test_zero_divisors_are_config_errors(override, message):
+    with pytest.raises(ConfigError, match=message):  # not ZeroDivisionError
+        reference().replace(**override)
+
+
+def test_an_extends_cycle_is_a_config_error(tmp_path):
+    (tmp_path / "a.yaml").write_text("extends: b.yaml\n")
+    (tmp_path / "b.yaml").write_text("extends: a.yaml\n")
+    (tmp_path / "self.yaml").write_text("extends: self.yaml\n")
+    for name in ("a.yaml", "self.yaml"):
+        with pytest.raises(ConfigError, match="extends cycle"):
+            load_config(tmp_path / name)
+    (tmp_path / "c.yaml").write_text("extends: d.yaml\nmoe: {top_k: 1}\n")  # a plain chain still loads
+    (tmp_path / "d.yaml").write_text("training: {seed: 7}\n")
+    assert load_config(tmp_path / "c.yaml").training.seed == 7

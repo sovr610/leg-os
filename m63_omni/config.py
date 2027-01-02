@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -501,10 +502,10 @@ def _build(cls: type, data: Mapping[str, Any], path: str) -> Any:
             if not isinstance(value, bool):
                 raise ConfigError(f"{path}.{name}: expected bool")
             kwargs[name] = value
-        elif isinstance(default, int) and not isinstance(value, bool):
+        elif isinstance(default, int):
             if isinstance(value, float) and value.is_integer():
                 value = int(value)
-            if not isinstance(value, int):
+            if not isinstance(value, int) or isinstance(value, bool):  # YAML true/yes is not an integer
                 raise ConfigError(f"{path}.{name}: expected int")
             kwargs[name] = value
         elif isinstance(default, float):
@@ -557,19 +558,27 @@ def match_active_reference(path: str | Path) -> Path | None:
 def load_config(path: str | Path) -> M63Config:
     """Load a YAML/JSON config as a strict override of the reference defaults.
 
-    A top-level ``extends: other.yaml`` key (relative to the file) is applied first. A top-level ``scale:``
-    section multiplies values of that parent (:func:`apply_scale`) before the file's explicit keys are merged.
+    A top-level ``extends: other.yaml`` key (relative to the file) is applied first (an ``extends`` cycle is a
+    :class:`ConfigError`). A top-level ``scale:`` section multiplies values of that parent (:func:`apply_scale`)
+    before the file's explicit keys are merged.
     A top-level ``tournament:`` mapping holds proxy-tournament directives (``train/tournament.py``, e.g.
     ``match_active``): it is validated (:func:`tournament_directives`) and otherwise ignored here.
     """
-    path = Path(path)
+    return _load_config(Path(path), ())
+
+
+def _load_config(path: Path, chain: tuple[Path, ...]) -> M63Config:
+    """:func:`load_config` with the files already on the ``extends`` chain, so a cycle is a ConfigError."""
+    key = path.resolve()
+    if key in chain:
+        raise ConfigError(f"{path}: extends cycle: " + " -> ".join(str(p) for p in (*chain, key)))
     data = _read(path)
     base: dict[str, Any] = {}
     tournament_directives(data, path)
     data.pop("tournament", None)
     parent = data.pop("extends", None)
     if parent is not None:
-        base = load_config(path.parent / parent).to_dict()
+        base = _load_config(path.parent / parent, (*chain, key)).to_dict()
     if "scale" in data:
         return from_dict(merge_overrides(base or from_dict({}).to_dict(), data, where=f"{path.name}: scale"))
     return from_dict(_deep_merge(base, data))
@@ -639,6 +648,15 @@ def _read(path: Path) -> dict[str, Any]:
 # ------------------------------------------------------------------- validation
 def validate(cfg: M63Config) -> None:
     m, g, a, moe, mem = cfg.model, cfg.gdn, cfg.attention, cfg.moe, cfg.memory
+    # divisors the rules below use: a zero here is reported, never a ZeroDivisionError
+    shape = [msg for bad, msg in (
+        (not m.hybrid_pattern, "model.hybrid_pattern must not be empty"),
+        (g.heads < 1, "gdn.heads must be >= 1"),
+        (a.kv_heads < 1, "attention.kv_heads must be >= 1"),
+        (moe.experts_per_node < 1, "moe.experts_per_node must be >= 1"),
+    ) if bad]
+    if shape:
+        raise ConfigError("; ".join(shape))
     errs: list[str] = []
     if any(k not in MIXER_KINDS for k in m.hybrid_pattern):
         errs.append(f"hybrid_pattern entries must be in {MIXER_KINDS}")
@@ -804,10 +822,13 @@ def validate(cfg: M63Config) -> None:
     errs += _validate_training(cfg.training)
     mm = cfg.multimodal
     if mm.enabled:
-        frames_per_sec = 1000.0 / mm.hop_ms
-        derived = frames_per_sec / mm.audio_downsample
-        if abs(derived - mm.audio_tokens_per_second) > 1e-6:
-            errs.append(f"audio_tokens_per_second {mm.audio_tokens_per_second} != derived {derived}")
+        if not mm.hop_ms > 0 or mm.audio_downsample < 1:
+            errs.append("multimodal.hop_ms must be > 0 and multimodal.audio_downsample >= 1")
+        else:
+            frames_per_sec = 1000.0 / mm.hop_ms
+            derived = frames_per_sec / mm.audio_downsample
+            if abs(derived - mm.audio_tokens_per_second) > 1e-6:
+                errs.append(f"audio_tokens_per_second {mm.audio_tokens_per_second} != derived {derived}")
         if mm.audio_downsample & (mm.audio_downsample - 1):
             errs.append("audio_downsample must be a power of two")
         if mm.timestamp_mode not in ("embedding", "text"):
@@ -817,11 +838,15 @@ def validate(cfg: M63Config) -> None:
         if mm.av_chunk_ms < 0:
             errs.append("multimodal.av_chunk_ms must be >= 0 (0 = the audio encoder chunk)")
         elif mm.av_chunk_ms and mm.audio_attention == "chunk":
-            chunk_ms = mm.audio_chunk_tokens / mm.audio_tokens_per_second * 1000.0
-            ratio = mm.av_chunk_ms / chunk_ms
-            if abs(ratio - round(ratio)) > 1e-6 or round(ratio) < 1:
-                errs.append(f"multimodal.av_chunk_ms={mm.av_chunk_ms} is not a multiple of the {chunk_ms:g} ms audio chunk: "
-                            "chunked audio attention would see later windows; set audio_attention: causal")
+            if mm.audio_chunk_tokens < 1 or not mm.audio_tokens_per_second > 0:
+                errs.append("multimodal.av_chunk_ms with chunked audio attention needs audio_chunk_tokens >= 1 and "
+                            "audio_tokens_per_second > 0")
+            else:
+                chunk_ms = mm.audio_chunk_tokens / mm.audio_tokens_per_second * 1000.0
+                ratio = mm.av_chunk_ms / chunk_ms
+                if abs(ratio - round(ratio)) > 1e-6 or round(ratio) < 1:
+                    errs.append(f"multimodal.av_chunk_ms={mm.av_chunk_ms} is not a multiple of the {chunk_ms:g} ms audio "
+                                "chunk: chunked audio attention would see later windows; set audio_attention: causal")
         errs.extend(_validate_multimodal_research(mm))
     if errs:
         raise ConfigError("; ".join(errs))
@@ -842,6 +867,29 @@ def _validate_training(t: TrainingConfig) -> list[str]:
         errs.append(f"training.decay_shape must be one of {DECAY_SHAPES}")
     if not 0.0 <= t.decay_fraction <= 1.0:
         errs.append("training.decay_fraction must be in [0, 1]")
+    if not 0.0 < t.peak_lr < math.inf:
+        errs.append("training.peak_lr must be a positive finite number")
+    if not 0.0 <= t.min_lr_ratio <= 1.0:
+        errs.append("training.min_lr_ratio must be in [0, 1] (the floor is min_lr_ratio x peak_lr)")
+    if len(t.betas) != 2 or any(isinstance(b, bool) or not isinstance(b, (int, float)) or not 0.0 <= b < 1.0
+                                for b in t.betas):
+        errs.append("training.betas must be two numbers in [0, 1)")
+    if not 0.0 < t.eps < math.inf:
+        errs.append("training.eps must be > 0")
+    if not t.weight_decay >= 0.0:
+        errs.append("training.weight_decay must be >= 0")
+    if not t.clip_grad_norm > 0.0:  # clip_grad_norm_ with max_norm 0 zeroes every gradient; .inf never clips
+        errs.append("training.clip_grad_norm must be > 0 (.inf disables clipping)")
+    if t.seq_len < 1:
+        errs.append("training.seq_len must be >= 1")
+    if t.global_batch_tokens < 1 or t.batch_ramp_start_tokens < 1:
+        errs.append("training.global_batch_tokens and batch_ramp_start_tokens must be >= 1")
+    if t.warmup_positions < 0 or t.batch_ramp_positions < 0:
+        errs.append("training.warmup_positions and batch_ramp_positions must be >= 0")
+    lambdas = ("lambda_ctc", "lambda_align", "lambda_time", "lambda_balance", "lambda_mtp", "lambda_memory")
+    negative = [k for k in lambdas if not 0.0 <= getattr(t, k) < math.inf]
+    if negative:
+        errs.append(f"training loss weights must be finite and >= 0: {', '.join(negative)}")
     mu = t.muon
     if not 0.0 <= mu.momentum < 1.0:
         errs.append("training.muon.momentum must be in [0, 1)")
@@ -885,6 +933,8 @@ def _validate_multimodal_research(mm: MultimodalConfig) -> list[str]:
     if mm.encoder_freeze_positions < 0 or mm.audio_encoder_freeze_from_positions < 0:
         errs.append("multimodal.encoder_freeze_positions and audio_encoder_freeze_from_positions must be >= 0")
     elif 0 < mm.audio_encoder_freeze_from_positions <= mm.encoder_freeze_positions:
+        # necessary, not sufficient: the early freeze ends at the run's first media position + encoder_freeze_positions,
+        # which only the trainer knows (train.encoder_schedule.EncoderSchedule checks that absolute bound)
         errs.append("multimodal.audio_encoder_freeze_from_positions must come after encoder_freeze_positions")
     if not mm.encoder_lr_mult > 0:
         errs.append("multimodal.encoder_lr_mult must be > 0")

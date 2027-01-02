@@ -44,7 +44,7 @@ makes no capability claims**.
 | GQA / memory masks (extra memory KV, RoPE positions, branch rollback) | `tests/kernels/test_moe_memory_attention_kernels.py`, `tests/runtime/test_caches_and_speculative.py` |
 | MoE routing (top-k gradients, zero dropped tokens, node-limited routing) | `tests/kernels/test_moe_memory_attention_kernels.py`, `tests/model/test_moe_routing.py` |
 | Multimodal alignment (missing channels, timestamps, identical placeholders / different hashes) | `tests/model/test_multimodal.py`, `tests/data/` |
-| Checkpoint/resume (exact) | `tests/train/test_training.py` |
+| Checkpoint/resume (exact) | `tests/train/test_training.py`, `tests/train/test_bugscan_training.py` |
 | Serving cache (prefix keys, tenant changes, eviction, CoW pages) | `tests/runtime/test_caches_and_speculative.py`, `tests/runtime/test_compaction_deletion_and_keys.py` |
 | MTP (accept/reject, full state rollback, target-only fallback, one trained depth per draft) | `tests/runtime/test_caches_and_speculative.py` |
 | Memory governance (trusted/untrusted writes, TTL, reset, deletion, model upgrade) | `tests/runtime/test_session.py`, `tests/eval/test_eval.py` |
@@ -451,7 +451,8 @@ makes no capability claims**.
         seeded `audio_timestamp_interval_ms` gaps.
       - **Encoder schedule.** `train/encoder_schedule.py` freezes the encoders for
         `encoder_freeze_positions` after the first media position. Then it trains them at
-        `encoder_lr_mult` with layer-wise decay, and optionally refreezes the audio tower from Stage C.
+        `encoder_lr_mult` with layer-wise decay, and optionally refreezes the audio tower from Stage C. The
+        refreeze must start after the early freeze ends on the absolute timeline (decision 22).
         With AdamW or Muon, the multipliers are optimizer groups (`lr_mult`).
       - **AuT front end.** `audio_frontend: conv2d` with `model/aut_init.py` maps a Qwen3-ASR state dict
         with strict checks. It is verified only against synthetic checkpoints; the mel and padding
@@ -479,6 +480,31 @@ makes no capability claims**.
       - A pre-existing bug is fixed: `training_compute` now counts half of the synchronized-AV positions as
         visual. It read a mixture key `av` instead of `av_sync`. The vision-encoder term rises from +4.0% to
         +4.7% and the reference total from 2.125e23 to 2.136e23 FLOPs (`MODEL_CARD.md`).
+22. **Resume, retention and monitor rules** (`train/trainer.py`, `train/checkpoint.py`, `train/monitor.py`,
+    `m63 train`; tests in `tests/train/test_bugscan_training.py`):
+    * **`m63 train --steps` is the total.** With `--resume` the run trains the remaining steps on the schedule
+      planned for `--steps`, so the same command line plus `--resume` reproduces the uninterrupted run. With
+      `--out` the final step is always checkpointed; `--checkpoint-every` needs `--out`.
+    * **Resume restores the monitors.** Checkpoints carry the loss-spike detector's statistics, the router
+      monitor's window counts, overload streaks and alarms, and the last step's size (the default step size
+      of `Trainer.cooldown_branch`). `state.history` logs the current trainer's steps only.
+    * **Retention follows replays.** A save at step s removes rolling checkpoints of later steps, which belong
+      to a trajectory abandoned by a replay from an older checkpoint, so `latest()` follows the replay. A
+      milestone is written when no earlier milestone lies in the current interval, read from the directory,
+      so a resumed run writes the uninterrupted run's milestones. Milestones are never deleted.
+    * **Router alarms fire.** The trainer's router window defaults to 100K router tokens, or the whole run
+      when that is shorter; it used to be 10^12, so no alarm ever fired. The tournament uses one window per
+      candidate run and also evaluates the unfilled tail (`RouterMonitor.flush`), so its dead-experts gate
+      can fail. A looped candidate's per-pass-count losses are measured on the readout the table scores
+      (merge, post-SFT), averaged over seeds.
+    * **Stricter validation.** Configs reject non-positive `peak_lr`, `eps` or `clip_grad_norm` (`.inf`
+      turns clipping off), `min_lr_ratio` outside [0, 1], `betas` that are not two numbers in [0, 1),
+      negative loss weights or weight decay, `seq_len` or batch tokens below 1, YAML booleans for integer
+      keys, zero divisors (a `ConfigError`, not a `ZeroDivisionError`) and `extends` cycles. A tournament
+      variant may set `warmup_positions` or `batch_ramp_positions` to 0 (ratio 0 on every base).
+      `EncoderSchedule` rejects an audio refreeze at or before the end of the early freeze (first media
+      position + `encoder_freeze_positions`); config validation does not know the media start and checks
+      only `encoder_freeze_positions`.
 
 ## Design review
 

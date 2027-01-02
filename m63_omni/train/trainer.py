@@ -23,7 +23,7 @@ from ..model.m63 import IGNORE_INDEX, M63Omni
 from ..model.sparse_attention import indexer_parameters
 from .checkpoint import CheckpointManager, load_checkpoint
 from .encoder_schedule import EncoderSchedule, encoder_lr_multipliers
-from .monitor import RouterMonitor, SpikeDetector, check_finite
+from .monitor import DEFAULT_WINDOW_TOKENS, RouterMonitor, SpikeDetector, check_finite
 from .muon import build_muon, no_weight_decay
 from .objectives import compute_loss
 from .schedule import lr_at
@@ -142,7 +142,8 @@ class TrainState:
     step: int = 0
     positions: int = 0
     cursor: int = 0
-    history: list[dict] = field(default_factory=list)
+    last_step_positions: int = 0  # positions the last step trained (checkpointed: cooldown_branch's default step size)
+    history: list[dict] = field(default_factory=list)  # metrics of the steps this trainer ran (not restored on resume)
 
 
 class Trainer:
@@ -158,11 +159,15 @@ class Trainer:
         autocast: Optional[bool] = None,
         decay_start_positions: Optional[int] = None,
         media_start_positions: int = 0,
+        router_window_tokens: Optional[int] = None,
     ) -> None:
         """``decay_start_positions`` (WSD only): hold the plateau until here, then cool down to the floor by
         ``total_positions`` (see :meth:`cooldown_branch`). ``media_start_positions``: where the run's curriculum first
         samples media (``encoder_schedule.first_media_position``), so ``multimodal.encoder_freeze_positions`` counts
-        positions that carry media."""
+        positions that carry media. ``router_window_tokens``: the router monitor's window (dead-expert, overload and
+        modality-skew alarms are evaluated once per window); default the monitor's own window
+        (:data:`~m63_omni.train.monitor.DEFAULT_WINDOW_TOKENS`), or the whole run when ``total_positions`` is shorter.
+        A partial window at the end of a run is evaluated only by ``trainer.monitor.flush()``."""
         self.model = model
         self.cfg = model.cfg
         self.batch_fn = batch_fn
@@ -176,7 +181,11 @@ class Trainer:
         self.segmented_memory = segmented_memory
         device = next(model.parameters()).device
         self.autocast = (device.type == "cuda" and self.cfg.training.precision == "bf16") if autocast is None else autocast
-        self.monitor = RouterMonitor(len(model.moe_blocks), self.cfg.moe.routed_experts, window_tokens=10**12)
+        if router_window_tokens is None:
+            router_window_tokens = max(1, min(DEFAULT_WINDOW_TOKENS, int(total_positions)))
+        if router_window_tokens < 1:
+            raise ValueError("router_window_tokens must be >= 1")
+        self.monitor = RouterMonitor(len(model.moe_blocks), self.cfg.moe.routed_experts, window_tokens=router_window_tokens)
         self.spikes = SpikeDetector()
         self.media_start_positions = media_start_positions
         self.encoder_schedule = (EncoderSchedule(self.cfg, media_start_positions) if EncoderSchedule.active(self.cfg)
@@ -231,6 +240,7 @@ class Trainer:
         self.state.step += 1
         self.state.positions += n_pos
         self.state.cursor += 1
+        self.state.last_step_positions = n_pos
         metrics = {"step": self.state.step, "positions": self.state.positions, "lr": lr, "grad_norm": grad_norm,
                    "loop_passes": passes, **clip_norms,
                    "tokens_per_s": n_pos / max(time.perf_counter() - t0, 1e-9), **losses.terms,
@@ -260,19 +270,19 @@ class Trainer:
         The branch starts from the current weights, optimizer state, counters and data cursor; this trainer is
         left untouched and can keep training in its stable phase (docs/RESEARCH_2026-12.md §3, §5: compare
         candidates only at the end of a decay; decay probes branch off the plateau). ``positions_per_step``
-        defaults to the last step's size. Needs ``schedule: warmup_stable_decay``. The branch writes no
-        checkpoints of its own. A branch taken while the warmup is still below the floor holds that learning
-        rate instead of raising it (:func:`~m63_omni.train.schedule.lr_at`), so it does not end at the floor.
+        defaults to the last step's size (``state.last_step_positions``, restored by :meth:`resume`). Needs
+        ``schedule: warmup_stable_decay``. The branch writes no checkpoints of its own. A branch taken while the
+        warmup is still below the floor holds that learning rate instead of raising it
+        (:func:`~m63_omni.train.schedule.lr_at`), so it does not end at the floor.
         """
         if self.cfg.training.schedule != "warmup_stable_decay":
             raise ValueError("a cooldown branch needs schedule: warmup_stable_decay (cosine decays throughout)")
         if steps < 1:
             raise ValueError("cooldown steps must be >= 1")
         if positions_per_step is None:
-            if len(self.state.history) < 1:
+            if self.state.last_step_positions < 1:  # no step yet (or a checkpoint from before the field existed)
                 raise ValueError("pass positions_per_step before the first training step")
-            prev = self.state.history[-2]["positions"] if len(self.state.history) > 1 else 0
-            positions_per_step = self.state.history[-1]["positions"] - prev
+            positions_per_step = self.state.last_step_positions
         start = self.state.positions
         model = copy.deepcopy(self.model)
         # The branch optimizer must hold exactly the parameters this one holds, or the state dict below cannot load: an
@@ -286,7 +296,8 @@ class Trainer:
             q.requires_grad_(id(p) in held)
         branch = Trainer(model, self.batch_fn, total_positions=start + steps * positions_per_step,
                          checkpoints=None, segmented_memory=self.segmented_memory, autocast=self.autocast,
-                         decay_start_positions=start, media_start_positions=self.media_start_positions)
+                         decay_start_positions=start, media_start_positions=self.media_start_positions,
+                         router_window_tokens=self.monitor.window_tokens)
         for (_, q), flag in zip(pairs, flags):
             q.requires_grad_(flag)
         branch.opt.load_state_dict(copy.deepcopy(self.opt.state_dict()))  # no aliasing of moment buffers
@@ -300,10 +311,26 @@ class Trainer:
             raise RuntimeError("no checkpoint manager configured")
         return self.ckpt.save(model=self.model, optimizer=self.opt, config_fingerprint=self.cfg.fingerprint(),
                               step=self.state.step, positions=self.state.positions, data_cursor=self.state.cursor,
-                              extra={"spikes": list(self.spikes.spikes)})
+                              extra={"spikes": list(self.spikes.spikes), "spike_detector": self.spikes.state_dict(),
+                                     "router_monitor": self.monitor.state_dict(),
+                                     "last_step_positions": self.state.last_step_positions})
 
     def resume(self, path: str | Path) -> None:
+        """Restore weights, optimizer, RNG, counters and the monitors' running state from a checkpoint.
+
+        The loss-spike detector and the router monitor continue where the checkpoint left them, so alarms and spikes
+        fire at the same steps as in the uninterrupted run. ``state.history`` (a log of this trainer's own steps) is
+        not restored.
+        """
         payload = load_checkpoint(path, model=self.model, optimizer=self.opt, config_fingerprint=self.cfg.fingerprint())
         self.state.step = payload["step"]
         self.state.positions = payload["positions"]
         self.state.cursor = payload["data_cursor"]
+        extra = payload.get("extra") or {}
+        self.state.last_step_positions = int(extra.get("last_step_positions", 0))
+        if "spike_detector" in extra:
+            self.spikes.load_state_dict(extra["spike_detector"])
+        elif "spikes" in extra:  # older checkpoints kept only the spike list
+            self.spikes.spikes = [int(s) for s in extra["spikes"]]
+        if "router_monitor" in extra:
+            self.monitor.load_state_dict(extra["router_monitor"])

@@ -13,7 +13,9 @@ learning rate, and Nemotron freezes the audio encoder again for its long-context
   ``encoder_layer_decay`` (the top layer gets the full encoder LR, each layer below x decay, the patch or
   mel front end the most decayed);
 * positions ``>= audio_encoder_freeze_from_positions`` (absolute, when > 0): the audio encoder is frozen
-  again (research: Stages C-D, i.e. from 4.25T positions under the default curriculum).
+  again (research: Stages C-D, i.e. from 4.25T positions under the default curriculum). It must come after the
+  early freeze ends (``media_start + encoder_freeze_positions``), or :class:`EncoderSchedule` raises; config
+  validation, which does not know the media start, only checks it against ``encoder_freeze_positions``.
 
 The warm-up (freeze, LR multiplier, layer decay) protects *pretrained* features, so the audio tower takes
 part only when it is pretrained: ``encoder_schedule_audio: auto`` (default) includes it when ``audio_init``
@@ -139,6 +141,7 @@ class EncoderSchedule:
 
     ``media_start_positions`` is where the run's curriculum first samples media (:func:`first_media_position`;
     0 for a run with media from step 0): the early freeze covers ``[0, media_start + encoder_freeze_positions)``.
+    A late audio freeze (``audio_encoder_freeze_from_positions`` > 0) inside that range is a ``ValueError``.
     """
 
     def __init__(self, cfg: M63Config, media_start_positions: int = 0) -> None:
@@ -150,6 +153,13 @@ class EncoderSchedule:
         self.freeze_until = self.media_start + mm.encoder_freeze_positions if mm.encoder_freeze_positions > 0 else 0
         self.audio_freeze_from = mm.audio_encoder_freeze_from_positions
         self.audio_warmup = audio_scheduled(cfg)
+        # config validation can only compare the late freeze with the media-relative encoder_freeze_positions; on the
+        # absolute timeline the early freeze ends at media_start + encoder_freeze_positions, and a late freeze from
+        # before then would leave a pretrained audio tower frozen for the whole run
+        if 0 < self.audio_freeze_from <= self.freeze_until:
+            raise ValueError(f"multimodal.audio_encoder_freeze_from_positions={self.audio_freeze_from} (absolute) must "
+                             f"come after the early encoder freeze, which ends at {self.freeze_until} (first media "
+                             f"position {self.media_start} + encoder_freeze_positions {mm.encoder_freeze_positions})")
 
     @staticmethod
     def active(cfg: M63Config) -> bool:
