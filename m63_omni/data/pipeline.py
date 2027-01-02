@@ -24,19 +24,30 @@ needs to exercise every rule in the Appendix B "Multimodal alignment" row
 from __future__ import annotations
 
 import copy
+import functools
 import math
-from collections import Counter, defaultdict
-from dataclasses import dataclass, field
-from typing import Any, ClassVar, Iterable, Mapping, Sequence
+import re
+from collections import Counter
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, ClassVar, Iterable, Mapping, Sequence
 
 import numpy as np
 
 from ..common import Modality, content_hash
 from .decontam import Decontaminator
-from .dedup import ExactDeduplicator, MediaNearDupIndex, NearDuplicateIndex, text_hash
+from .dedup import ExactDeduplicator, MediaNearDupIndex, NearDuplicateIndex, nonzero_embedding_rows, text_hash
 from .filters import QualityConfig, SafetyConfig, identify_language, quality_check, safety_privacy_filter
 from .manifest import DataManifest, ManifestEntry, ProvenanceLedger, TransformRecord
-from .media import LONG_PROXY, AVChunk, SamplingPolicy, TokenBudgetError, image_tokens, plan_av_chunks, select_policy
+from .media import (
+    LONG_PROXY,
+    AVChunk,
+    SamplingPolicy,
+    TokenBudgetError,
+    av_windows,
+    image_tokens,
+    plan_av_chunks,
+    select_policy,
+)
 from .packing import PackedBatch, TokenizedDoc, pack_documents
 from .tokenizer import MODALITY_SPAN_TOKENS, ByteBPETokenizer
 
@@ -82,6 +93,7 @@ MANDATORY_STAGES: tuple[str, ...] = (
 _TEXTUAL = frozenset({Modality.TEXT, Modality.TOOL})
 _TIMED = frozenset({Modality.VIDEO, Modality.AUDIO})
 _ENCODER = frozenset({int(Modality.IMAGE), int(Modality.VIDEO), int(Modality.AUDIO)})
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")  # a lone surrogate (e.g. a cut JSON escape) is not valid Unicode
 
 
 class PipelineError(RuntimeError):
@@ -213,12 +225,23 @@ class StageReport:
 
 @dataclass
 class PipelineContext:
+    """Per-run state shared by the stages.
+
+    ``pack`` / ``packed_inputs``: the packer the tokenize stage configured and the documents it
+    packed, so the manifest stage can re-pack exactly its entries. ``pre_redaction_text``: the
+    joined text of documents the safety stage redacted, held only until decontamination has
+    checked it (a benchmark item is indexed raw); never written to the result or the manifest.
+    """
+
     ledger: ProvenanceLedger
     seed: int
     transformations: tuple[TransformRecord, ...] = ()
     reports: list[StageReport] = field(default_factory=list)
     packed: PackedBatch | None = None
     manifest: DataManifest | None = None
+    pack: Callable[[Sequence[TokenizedDoc]], PackedBatch] | None = None
+    packed_inputs: tuple[TokenizedDoc, ...] = ()
+    pre_redaction_text: dict[str, str] = field(default_factory=dict)
 
 
 class Stage:
@@ -297,6 +320,10 @@ class InventoryStage(Stage):
         reasons = rec.ineligibility_reasons()
         if reasons:
             return Decision.drop(reasons[0], all_reasons=reasons)
+        for where, text in [("text", doc.text)] + [(f"segments[{i}]", seg.text) for i, seg in enumerate(doc.segments)]:
+            bad = _SURROGATE_RE.search(text) if text else None
+            if bad is not None:  # cannot be hashed, tokenized or written as UTF-8
+                return Decision.drop("invalid_unicode", field=where, position=bad.start(), code_point=f"U+{ord(bad.group()):04X}")
         doc.source_version = rec.version
         doc.raw_hash = content_hash(
             {
@@ -355,7 +382,10 @@ class IdentificationStage(Stage):
 # 3 --------------------------------------------------------------------- dedup
 class DedupStage(Stage):
     """Exact + near dedup. Text: normalised SHA-256 then MinHash/LSH. Media:
-    declared content hash then embedding cosine (§8). First occurrence wins."""
+    declared content hash then embedding cosine (§8), in one index per
+    ``(modality, embedding width)``. First occurrence wins. Embeddings that are
+    empty, ragged or non-finite, or whose every row is zero, drop the document
+    (``invalid_embeddings``); single all-zero rows (a silent window) are skipped."""
 
     name = "dedup"
 
@@ -376,7 +406,14 @@ class DedupStage(Stage):
     def setup(self, ctx: PipelineContext) -> None:
         self._exact = ExactDeduplicator()
         self._near = NearDuplicateIndex(self.near_threshold, self.num_perm, self.ngram, "char", self.seed)
-        self._media = MediaNearDupIndex(threshold=self.media_threshold, seed=self.seed)
+        self._media: dict[tuple[int, int], MediaNearDupIndex] = {}
+
+    def _media_index(self, modality: Modality, dim: int) -> MediaNearDupIndex:
+        key = (int(modality), dim)
+        index = self._media.get(key)
+        if index is None:
+            index = self._media[key] = MediaNearDupIndex(dim, threshold=self.media_threshold, seed=self.seed)
+        return index
 
     def process(self, doc: Document, ctx: PipelineContext) -> Decision:
         if doc.modality in _TEXTUAL:
@@ -393,9 +430,18 @@ class DedupStage(Stage):
             if first is not None:
                 return Decision.drop("exact_duplicate", original=first)
         if doc.embeddings is not None:
-            match = self._media.check_and_add(doc.doc_id, doc.embeddings, min_match_fraction=self.media_min_match_fraction)
+            try:
+                rows = nonzero_embedding_rows(doc.embeddings)
+            except ValueError as exc:
+                return Decision.drop("invalid_embeddings", message=str(exc))
+            if rows.shape[0] == 0:
+                return Decision.drop("invalid_embeddings", message="every embedding row is zero")
+            index = self._media_index(doc.modality, int(rows.shape[1]))
+            match = index.check_and_add(doc.doc_id, rows, min_match_fraction=self.media_min_match_fraction)
             if match is not None:
                 return Decision.drop("near_duplicate", original=match.item_id, similarity=round(match.max_similarity, 4))
+            if rows.shape[0] < (1 if np.ndim(doc.embeddings) == 1 else len(doc.embeddings)):
+                return Decision.keep("zero_embedding_rows_skipped")
         return Decision.keep()
 
 
@@ -438,17 +484,27 @@ class SafetyPrivacyStage(Stage):
         return self.config.to_dict()
 
     def process(self, doc: Document, ctx: PipelineContext) -> Decision:
+        # max_pii_findings limits the whole document (text plus every segment), so each part is filtered without it
+        per_part = replace(self.config, max_pii_findings=None)
         reasons: list[str] = []
         flags: list[str] = []
         targets: list[TimedSegment | None] = []
         if doc.text:
             targets.append(None)
         targets.extend(doc.segments)
+        raw = doc.all_text()
+        limit = self.config.max_pii_findings
+        fired: Counter[str] = Counter()
+        n_findings = 0
         for seg in targets:
             original = (doc.text or "") if seg is None else seg.text
-            res = safety_privacy_filter(original, self.config)
+            res = safety_privacy_filter(original, per_part)
             if not res.keep:
                 return Decision.drop(res.reasons[0], fired=res.fired)
+            fired.update(res.fired)
+            n_findings += len(res.findings)
+            if limit is not None and n_findings > limit:
+                return Decision.drop("pii_dump", fired=dict(fired), n_findings=n_findings, max_pii_findings=limit)
             if res.modified:
                 if seg is None:
                     doc.text = res.text
@@ -458,6 +514,7 @@ class SafetyPrivacyStage(Stage):
             if res.fired.get("special_token_literal"):
                 flags.append("special_token_literal")
         if reasons:
+            ctx.pre_redaction_text[doc.doc_id] = raw
             return Decision.modify(*sorted(set(reasons)), flags=sorted(set(flags)))
         return Decision.keep(*sorted(set(flags)))
 
@@ -477,20 +534,29 @@ class DecontaminationStage(Stage):
 
     def process(self, doc: Document, ctx: PipelineContext) -> Decision:
         dec = self.decontaminator
+        raw = ctx.pre_redaction_text.pop(doc.doc_id, None)  # text before PII redaction, as holdouts are indexed
         ev = dec.check_event(doc.source_event)
         if ev.contaminated:
             return Decision.drop("holdout_event", event=doc.source_event)
         text = doc.all_text()
-        if text:
-            rep = dec.check_text(text)
+        for candidate in dict.fromkeys(t for t in (text, raw) if t):
+            rep = dec.check_text(candidate)
             if rep.contaminated:
-                return Decision.drop("contaminated_text", holdout_ids=list(rep.holdout_ids), n_overlapping=rep.n_overlapping)
+                extra = {"matched_before_redaction": True} if candidate is not text else {}
+                return Decision.drop("contaminated_text", holdout_ids=list(rep.holdout_ids), n_overlapping=rep.n_overlapping,
+                                     **extra)
         if doc.embeddings is not None:
-            rep = dec.check_media(doc.embeddings)
+            try:
+                rep = dec.check_media(doc.embeddings, doc.modality)
+            except ValueError as exc:
+                return Decision.drop("invalid_embeddings", message=str(exc))
             if rep.contaminated:
                 return Decision.drop("contaminated_media", holdout_ids=list(rep.holdout_ids),
                                      max_similarity=round(rep.max_similarity, 4))
         return Decision.keep()
+
+    def finalize(self, docs: list[Document], ctx: PipelineContext) -> None:
+        ctx.pre_redaction_text.clear()
 
 
 # 7 ----------------------------------------------------------- media integrity
@@ -679,16 +745,11 @@ class TokenizePackStage(Stage):
             open_, close = MODALITY_SPAN_TOKENS[doc.modality]
             toks.append(self._sid(open_))
             mods.append(TEXT)
-            windows: dict[int, list[AVChunk]] = defaultdict(list)
-            for c in doc.av_chunks:
-                windows[c.window].append(c)
             segs = list(doc.segments)
             si = 0
             media_id = self._sid("<|media|>")
             markers = [self._sid("<|av_chunk|>"), self._sid("<|ts|>")]
-            for w in sorted(windows):
-                chunks = windows[w]
-                end = chunks[0].end_ms
+            for _asset, _start, end, chunks in av_windows(doc.av_chunks):  # every planned window, empty ones too
                 toks += markers
                 mods += [TEXT] * len(markers)
                 for c in chunks:  # planner order: video then audio
@@ -712,21 +773,28 @@ class TokenizePackStage(Stage):
         return Decision.modify("tokenized")
 
     def finalize(self, docs: list[Document], ctx: PipelineContext) -> None:
-        tokenized = [TokenizedDoc(d.doc_id, tuple(d.tokens or ()), tuple(d.modality_ids or ())) for d in docs]
-        ctx.packed = pack_documents(
-            tokenized,
-            self.seq_len,
+        ctx.pack = functools.partial(
+            pack_documents,
+            seq_len=self.seq_len,
             pad_id=self.tokenizer.pad_id,
             seed=ctx.seed,
             strategy=self.strategy,
             ignore_target_modalities=_ENCODER if self.mask_media_targets else (),
         )
+        ctx.packed_inputs = _tokenized(docs)
+        ctx.packed = ctx.pack(ctx.packed_inputs)
+
+
+def _tokenized(docs: Sequence[Document]) -> tuple[TokenizedDoc, ...]:
+    return tuple(TokenizedDoc(d.doc_id, tuple(d.tokens or ()), tuple(d.modality_ids or ())) for d in docs)
 
 
 # 10 ---------------------------------------------------------------- manifest
 class ManifestStage(Stage):
     """Immutable manifest generation (§8). Re-checks rights at emission time and
-    lets :class:`DataManifest` refuse anything ineligible."""
+    lets :class:`DataManifest` refuse anything ineligible. When that (or any stage
+    after packing) changes the document set, the batch is re-packed so the packed
+    rows and ``stats["packing"]`` hold exactly the manifest's entries."""
 
     name = "manifest"
 
@@ -746,6 +814,11 @@ class ManifestStage(Stage):
         return Decision.keep()
 
     def finalize(self, docs: list[Document], ctx: PipelineContext) -> None:
+        if ctx.pack is not None:
+            kept = _tokenized(docs)
+            if kept != ctx.packed_inputs:
+                ctx.packed_inputs = kept
+                ctx.packed = ctx.pack(kept)
         entries = [
             ManifestEntry(
                 doc_id=d.doc_id,

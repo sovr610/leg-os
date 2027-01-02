@@ -53,6 +53,7 @@ __all__ = [
     "select_policy",
     "AVChunk",
     "plan_av_chunks",
+    "av_windows",
     "image_tokens",
     "interleave_av_tokens",
     "AV_MARKERS",
@@ -280,6 +281,7 @@ def estimate_session_tokens(
     timestamp_every: str = "window",
     audio_timestamp_interval_ms: Sequence[int] = (),
     frame_times_ms: Sequence[int] | None = None,
+    start_s: float = 0.0,
 ) -> TokenEstimate:
     """Estimate positions for a session BEFORE encoding (§5).
 
@@ -302,6 +304,10 @@ def estimate_session_tokens(
     counts each window's video as ``ceil(frames / T)`` tubelets. ``audio_timestamp_interval_ms``
     (audio-only sessions) charges at most one window stamp per ``lo`` ms, each at the
     longest stamp of the session: an upper bound, since the gaps are drawn at encode time.
+
+    ``start_s`` places the session on the asset clock (as ``plan_av_chunks(start_s=...)`` and
+    ``AVPart.start_ms``): windows, sample times and text stamps are absolute, so a later
+    chunked-ingestion segment is costed with its own (longer) timestamps.
     """
     if chunk_seconds <= 0:
         raise ValueError("chunk_seconds must be positive")
@@ -314,7 +320,7 @@ def estimate_session_tokens(
     if temporal_patch_size < 1:
         raise ValueError("temporal_patch_size must be >= 1")
     duration_ms = _to_ms(duration_s)
-    windows = _windows(duration_ms, _to_ms(chunk_seconds))
+    windows = _windows(duration_ms, _to_ms(chunk_seconds), _to_ms(start_s))
     vr, ar = _frac(policy.video_fps), _frac(policy.audio_tokens_per_second)
     T = temporal_patch_size
     video = sum(-(-_samples_in(s, e, vr) // T) for s, e in windows) * policy.tokens_per_frame if has_video else 0
@@ -387,6 +393,45 @@ def _max_interval_windows(
     return lo
 
 
+def _segment_estimates(
+    duration_s: float, n_windows: int, policy: SamplingPolicy, chunk_seconds: float, **kw: object
+) -> Iterable[TokenEstimate]:
+    """Estimates of the chunked-ingestion segments of ``n_windows`` windows, on the asset clock, last segment first
+    (later segments write longer text stamps and can sit differently on the sampling grid)."""
+    total, step = _to_ms(duration_s), n_windows * _to_ms(chunk_seconds)
+    for start in reversed(range(0, total, step)):
+        yield estimate_session_tokens(min(step, total - start) / 1000, policy, chunk_seconds,  # type: ignore[arg-type]
+                                      start_s=start / 1000, **kw)
+
+
+def _max_chunked_windows(
+    duration_s: float, context_window: int, policy: SamplingPolicy, chunk_seconds: float, upper: int, **kw: object
+) -> tuple[int, TokenEstimate | None]:
+    """Largest ``n <= upper`` windows per segment such that EVERY segment fits, with its most expensive segment."""
+
+    def worst(n: int) -> TokenEstimate | None:
+        out = None
+        for est in _segment_estimates(duration_s, n, policy, chunk_seconds, **kw):
+            if not est.fits(context_window):
+                return None
+            if out is None or est.total > out.total:
+                out = est
+        return out
+
+    top = worst(upper)
+    if top is not None:
+        return upper, top
+    lo, hi, best = 0, upper - 1, None
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        w = worst(mid)
+        if w is not None:
+            lo, best = mid, w
+        else:
+            hi = mid - 1
+    return lo, best
+
+
 def select_policy(
     duration_s: float,
     context_window: int,
@@ -411,8 +456,10 @@ def select_policy(
        full duration; the first that fits wins (``mode="full"``).
     2. If ``fallback="working_interval"``: the longest whole-window interval that
        fits under the cheapest candidate (``covers_full_duration=False``).
-       If ``fallback="chunked_ingestion"``: the same interval length, ingested
-       segment by segment through memory so the whole session is covered.
+       If ``fallback="chunked_ingestion"``: the longest interval whose EVERY
+       segment fits on the asset clock (later segments write longer text
+       timestamps), ingested segment by segment through memory so the whole
+       session is covered; ``estimate`` is the most expensive segment.
     3. Otherwise raise :class:`TokenBudgetError`, whose message names the
        estimate, the largest interval that would fit, and the alternatives
        (256K configuration, working interval, chunked ingestion).
@@ -443,8 +490,12 @@ def select_policy(
     cheapest = policies[cheapest_i]
     n_win = _max_interval_windows(duration_s, context_window, cheapest, chunk_seconds, **kw)
     interval_s = n_win * chunk_seconds
+    worst: TokenEstimate | None = None
+    if fallback == "chunked_ingestion" and n_win > 0:
+        n_win, worst = _max_chunked_windows(duration_s, context_window, cheapest, chunk_seconds, n_win, **kw)
+        interval_s = n_win * chunk_seconds
     if fallback is not None and n_win > 0:
-        est = estimate_session_tokens(interval_s, cheapest, chunk_seconds, **kw)  # type: ignore[arg-type]
+        est = worst or estimate_session_tokens(interval_s, cheapest, chunk_seconds, **kw)  # type: ignore[arg-type]
         n_segments = math.ceil(_to_ms(duration_s) / _to_ms(interval_s))
         return PolicyDecision(
             cheapest,
@@ -477,7 +528,12 @@ def select_policy(
 # ------------------------------------------------------------- chunk planning
 @dataclass(frozen=True)
 class AVChunk:
-    """One modality chunk of an asset in a timestamp window (§5 interleaving)."""
+    """One modality chunk of an asset in a timestamp window (§5 interleaving).
+
+    ``window_ms`` and ``plan_end_ms`` are the plan's window length and end, so every planned
+    window, including one with no sampled media, can be rebuilt from any chunk (:func:`av_windows`);
+    ``0`` means unknown, and then only windows holding a chunk are known.
+    """
 
     asset_id: str
     modality: Modality
@@ -487,6 +543,8 @@ class AVChunk:
     window: int = 0
     n_frames: int = 0
     frame_times_ms: tuple[int, ...] = ()
+    window_ms: int = 0
+    plan_end_ms: int = 0
 
     def to_dict(self) -> dict[str, object]:
         d = dict(self.__dict__)
@@ -528,7 +586,7 @@ def plan_av_chunks(
     For each ``chunk_seconds`` window the video chunk precedes the audio chunk.
     Missing channels are simply absent; a partial final window is kept; a
     window whose video has no sampled frame (e.g. a VFR gap) emits no video
-    chunk. Frame sampling:
+    chunk (its markers still come from :func:`av_windows`). Frame sampling:
 
     * constant rate: ``min(policy.video_fps, source_fps)`` (cannot sample more
       frames than exist);
@@ -547,7 +605,8 @@ def plan_av_chunks(
     duration_ms = _to_ms(duration_s)
     start_ms = _to_ms(start_s)
     end_ms = start_ms + duration_ms
-    windows = _windows(duration_ms, _to_ms(chunk_seconds), start_ms)
+    chunk_ms = _to_ms(chunk_seconds)
+    windows = _windows(duration_ms, chunk_ms, start_ms)
     rate = _frac(policy.video_fps)
     if source_fps is not None:
         if source_fps <= 0:
@@ -572,13 +631,39 @@ def plan_av_chunks(
             if times:
                 groups = -(-len(times) // temporal_patch_size)
                 chunks.append(
-                    AVChunk(asset_id, Modality.VIDEO, s, e, groups * policy.tokens_per_frame, w, len(times), tuple(times))
+                    AVChunk(asset_id, Modality.VIDEO, s, e, groups * policy.tokens_per_frame, w, len(times), tuple(times),
+                            chunk_ms, end_ms)
                 )
         if has_audio:
             n = _samples_in(s, e, arate)
             if n > 0:
-                chunks.append(AVChunk(asset_id, Modality.AUDIO, s, e, n, w))
+                chunks.append(AVChunk(asset_id, Modality.AUDIO, s, e, n, w, window_ms=chunk_ms, plan_end_ms=end_ms))
     return chunks
+
+
+def av_windows(chunks: Iterable[AVChunk]) -> list[tuple[str, int, int, list[AVChunk]]]:
+    """Every planned window of the chunks' assets, in interleave order: ``(asset_id, start_ms, end_ms, chunks)``
+    with the window's chunks video first.
+
+    A window with no sampled media (a VFR gap, a tail too short for a sample) is listed with no chunks, since
+    :func:`estimate_session_tokens` counts its markers and ``model.interleave`` emits them. Chunks whose plan
+    grid is unknown (``window_ms == 0``) contribute only the windows they occupy.
+    """
+    groups: dict[tuple[int, str], list[AVChunk]] = {}
+    ends: dict[tuple[int, str], int] = {}
+    plans: set[tuple[str, int, int, int]] = set()
+    for c in chunks:
+        key = (c.start_ms, c.asset_id)
+        groups.setdefault(key, []).append(c)
+        ends.setdefault(key, c.end_ms)
+        if c.window_ms > 0 and c.plan_end_ms > c.start_ms:
+            plans.add((c.asset_id, c.start_ms - c.window * c.window_ms, c.window_ms, c.plan_end_ms))
+    for asset, start, window_ms, end in plans:
+        for s, e in _windows(end - start, window_ms, start):
+            groups.setdefault((s, asset), [])
+            ends.setdefault((s, asset), e)
+    return [(asset, s, ends[(s, asset)], sorted(groups[(s, asset)], key=lambda c: c.modality != Modality.VIDEO))
+            for s, asset in sorted(groups)]
 
 
 # --------------------------------------------------------------------- images
@@ -617,28 +702,25 @@ def interleave_av_tokens(
 ) -> tuple[list[int], list[int], list[int]]:
     """Token IDs, modality IDs, and per-position timestamps (ms) for planned chunks.
 
-    Each window emits its marker tokens (TEXT modality; ``len(markers)`` = the
+    Each planned window (:func:`av_windows`, including one with no sampled media)
+    emits its marker tokens (TEXT modality; ``len(markers)`` = the
     ``markers_per_chunk`` of the estimate) followed by ``<|media|>`` placeholder
     positions for its video chunk then its audio chunk, so the total length is
     exactly ``video + audio + markers`` from :func:`estimate_session_tokens`.
     """
     media_id = special_id("<|media|>", vocab_size, special_tokens)
     marker_ids = [special_id(m, vocab_size, special_tokens) for m in markers]
-    ordered = sorted(chunks, key=lambda c: (c.start_ms, c.asset_id, c.modality != Modality.VIDEO))
     tokens: list[int] = []
     modality: list[int] = []
     times: list[int] = []
-    current: tuple[str, int] | None = None
-    for c in ordered:
-        key = (c.asset_id, c.start_ms)
-        if key != current:
-            current = key
-            tokens.extend(marker_ids)
-            modality.extend([int(Modality.TEXT)] * len(marker_ids))
-            times.extend([c.start_ms] * len(marker_ids))
-        tokens.extend([media_id] * c.n_tokens)
-        modality.extend([int(c.modality)] * c.n_tokens)
-        times.extend([c.start_ms] * c.n_tokens)
+    for _asset, start_ms, _end, window_chunks in av_windows(chunks):
+        tokens.extend(marker_ids)
+        modality.extend([int(Modality.TEXT)] * len(marker_ids))
+        times.extend([start_ms] * len(marker_ids))
+        for c in window_chunks:
+            tokens.extend([media_id] * c.n_tokens)
+            modality.extend([int(c.modality)] * c.n_tokens)
+            times.extend([c.start_ms] * c.n_tokens)
     return tokens, modality, times
 
 

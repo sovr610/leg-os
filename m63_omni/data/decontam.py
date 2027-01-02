@@ -12,9 +12,9 @@ is suspected.
   Hangul) are tokenised per character so they are not one giant "word".
   Holdout items shorter than ``n`` tokens (but at least ``min_tokens``) are
   indexed whole.
-* :class:`Decontaminator` — combines the n-gram index, a frame/clip
-  embedding index (re-using :class:`~m63_omni.data.dedup.MediaNearDupIndex`),
-  and the set of held-out source events.
+* :class:`Decontaminator` — combines the n-gram index, frame/clip/audio
+  embedding indexes (one :class:`~m63_omni.data.dedup.MediaNearDupIndex` per
+  ``(modality, dim)``), and the set of held-out source events.
 * :func:`split_by_source_event` — deterministic, hash-based group split: an
   event is in exactly one split, and an event's assignment does not change
   when other events are added.
@@ -31,7 +31,8 @@ from typing import Any, Callable, Generic, Iterable, Iterator, Sequence, TypeVar
 
 import numpy as np
 
-from .dedup import MediaNearDupIndex
+from ..common import Modality, content_hash
+from .dedup import MediaNearDupIndex, nonzero_embedding_rows
 
 __all__ = [
     "ngram_tokens",
@@ -45,6 +46,8 @@ __all__ = [
 ]
 
 T = TypeVar("T")
+
+_VISUAL = frozenset({int(Modality.IMAGE), int(Modality.VIDEO)})
 
 _CJK = r"぀-ヿ㐀-䶿一-鿿豈-﫿가-힯฀-๿"
 _TOKEN_RE = re.compile(rf"[{_CJK}]|(?:(?![{_CJK}])[^\W_])+")
@@ -122,13 +125,29 @@ class ContaminationReport:
     max_similarity: float = 0.0
 
 
+def _modality_key(modality: Any) -> int | None:
+    return None if modality is None else int(Modality(modality))
+
+
+def _comparable(holdout: int | None, query: int | None) -> bool:
+    """Whether holdout media of one modality can contaminate a query of another: the same modality, either
+    unknown, or both visual (a held-out clip's frame re-uploaded as an image)."""
+    return holdout is None or query is None or holdout == query or (holdout in _VISUAL and query in _VISUAL)
+
+
 class Decontaminator:
     """Checks training items against isolated evaluation holdouts (§8, §13).
 
     Text: any shared ``n``-gram (``min_ngram_hits`` configurable) with a holdout
     caption, transcript, or text. Media: any frame/clip/audio embedding at
-    cosine >= ``media_threshold`` to a holdout embedding. Events: training items
-    whose source event was held out are always contaminated.
+    cosine >= ``media_threshold`` to a holdout embedding of the same width and a
+    comparable modality (one index per ``(modality, dim)``; all-zero rows carry
+    no direction and are skipped). Events: training items whose source event was
+    held out are always contaminated.
+
+    :meth:`params` records a digest of every holdout item (id, kind and text;
+    id, modality and embedding rows; events), so the manifest pins the exact
+    holdout set, not only its size.
     """
 
     def __init__(
@@ -141,24 +160,37 @@ class Decontaminator:
         seed: int = 0,
     ) -> None:
         self.text_index = NGramIndex(n=n, min_tokens=min_tokens)
-        self.media_index = MediaNearDupIndex(threshold=media_threshold, seed=seed)
+        self._media_template = MediaNearDupIndex(threshold=media_threshold, seed=seed)  # validates the settings
+        self.media_indexes: dict[tuple[int | None, int], MediaNearDupIndex] = {}
+        self.skipped_media: list[str] = []  # holdout items whose every embedding row is zero
         self.min_ngram_hits = int(min_ngram_hits)
         self.holdout_events: set[str] = set()
         self._holdout_kinds: dict[str, str] = {}
+        self._text_digests: list[str] = []
+        self._media_digests: list[str] = []
 
     @property
     def n(self) -> int:
         return self.text_index.n
 
+    def holdout_digest(self) -> str:
+        """Order-independent digest of every holdout text item, media item, and event."""
+        return content_hash({"text": sorted(self._text_digests), "media": sorted(self._media_digests),
+                             "events": sorted(self.holdout_events)})
+
     def params(self) -> dict[str, Any]:
+        media = {k: v for k, v in self._media_template.params().items() if k != "dim"}
+        media["indexes"] = [[-1 if m is None else m, d, len(idx)]
+                            for (m, d), idx in sorted(self.media_indexes.items(), key=lambda kv: (kv[0][0] is not None, kv[0]))]
         return {
             "n": self.text_index.n,
             "min_tokens": self.text_index.min_tokens,
             "min_ngram_hits": self.min_ngram_hits,
-            "media": self.media_index.params(),
+            "media": media,
             "n_holdout_text_items": self.text_index.n_items,
-            "n_holdout_media_items": len(self.media_index),
+            "n_holdout_media_items": sum(len(idx) for idx in self.media_indexes.values()),
             "n_holdout_events": len(self.holdout_events),
+            "holdout_digest": self.holdout_digest(),
         }
 
     # ------------------------------------------------------------- building
@@ -167,29 +199,56 @@ class Decontaminator:
         if kind not in ("text", "caption", "transcript"):
             raise ValueError(f"unknown holdout text kind {kind!r}")
         self._holdout_kinds[holdout_id] = kind
+        self._text_digests.append(content_hash([holdout_id, kind, text]))
         self.text_index.add(holdout_id, text)
 
-    def add_holdout_media(self, holdout_id: str, embeddings: Sequence[float] | np.ndarray) -> None:
-        """Index holdout frame / clip / audio embeddings (one vector per row)."""
-        self.media_index.add(holdout_id, embeddings)
+    def add_holdout_media(self, holdout_id: str, embeddings: Sequence[float] | np.ndarray, modality: Any = None) -> None:
+        """Index holdout frame / clip / audio embeddings (one vector per row) under ``(modality, dim)``.
+
+        ``modality`` ``None`` (unknown) is compared with queries of every modality. All-zero rows are
+        skipped; an item with no other row is recorded in :attr:`skipped_media`. Raises ``ValueError``
+        for empty, ragged or non-finite embeddings."""
+        rows = nonzero_embedding_rows(embeddings)
+        key = (_modality_key(modality), int(rows.shape[1]))
+        raw = np.ascontiguousarray(rows, dtype="<f8").tobytes()
+        self._media_digests.append(content_hash([holdout_id, key[0], list(rows.shape), content_hash(raw)]))
+        if rows.shape[0] == 0:
+            self.skipped_media.append(holdout_id)
+            return
+        index = self.media_indexes.get(key)
+        if index is None:
+            t = self._media_template
+            index = MediaNearDupIndex(key[1], threshold=t.threshold, n_tables=t.n_tables, n_bits=t.n_bits, seed=t.seed)
+            self.media_indexes[key] = index
+        index.add(holdout_id, rows)
 
     def add_holdout_events(self, events: Iterable[str]) -> None:
         self.holdout_events.update(e for e in events if e)
 
     def add_holdout_document(self, doc: Any) -> None:
         """Index everything a holdout document carries: text, timed segments,
-        embeddings, and its source event (duck-typed on the pipeline ``Document``)."""
+        embeddings, and its source event (duck-typed on the pipeline ``Document``).
+
+        With timed segments the joined text (text then segments, as
+        ``Document.all_text``) is indexed too: short segments below
+        ``min_tokens`` are never indexed alone, and a re-upload carries the
+        whole transcript."""
         doc_id = str(doc.doc_id)
-        if getattr(doc, "text", None):
-            self.add_holdout_text(doc_id, doc.text, kind="caption" if getattr(doc, "media", None) else "text")
-        for i, seg in enumerate(getattr(doc, "segments", ()) or ()):
+        text = getattr(doc, "text", None)
+        segments = list(getattr(doc, "segments", ()) or ())
+        if text:
+            self.add_holdout_text(doc_id, text, kind="caption" if getattr(doc, "media", None) else "text")
+        for i, seg in enumerate(segments):
             self.add_holdout_text(f"{doc_id}#seg{i}", seg.text, kind="transcript")
+        if len(segments) + bool(text) > 1:
+            joined = "\n".join(p for p in [text or ""] + [seg.text for seg in segments] if p)
+            self.add_holdout_text(f"{doc_id}#all", joined, kind="transcript")
         emb = getattr(doc, "embeddings", None)
         if emb is not None:
-            self.add_holdout_media(doc_id, emb)
+            self.add_holdout_media(doc_id, emb, modality=getattr(doc, "modality", None))
         event = getattr(doc, "source_event", None)
         if event:
-            self.holdout_events.add(event)
+            self.add_holdout_events([event])
 
     @classmethod
     def from_holdout(cls, docs: Iterable[Any], **kwargs: Any) -> "Decontaminator":
@@ -208,20 +267,22 @@ class Decontaminator:
         """True when ``text`` shares an n-gram with any holdout text item."""
         return self.check_text(text).contaminated
 
-    def check_media(self, embeddings: Sequence[float] | np.ndarray) -> ContaminationReport:
-        """Any query frame/clip near-duplicating any holdout frame/clip contaminates."""
-        if len(self.media_index) == 0:
+    def check_media(self, embeddings: Sequence[float] | np.ndarray, modality: Any = None) -> ContaminationReport:
+        """Any query frame/clip near-duplicating any holdout frame/clip of the same width and a comparable
+        modality contaminates (``modality`` ``None`` checks every modality). All-zero query rows are skipped.
+        Raises ``ValueError`` for empty, ragged or non-finite embeddings."""
+        rows = nonzero_embedding_rows(embeddings)
+        query_mod = _modality_key(modality)
+        best: dict[str, float] = {}
+        if rows.shape[0]:
+            for (mod, dim), index in sorted(self.media_indexes.items(), key=lambda kv: (kv[0][0] is not None, kv[0])):
+                if dim != rows.shape[1] or not _comparable(mod, query_mod):
+                    continue
+                for m in index.query(rows):
+                    best[m.item_id] = max(best.get(m.item_id, -2.0), m.max_similarity)
+        if not best:
             return ContaminationReport(False, "media")
-        matches = self.media_index.query(embeddings)
-        if not matches:
-            return ContaminationReport(False, "media")
-        return ContaminationReport(
-            True,
-            "media",
-            tuple(sorted(m.item_id for m in matches)),
-            len(matches),
-            max(m.max_similarity for m in matches),
-        )
+        return ContaminationReport(True, "media", tuple(sorted(best)), len(best), max(best.values()))
 
     def check_event(self, source_event: str | None) -> ContaminationReport:
         hit = bool(source_event) and source_event in self.holdout_events
