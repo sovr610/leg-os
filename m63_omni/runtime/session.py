@@ -19,10 +19,14 @@ Governance rules implemented here:
 * branches are valid only at committed events; a fork or branch switch restores
   the nearest checkpoint on the branch lineage and replays the remaining events
   from the log — it never invents a partial state;
-* delete removes all three forms (plus this session's media blobs) and is verifiable;
+* delete removes all three forms on every branch (plus this session's media
+  blobs and the state of its live forks) and is verifiable;
   :meth:`Session.forget` deletes some events, drops every state form that saw
   them and re-compacts the branch at once, so the session stays usable;
-* a model or tokenizer upgrade invalidates memory snapshots;
+* an ingest that fails (unserialisable payload, context overflow, log error)
+  leaves no trace: the working context, memory and media store are as before;
+* a model or tokenizer upgrade invalidates memory snapshots and prefix keys:
+  ``model_version`` covers the config and the weights (:func:`weights_digest`);
 * a ``context_compaction`` event (:mod:`runtime.compaction`) is a derived view:
   when the latest one on the lineage is still valid, the working context is
   rebuilt from its recipe (pinned events, summary tokens, recent events) plus
@@ -43,8 +47,10 @@ plans, receipts, ingests, and model output form one authoritative history; see
 
 from __future__ import annotations
 
+import hashlib
 import io
 import time
+import weakref
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Sequence
 
@@ -52,7 +58,7 @@ import numpy as np
 import torch
 
 from ..agent.artifacts import ArtifactStore
-from ..common import Modality, Trust, content_hash
+from ..common import Modality, Trust, canonical_json, content_hash
 from ..model.cache import HybridCache
 from ..model.interleave import AVPart, ImagePart, Part, TextPart, build_sequence
 from ..model.m63 import M63Omni
@@ -127,6 +133,47 @@ def _least_trusted(labels: Sequence[str]) -> Trust:
     return max((Trust(t) for t in labels), key=lambda t: t.rank, default=Trust.USER)
 
 
+_WEIGHTS_DIGESTS: "weakref.WeakKeyDictionary[torch.nn.Module, tuple[tuple, str]]" = weakref.WeakKeyDictionary()
+
+
+def weights_digest(model: torch.nn.Module) -> str:
+    """``sha256:`` digest of every tensor in ``model.state_dict()`` (name, dtype, shape, bytes).
+
+    Cached per model and recomputed only when a tensor is replaced or modified in place (its storage or
+    version counter changes: training steps, ``load_state_dict``), so sessions on one model pay for it once."""
+    sd = model.state_dict(keep_vars=True)
+    try:
+        key: Optional[tuple] = tuple((name, t.data_ptr(), t._version, str(t.dtype), tuple(t.shape))
+                                     for name, t in sd.items())
+    except RuntimeError:  # inference-mode tensors have no version counter: never cache
+        key = None
+    hit = _WEIGHTS_DIGESTS.get(model)
+    if key is not None and hit is not None and hit[0] == key:
+        return hit[1]
+    h = hashlib.sha256()
+    for name, t in sd.items():
+        h.update(canonical_json([name, str(t.dtype), list(t.shape)]).encode("utf-8"))
+        h.update(t.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes())
+    digest = "sha256:" + h.hexdigest()
+    if key is not None:
+        _WEIGHTS_DIGESTS[model] = (key, digest)
+    return digest
+
+
+class _Family:
+    """What a session shares with its forks (one session ID, one log): checkpoints and the live members, so a
+    deletion through any of them reaches the state all of them hold."""
+
+    def __init__(self) -> None:
+        self.checkpoints: dict[str, Checkpoint] = {}
+        self.members: "weakref.WeakSet[Session]" = weakref.WeakSet()
+
+
+def _ingest_blobs(events) -> set[str]:
+    """Media blob hashes the ingest events among ``events`` reference."""
+    return {h for e in events if e.kind == "ingest" for s in e.payload.get("multimodal", []) for h in _spec_blobs(s)}
+
+
 class Session:
     def __init__(
         self,
@@ -144,15 +191,20 @@ class Session:
         announce_attach: bool = False,
         text_encoder: Optional[Callable[[str], Sequence[int]]] = None,
         loop_passes: Optional[int] = None,
-        _checkpoints: Optional[dict[str, Checkpoint]] = None,
+        model_version: Optional[str] = None,
+        _family: Optional[_Family] = None,
     ) -> None:
+        """``model_version`` names the weights for memory snapshots and prefix keys (e.g. a checkpoint hash); by
+        default it is a digest of the config fingerprint and :func:`weights_digest`, so two checkpoints of one
+        architecture never share a snapshot or a prefix-cache entry."""
         self.model = model
         self.text_encoder = text_encoder  # spells text timestamps (multimodal.timestamp_mode: text)
         # Passes over the looped block for new state; a logged loop_passes note overrides it on replay.
         self._base_passes = model.resolve_loop_passes(loop_passes, None)
         self.loop_passes = self._base_passes
         self.tenant_id, self.session_id, self.branch_id = tenant_id, session_id, branch_id
-        self.model_version = model.cfg.fingerprint()
+        self.model_version = (model_version if model_version is not None
+                              else content_hash([model.cfg.fingerprint(), weights_digest(model)]))
         self.tokenizer_version = tokenizer_version
         self.memory_enabled = memory_enabled and model.cfg.memory.enabled
         self.clock = clock
@@ -165,7 +217,9 @@ class Session:
         self.log = event_log if event_log is not None else EventLog(tenant_id, session_id, clock=clock)
         if self.log.tenant_id != tenant_id:
             raise TenantIsolationError("event log belongs to another tenant")
-        self.checkpoints: dict[str, Checkpoint] = _checkpoints if _checkpoints is not None else {}
+        self._family = _family if _family is not None else _Family()
+        self._family.members.add(self)
+        self.checkpoints: dict[str, Checkpoint] = self._family.checkpoints
         self._reset_state()
         meta = {"model_version": self.model_version, "tokenizer_version": tokenizer_version,
                 "memory_enabled": self.memory_enabled}
@@ -204,6 +258,47 @@ class Session:
     def _has_content(self) -> bool:
         return any(e.kind == "ingest" or (e.kind == "note" and e.payload.get("role") == "assistant")
                    for e in self.log.replay(self.branch_id))
+
+    def _live_state(self) -> tuple:
+        """References to the live state, for :meth:`_set_live_state` to undo a failed operation. The model forward
+        and memory updates return new objects and never modify these in place, so no copy of the cache is needed."""
+        return (self.cache, None if self.memory is None else dict(self.memory),
+                {i: list(v) for i, v in self._buffer.items()}, list(self._buffer_trust), list(self._buffer_write),
+                self._last_logits, list(self._pending_assistant), self._compaction_id, self.loop_passes)
+
+    def _set_live_state(self, saved: tuple) -> None:
+        (self.cache, self.memory, self._buffer, self._buffer_trust, self._buffer_write, self._last_logits,
+         self._pending_assistant, self._compaction_id, self.loop_passes) = saved
+
+    def _release_unused(self, hashes) -> None:
+        """Release this session's reference to media blobs no surviving ingest in the log uses."""
+        for h in set(hashes) - _ingest_blobs(self.log.events(tenant_id=self.tenant_id)):
+            self.store.release(self.tenant_id, h, self.session_id)
+
+    def _logged_ingest(self, process: Callable[[], list["_MemoryUpdate"]], *, segment_hash: str, asset_refs: list[str],
+                       trust: Trust, preprocessing: Optional[dict], extra: dict,
+                       blobs: Sequence[tuple[str, bytes]] = ()) -> Event:
+        """Run ``process`` (the model over the new positions), store ``blobs`` and log the ingest, all or nothing.
+
+        The payload is serialised before anything changes (a value JSON cannot encode fails here, not after the
+        forward); if the forward, the blob store or the log append fails, the working context and memory are put
+        back and blobs this ingest stored that no logged ingest uses are released, so no state or media exists that
+        the authoritative log does not record."""
+        canonical_json([segment_hash, asset_refs, preprocessing or {}, extra])  # raises TypeError before any change
+        saved, stored = self._live_state(), []
+        try:
+            updates = process()
+            for kind, data in blobs:
+                stored.append(self.store.put_bytes(self.tenant_id, kind, data, owner=self.session_id))
+            ev = self.log.append_ingest(segment_hash=segment_hash, asset_refs=asset_refs, trust=trust,
+                                        preprocessing=preprocessing, branch_id=self.branch_id, extra=extra)
+        except BaseException:
+            self._set_live_state(saved)
+            self._release_unused(stored)
+            raise
+        self._log_memory_updates(ev, updates)
+        self._checkpoint()
+        return ev
 
     @property
     def tokens(self) -> int:
@@ -281,62 +376,66 @@ class Session:
         preprocessing: Optional[dict] = None,
         allow_memory_write: bool = True,
     ) -> Event:
-        """Append text/tool tokens to the session. Returns the authoritative ingest event."""
+        """Append text/tool tokens to the session. Returns the authoritative ingest event.
+
+        All or nothing: if the payload cannot be logged (e.g. a numpy scalar in ``preprocessing``), the forward
+        fails or the log refuses the event, the session is left as it was."""
         self._alive()
         self.commit_assistant()
         ids = [int(t) for t in token_ids]
         if not ids:
             raise ValueError("empty ingest")
-        updates = self._process([trust.value] * len(ids), allow_memory_write, ids=ids)
-        ev = self.log.append_ingest(
-            segment_hash=content_hash(ids), asset_refs=asset_refs, trust=trust, preprocessing=preprocessing,
-            branch_id=self.branch_id, extra={"tokens": ids, "allow_memory_write": allow_memory_write},
-        )
-        self._log_memory_updates(ev, updates)
-        self._checkpoint()
-        return ev
+        labels = [trust.value] * len(ids)
+        return self._logged_ingest(
+            lambda: self._process(labels, allow_memory_write, ids=ids), segment_hash=content_hash(ids),
+            asset_refs=list(asset_refs), trust=trust, preprocessing=preprocessing,
+            extra={"tokens": ids, "allow_memory_write": allow_memory_write})
 
     def ingest_media(self, parts: Sequence[Part], *, allow_memory_write: bool = True) -> Event:
         """Encode and append interleaved text/image/audio/video parts (§5).
 
         Raw tensors go to the artifact store; the ingest event records only blob
         hashes and preprocessing parameters, so replay rebuilds identical state.
+        The blobs are stored only once the forward has succeeded, and released
+        again if the event cannot be logged (see :meth:`_logged_ingest`).
         """
         self._alive()
         self.commit_assistant()
         if self.model.multimodal is None:
             raise ValueError("model was built without the multimodal front end")
-        specs = [self._store_part(p) for p in parts]
+        blobs: list[tuple[str, bytes]] = []
+        specs = [self._part_spec(p, blobs) for p in parts]
         seq = build_sequence(self.model, parts, text_encoder=self.text_encoder)
-        updates = self._process(seq.trust, allow_memory_write, embeds=seq.inputs_embeds, modality_ids=seq.modality_ids,
-                                ngram_ids=seq.input_ids)
         mm = self.model.cfg.multimodal
-        ev = self.log.append_ingest(
+        return self._logged_ingest(
+            lambda: self._process(seq.trust, allow_memory_write, embeds=seq.inputs_embeds,
+                                  modality_ids=seq.modality_ids, ngram_ids=seq.input_ids),
             segment_hash=seq.content_hash, asset_refs=[h for s in specs for h in _spec_blobs(s)],
             trust=_least_trusted(seq.trust),
             preprocessing={"patch": mm.patch_size, "sr": mm.audio_sample_rate, "hop_ms": mm.hop_ms, "mel_bins": mm.mel_bins},
-            branch_id=self.branch_id,
             extra={"multimodal": specs, "positions": seq.length, "allow_memory_write": allow_memory_write},
-        )
-        self._log_memory_updates(ev, updates)
-        self._checkpoint()
-        return ev
+            blobs=blobs)
 
-    def _put(self, kind: str, t: torch.Tensor) -> str:
-        return self.store.put_bytes(self.tenant_id, kind, tensor_to_bytes(t), owner=self.session_id)
+    @staticmethod
+    def _blob(blobs: list[tuple[str, bytes]], kind: str, t: torch.Tensor) -> str:
+        """Queue ``t`` for the artifact store; returns the hash :meth:`ArtifactStore.put_bytes` will give it."""
+        data = tensor_to_bytes(t)
+        blobs.append((kind, data))
+        return content_hash(data)
 
-    def _store_part(self, p: Part) -> dict:
+    def _part_spec(self, p: Part, blobs: list[tuple[str, bytes]]) -> dict:
+        """The logged spec of one part; its media tensors are queued on ``blobs`` (stored by :meth:`_logged_ingest`)."""
         if isinstance(p, TextPart):
             return {"type": "text", "ids": [int(t) for t in p.ids], "trust": p.trust.value}
         if isinstance(p, ImagePart):
-            return {"type": "image", "blob": self._put("image", p.image), "n_tokens": p.n_tokens,
+            return {"type": "image", "blob": self._blob(blobs, "image", p.image), "n_tokens": p.n_tokens,
                     "asset_id": p.asset_id, "trust": p.trust.value}
         if isinstance(p, AVPart):
             spec = {
                 "type": "av", "asset_id": p.asset_id,
-                "frames": None if p.frames is None else self._put("video_frames", p.frames),
+                "frames": None if p.frames is None else self._blob(blobs, "video_frames", p.frames),
                 "frame_times_ms": None if p.frame_times_ms is None else [int(x) for x in p.frame_times_ms.tolist()],
-                "audio": None if p.audio is None else self._put("audio", p.audio),
+                "audio": None if p.audio is None else self._blob(blobs, "audio", p.audio),
                 "tokens_per_frame": p.tokens_per_frame, "window_ms": p.window_ms,
                 "hifi": p.high_fidelity_audio, "trust": p.trust.value,
             }
@@ -486,7 +585,9 @@ class Session:
 
         Raises :class:`CompactionError` (state left empty) when no compaction is valid and the raw lineage is
         longer than the model context, e.g. after a deletion cascaded every compaction: the branch must be
-        compacted afresh (:func:`runtime.compaction.compact_session`, or delete through :meth:`forget`).
+        compacted afresh (:func:`runtime.compaction.compact_session`, or delete through :meth:`forget`). Any other
+        failure part-way (e.g. a media blob that is gone) also leaves the state empty, never half rebuilt, so the
+        next use rebuilds from the log.
         """
         lineage = list(self.log.replay(branch_id, tenant_id=self.tenant_id))
         notes = [e.payload["loop_passes"] for e in lineage if e.kind == "note" and "loop_passes" in e.payload]
@@ -495,32 +596,41 @@ class Session:
         active = lineage[comp].event_id if comp >= 0 else None
         start = 0
         self._reset_state()
-        if comp < 0:
-            raw = sum(context_positions(e) for e in lineage if is_context_event(e))
-            limit = max(self.model.cfg.model.context_targets)
-            if raw > limit:
-                raise CompactionError(
-                    f"re-compaction required after deletion: branch {branch_id} has no valid compaction and its raw "
-                    f"log ({raw} positions) exceeds the model context ({limit}); compact it (compact_session) or "
-                    "delete through Session.forget")
-        restored = False
-        if use_checkpoints:
-            # never restore state that saw deleted content. State under a compaction was rebuilt from its recipe
-            # (cited, non-deleted events only), so only deletions after the compaction event can be in it.
-            limit = self._first_deleted_index(branch_id, lineage, start=comp + 1 if comp >= 0 else 0)
-            for i in range(min(len(lineage), limit) - 1, max(comp, 0) - 1, -1):
-                cp = self.checkpoints.get(lineage[i].event_id)
-                if (cp is not None and (cp.cache is None or cp.cache.loop_passes == self.loop_passes)
-                        and cp.compaction == active):
-                    self._restore(cp)
-                    start = i + 1
-                    restored = True
-                    break
-        if not restored and comp >= 0:
-            self._apply_compaction(lineage[comp])
-            start = comp + 1
-        for ev in lineage[start:]:
-            self._apply(ev)
+        try:
+            if comp < 0:
+                raw = sum(context_positions(e) for e in lineage if is_context_event(e))
+                limit = max(self.model.cfg.model.context_targets)
+                if raw > limit:
+                    raise CompactionError(
+                        f"re-compaction required after deletion: branch {branch_id} has no valid compaction and its "
+                        f"raw log ({raw} positions) exceeds the model context ({limit}); compact it (compact_session) "
+                        "or delete through Session.forget")
+            restored = False
+            if use_checkpoints:
+                # never restore state that saw deleted content. State under a compaction was rebuilt from its recipe
+                # (cited, non-deleted events only), so only deletions after the compaction event can be in it.
+                limit = self._first_deleted_index(branch_id, lineage, start=comp + 1 if comp >= 0 else 0)
+                # an empty working context is a valid checkpoint only before the first context event: one after it
+                # is reclaimed state checkpointed by mistake, and restoring it would skip the replay
+                first_ctx = next((i for i, e in enumerate(lineage) if is_context_event(e) or e.kind == COMPACTION_KIND),
+                                 len(lineage))
+                for i in range(min(len(lineage), limit) - 1, max(comp, 0) - 1, -1):
+                    cp = self.checkpoints.get(lineage[i].event_id)
+                    if cp is None or (cp.cache is None and i >= first_ctx):
+                        continue
+                    if (cp.cache is None or cp.cache.loop_passes == self.loop_passes) and cp.compaction == active:
+                        self._restore(cp)
+                        start = i + 1
+                        restored = True
+                        break
+            if not restored and comp >= 0:
+                self._apply_compaction(lineage[comp])
+                start = comp + 1
+            for ev in lineage[start:]:
+                self._apply(ev)
+        except BaseException:
+            self._reset_state()
+            raise
 
     @property
     def _vocab(self) -> tuple[int, int]:
@@ -578,8 +688,9 @@ class Session:
         """Log a ``context_compaction`` (a derived view of this branch) and rebuild the working context from it.
 
         Use :func:`runtime.compaction.compact_session` to build the payload. The payload is checked with
-        :func:`runtime.compaction.compaction_status` before anything is logged, and the event log refuses it if a
-        cited event is deleted in the meantime.
+        :func:`runtime.compaction.compaction_status` before anything is logged, and the event log refuses it
+        (:class:`CompactionError` here) if a cited event is deleted in the meantime or another writer appends to the
+        branch after its point (that event would be neither cited nor replayed); build a fresh payload and retry.
         """
         if self.deleted:
             raise SessionDeletedError(f"session {self.session_id} was deleted")
@@ -638,8 +749,10 @@ class Session:
         ``allow_memory_write``, ``memory_enabled`` and a digest of the memory state itself are hashed (the digest
         covers what :meth:`load_memory_snapshot` changes without logging anything). Raises ``ValueError`` when the
         working context was not rebuilt from the branch's current compaction view (e.g. a deletion cascaded it):
-        no key describes that state.
+        no key describes that state. A reclaimed session is rebuilt first, so the key (``boundary_tokens``
+        included) describes the head state, never the evicted one.
         """
+        self._alive()
         if self._pending_assistant:
             raise ValueError("prefix keys are taken at committed events: call commit_assistant() first")
         lineage = list(self.log.replay(self.branch_id, tenant_id=self.tenant_id))
@@ -668,12 +781,28 @@ class Session:
                          self.tokens, self.loop_passes, trust_digest(labels))
 
     def attach_branch(self, branch_id: str) -> None:
-        """Adopt an existing branch (e.g. one the control plane created for undo/repair)."""
+        """Adopt an existing branch (e.g. one the control plane created for undo/repair).
+
+        The session moves to ``branch_id`` only once its state is rebuilt. An unknown branch changes nothing; a
+        rebuild that fails part-way leaves the session on its current branch with empty state, rebuilt from the log
+        on next use. The one exception is a branch that must be compacted afresh (:class:`CompactionError`, e.g. a
+        deletion cascaded its compactions): it is adopted with empty state, so that
+        :func:`runtime.compaction.compact_session` can compact it (as the planner does); until then every use of the
+        session raises the same error."""
         if self.deleted:
             raise SessionDeletedError("session was deleted")
+        self.log.head(branch_id)  # unknown branch: EventLogError before anything changes
         self.commit_assistant()
+        passes = self.loop_passes
+        try:
+            self._rebuild(branch_id, use_checkpoints=True)
+        except CompactionError:
+            self.branch_id = branch_id
+            raise
+        except BaseException:
+            self.loop_passes = passes  # the state is empty (see _rebuild); the current branch's count still holds
+            raise
         self.branch_id = branch_id
-        self._rebuild(branch_id, use_checkpoints=True)
         self._checkpoint()
 
     def fork(self, parent_event_id: str, reason: str, *, name: Optional[str] = None, tenant_id: Optional[str] = None) -> "Session":
@@ -688,13 +817,21 @@ class Session:
         child = Session(self.model, self.tenant_id, self.session_id, event_log=self.log, branch_id=branch,
                         tokenizer_version=self.tokenizer_version, memory_enabled=self.memory_enabled, clock=self.clock,
                         ttl_seconds=self.ttl, artifact_store=self.store, text_encoder=self.text_encoder,
-                        loop_passes=self._base_passes, _checkpoints=self.checkpoints)
+                        loop_passes=self._base_passes, model_version=self.model_version, _family=self._family)
         child._rebuild(branch, use_checkpoints=True)
         child._checkpoint()
         return child
 
     # ------------------------------------------------------------ governance
+    def _describe(self) -> None:
+        """Before reporting on the state: rebuild a reclaimed session (a deleted one holds none and is reported as
+        such rather than raising)."""
+        if not self.deleted:
+            self._alive()
+
     def memory_hash(self) -> Optional[str]:
+        """Hash of the fast weights at the branch head (a reclaimed session is rebuilt first); ``None`` without memory."""
+        self._describe()
         if self.memory is None:
             return None
         return content_hash([content_hash(s.W1.detach().float().cpu().numpy().tobytes())
@@ -702,6 +839,9 @@ class Session:
                              for _, s in sorted(self.memory.items())])
 
     def snapshot_memory(self) -> dict:
+        """Neural memory at the branch head, stamped with the head event and the model/tokenizer versions (a
+        reclaimed session is rebuilt first, so the stamp never labels evicted, fresh memory)."""
+        self._alive()
         if self.memory is None:
             raise RuntimeError("memory is disabled for this session")
         head = self.log.head(self.branch_id)
@@ -715,6 +855,9 @@ class Session:
         }
 
     def load_memory_snapshot(self, snap: dict) -> None:
+        """Replace neural memory with ``snap`` (not logged). A reclaimed session is rebuilt first, so the next call's
+        rebuild does not discard the loaded memory."""
+        self._alive()
         if snap.get("tenant_id") != self.tenant_id:
             raise TenantIsolationError("memory snapshot belongs to another tenant")
         if snap.get("model_version") != self.model_version or snap.get("tokenizer_version") != self.tokenizer_version:
@@ -724,9 +867,15 @@ class Session:
         self.memory = _clone_mem(snap["states"])
 
     def reset_memory(self) -> None:
+        """Replace neural memory with fresh memory and log a ``memory_reset`` note (replay and forks reset too).
+
+        A reclaimed session is rebuilt first and pending model output is committed before the note, so the
+        checkpoint taken at the note holds exactly what the log records up to it."""
+        self._alive()
         if self.memory_enabled:
-            self.memory = self._fresh_memory()
+            self.commit_assistant()
             self.log.append("note", {"memory_reset": True}, branch_id=self.branch_id)
+            self.memory = self._fresh_memory()
             self._checkpoint()
 
     def expired(self, now: Optional[float] = None) -> bool:
@@ -744,22 +893,25 @@ class Session:
                 del self.checkpoints[eid]
 
     def delete(self, reason: str = "user_request") -> Event:
-        """Remove all three state forms and this session's media blobs."""
-        self._pending_assistant = []
-        lineage = [e for e in self.log.replay(self.branch_id) if not self.log.is_deleted(e.event_id)]
-        blobs = {h for e in lineage if e.kind == "ingest" for s in e.payload.get("multimodal", []) for h in _spec_blobs(s)}
-        tomb = self.log.delete([e.event_id for e in lineage], reason, tenant_id=self.tenant_id)
+        """Remove all three state forms and this session's media blobs, on every branch.
+
+        Every event of the session that is not yet deleted (every branch's, not only this one's; tombstones stay as
+        the audit record) is purged, the media blobs they reference are released, every checkpoint is dropped, and
+        this session and its live forks lose their working context and memory and refuse further use."""
+        events = [e for e in self.log.events(tenant_id=self.tenant_id) if e.kind != "delete"]
+        blobs = _ingest_blobs(events)
+        tomb = self.log.delete([e.event_id for e in events], reason, tenant_id=self.tenant_id)
         for h in blobs:
             self._released[h] = self.store.release(self.tenant_id, h, self.session_id)
-        self.cache = None
-        self.memory = None
-        self._buffer = {i: [] for i in self.model.anchor_indices}
-        self._buffer_trust = []
-        self._buffer_write = []
-        self._last_logits = None
-        for e in lineage:
-            self.checkpoints.pop(e.event_id, None)
-        self.deleted = True
+        for member in list(self._family.members):  # forks share the log and the checkpoints
+            member.cache = None
+            member.memory = None
+            member._buffer = {i: [] for i in member.model.anchor_indices}
+            member._buffer_trust, member._buffer_write = [], []
+            member._last_logits = None
+            member._pending_assistant = []
+            member.deleted = True
+        self.checkpoints.clear()
         return tomb
 
     def forget(self, event_ids: Sequence[str], reason: str, *, tokenizer, compactor=None, policy=None) -> Event:
@@ -778,11 +930,9 @@ class Session:
             raise SessionDeletedError(f"session {self.session_id} was deleted")
         self.commit_assistant()
         ids = list(event_ids)
-        blobs = {h for e in (self.log.get(i, tenant_id=self.tenant_id) for i in ids) if e.kind == "ingest"
-                 for s in e.payload.get("multimodal", []) for h in _spec_blobs(s)}
+        blobs = _ingest_blobs(self.log.get(i, tenant_id=self.tenant_id) for i in ids)
         tomb = self.log.delete(ids, reason, tenant_id=self.tenant_id)
-        used = {h for e in self.log.events(tenant_id=self.tenant_id) if e.kind == "ingest"
-                for s in e.payload.get("multimodal", []) for h in _spec_blobs(s)}
+        used = _ingest_blobs(self.log.events(tenant_id=self.tenant_id))
         for h in blobs - used:
             self._released[h] = self.store.release(self.tenant_id, h, self.session_id)
         self._reset_state()
@@ -796,14 +946,22 @@ class Session:
         return tomb
 
     def verify_deleted(self) -> bool:
-        if not self.deleted or self.cache is not None or self.memory is not None:
+        """True when the session was deleted and nothing of it remains: every event on every branch is purged (in
+        memory and on disk), no checkpoint is held, neither this session nor a live fork holds a working context or
+        memory, and every media blob whose last reference it released is gone from the store."""
+        if not self.deleted or self.checkpoints:
             return False
-        evs = [e for e in self.log.replay(self.branch_id, include_deleted=True) if e.kind != "delete"]
-        logs_ok = all(self.log.verify_deleted(e.event_id) for e in evs) and not any(e.event_id in self.checkpoints for e in evs)
+        if any(m.cache is not None or m.memory is not None for m in list(self._family.members)):
+            return False
+        evs = [e for e in self.log.events(include_deleted=True, tenant_id=self.tenant_id) if e.kind != "delete"]
+        logs_ok = all(self.log.verify_deleted(e.event_id) for e in evs)
         media_ok = all(not self.store.contains(self.tenant_id, h) for h, purged in self._released.items() if purged)
         return logs_ok and media_ok
 
     def state_bytes(self) -> dict[str, int]:
+        """Bytes of each state form at the branch head (a reclaimed session is rebuilt first; a deleted one holds
+        none)."""
+        self._describe()
         mem = 0 if self.memory is None else sum(s.weight_and_momentum_bytes() for s in self.memory.values())
         return {
             "kv": 0 if self.cache is None else self.cache.kv_bytes(),
@@ -836,10 +994,12 @@ class SessionManager:
         return self._sessions[key]
 
     def get(self, tenant_id: str, session_id: str) -> Session:
-        for (t, s), sess in self._sessions.items():
-            if s == session_id and t != tenant_id:
-                raise TenantIsolationError("session belongs to another tenant")
-        return self._sessions[(tenant_id, session_id)]
+        """``tenant_id``'s session ``session_id``. ``KeyError`` when the tenant has none, whether or not another
+        tenant uses the same session ID (session IDs are per tenant, and another tenant's are never revealed)."""
+        try:
+            return self._sessions[(tenant_id, session_id)]
+        except KeyError:
+            raise KeyError(f"tenant {tenant_id!r} has no session {session_id!r}") from None
 
     def reclaim_idle(self) -> list[tuple[str, str]]:
         now = self.clock()
@@ -852,4 +1012,4 @@ class SessionManager:
 
 
 __all__ = ["Session", "SessionManager", "Checkpoint", "IncompatibleSnapshotError", "SessionDeletedError",
-           "tensor_to_bytes", "bytes_to_tensor", "Modality"]
+           "tensor_to_bytes", "bytes_to_tensor", "weights_digest", "Modality"]

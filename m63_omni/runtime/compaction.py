@@ -921,9 +921,65 @@ def _recipe(request: CompactionRequest, segments: Sequence[Mapping[str, Any]]) -
 
 
 # ================================================================== validity
+_TRUST_VALUES = frozenset(t.value for t in Trust)
+
+
+def _is_int(x: Any) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def _str_list(x: Any) -> bool:
+    return isinstance(x, list) and all(isinstance(i, str) for i in x)
+
+
+def _malformed(p: Mapping[str, Any]) -> Optional[str]:
+    """Why ``p`` is not shaped like a compaction payload the runtime can read, or ``None``.
+
+    Everything :func:`compaction_status` and a rebuild from the recipe (``Session._apply_compaction``,
+    :func:`rebuilt_positions`, ``Session.prefix_key``) index into is checked here, so a malformed event in a shared
+    log is an invalid compaction that replay ignores, never an exception in every replay of the branch."""
+    if not isinstance(p.get("point"), str):
+        return "point is not an event id"
+    covers = p.get("covers") or {}
+    if not isinstance(covers, dict) or not _str_list(covers.get("event_ids") or []):
+        return "covers is not a list of event ids"
+    for key in ("pinned", "kept", "recent", "dropped_reasoning"):
+        if not _str_list(p.get(key) or []):
+            return f"{key} is not a list of event ids"
+    if not isinstance(p.get("summary") or {}, dict):
+        return "summary is not a mapping"
+    segs = p.get("segments") or []
+    if not isinstance(segs, list):
+        return "segments is not a list"
+    for s in segs:
+        if (not isinstance(s, dict) or s.get("trust") not in _TRUST_VALUES or not isinstance(s.get("items") or [], list)
+                or not isinstance(s.get("tokens"), list) or not all(_is_int(t) for t in s["tokens"])):
+            return "segment is not {trust, items, tokens}"
+    context = p.get("context") or []
+    if not isinstance(context, list):
+        return "context is not a list"
+    for entry in context:
+        if not isinstance(entry, dict):
+            return "context entry is not a mapping"
+        if "segment" in entry:
+            if not _is_int(entry["segment"]):
+                return "context segment index is not an integer"
+        elif not isinstance(entry.get("event"), str):
+            return "context entry names no event"
+        elif "span" in entry and not (isinstance(entry["span"], list) and len(entry["span"]) == 2
+                                      and all(_is_int(x) for x in entry["span"])):
+            return "context span is malformed"
+    return None
+
+
 def compaction_status(log: EventLog, ev: Event, *, lineage_ids: Optional[Collection[str]] = None,
                       tokenizer_version: Optional[str] = None, vocab: Optional[tuple[int, int]] = None) -> str:
     """``"ok"`` when the compaction can stand in for the events it cites, else the reason it cannot.
+
+    The compaction's ``point`` must be the last event before it on its lineage (:func:`compaction_point` of the
+    events its parent link leads to, deleted events excluded): an event logged between the point and the compaction
+    would be neither cited by it nor replayed after it. A malformed payload (``"malformed payload: ..."``) is
+    invalid, never an exception.
 
     With ``vocab = (vocab_size, special_tokens)`` every summary segment must also be a bracketed tool result
     (``<|tool_result|> ... <|/tool_result|>``, with the untrusted markers inside when untrusted) whose body holds
@@ -933,13 +989,18 @@ def compaction_status(log: EventLog, ev: Event, *, lineage_ids: Optional[Collect
     if log.is_deleted(ev.event_id):
         return "deleted"
     p = ev.payload
+    if not isinstance(p, dict):
+        return "malformed payload: not a mapping"
     if p.get("policy_version") != POLICY_VERSION:
         return "unknown policy version"
     if tokenizer_version is not None and p.get("tokenizer_version") != tokenizer_version:
         return "tokenizer changed (summary tokens are tokenizer-specific)"
-    cited = compaction_cited_ids(p) | {p.get("point")}
+    why = _malformed(p)
+    if why:
+        return f"malformed payload: {why}"
+    cited = compaction_cited_ids(p) | {p["point"]}
     for eid in cited:
-        if not isinstance(eid, str) or eid not in log:
+        if eid not in log:
             return f"cites unknown event {eid}"
         if log.is_deleted(eid):
             return f"cited event {eid} was deleted"
@@ -947,6 +1008,8 @@ def compaction_status(log: EventLog, ev: Event, *, lineage_ids: Optional[Collect
             return f"cited event {eid} is not on this lineage"
     if log.get(p["point"]).chain_hash != p.get("point_chain_hash"):
         return "chain hash at the compaction point does not match"
+    if ev.parent_id is None or ev.parent_id not in log or _last_usable_before(log, ev.parent_id) != p["point"]:
+        return "the compaction point is not the last event before the compaction"
     floor = least_trusted([log.get(c).trust for c in compaction_cited_ids(p)]).value
     if p.get("trust") != floor:
         return f"trust {p.get('trust')!r} is not the minimum of the cited events ({floor})"
@@ -954,7 +1017,11 @@ def compaction_status(log: EventLog, ev: Event, *, lineage_ids: Optional[Collect
         return "event label differs from the compaction's trust"
     try:
         summary = CompactionSummary.from_dict(p.get("summary") or {})
-    except (KeyError, TypeError, ValueError):
+        for it in summary.items:
+            Trust(it.trust)
+            if not all(isinstance(c, str) for c in it.cites):
+                raise TypeError("cites")
+    except (KeyError, TypeError, ValueError, AttributeError):
         return "malformed summary"
     if content_hash(summary.to_dict()) != p.get("summary_hash"):
         return "summary hash mismatch"
@@ -967,9 +1034,9 @@ def compaction_status(log: EventLog, ev: Event, *, lineage_ids: Optional[Collect
     segs = p.get("segments") or []
     for s in segs:
         idx = s.get("items") or []
-        if any(not isinstance(i, int) or not 0 <= i < len(summary.items) for i in idx):
+        if any(not _is_int(i) or not 0 <= i < len(summary.items) for i in idx):
             return "segment renders an unknown item"
-        t = Trust(s.get("trust", Trust.UNTRUSTED.value))
+        t = Trust(s["trust"])
         if t.rank < Trust.TOOL_VERIFIED.rank or any(Trust(summary.items[i].trust).rank > t.rank for i in idx):
             return "segment rendered above its items' trust"
     shown = rendered_items(segs)
@@ -982,15 +1049,24 @@ def compaction_status(log: EventLog, ev: Event, *, lineage_ids: Optional[Collect
             return why
     for entry in p.get("context") or []:
         if "segment" in entry:
-            if not isinstance(entry["segment"], int) or not 0 <= entry["segment"] < len(segs):
+            if not 0 <= entry["segment"] < len(segs):
                 return "context names an unknown segment"
-        elif entry.get("event") not in cited or not is_context_event(log.get(entry["event"])):
+        elif entry["event"] not in cited or not is_context_event(log.get(entry["event"])):
             return "context re-reads an event it does not cite"
-        elif "span" in entry and not (isinstance(entry["span"], list) and len(entry["span"]) == 2
-                                      and all(isinstance(x, int) for x in entry["span"])
-                                      and 0 <= entry["span"][0] < entry["span"][1]):
+        elif "span" in entry and not 0 <= entry["span"][0] < entry["span"][1]:
             return "context span is malformed"
     return "ok"
+
+
+def _last_usable_before(log: EventLog, event_id: str) -> Optional[str]:
+    """:func:`compaction_point` of the lineage ending at ``event_id`` (deleted events excluded), without copying it."""
+    cur: Optional[str] = event_id
+    while cur is not None:
+        e = log.get(cur)
+        if not log.is_deleted(cur) and e.kind not in _SKIP_KINDS:
+            return cur
+        cur = e.parent_id
+    return None
 
 
 def _segment_structure(segs: Sequence[Mapping[str, Any]], vocab: tuple[int, int]) -> Optional[str]:

@@ -174,7 +174,7 @@ def test_manager_isolation_and_reclaimer(model, cfg):
     mgr = SessionManager(model, clock=lambda: clock[0])
     a = mgr.open("ta", "s", ttl_seconds=5)
     a.ingest([1, 2, 3])
-    with pytest.raises(TenantIsolationError):
+    with pytest.raises(KeyError):  # an unknown session, whether or not another tenant uses the ID
         mgr.get("tb", "s")
     clock[0] = 60.0
     assert mgr.reclaim_idle() == [("ta", "s")]
