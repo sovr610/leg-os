@@ -155,17 +155,28 @@ def pattern_of(concrete_path: str) -> str:
 def _walk_path(data: Any, segs: list[tuple[str, bool]]) -> list[Any]:
     if not segs:
         return [data]
+    if isinstance(data, list):  # a list where an object is expected: every item (nested lists too)
+        return [v for item in data for v in _walk_path(item, segs)]
+    if isinstance(data, str):  # text where the path expects an object: that text is the field (fail closed)
+        return [data]
     (name, is_array), rest = segs[0], segs[1:]
     if not isinstance(data, Mapping) or name not in data:
         return []
     value = data[name]
-    if is_array:
-        return [v for item in (value if isinstance(value, list) else []) for v in _walk_path(item, rest)]
-    return _walk_path(value, rest)
+    if is_array and isinstance(value, list):
+        return [v for item in value for v in _walk_path(item, rest)]
+    return _walk_path(value, rest)  # a non-list at an ``[]`` segment is the single item
 
 
 def extract_fields(data: Any, paths: Iterable[str]) -> dict[str, list[Any]]:
-    """Values at each field path (``"tags"``, ``"segments[].text"``) that exists in ``data``."""
+    """Values at each field path (``"tags"``, ``"segments[].text"``) that exists in ``data``.
+
+    Shapes that do not match the path still yield their text, so untrusted free text cannot hide in an
+    unexpected shape (as :func:`~m63_omni.agent.provenance._values_at` does for arguments): a list where an
+    object is expected is searched item by item, a non-list at an ``[]`` segment is taken as the single
+    item, and a string where the path needs an object is returned itself. :func:`strip_fields` removes
+    exactly what this returns.
+    """
     out: dict[str, list[Any]] = {}
     for path in paths:
         found = _walk_path(data, _segments(path))
@@ -175,20 +186,24 @@ def extract_fields(data: Any, paths: Iterable[str]) -> dict[str, list[Any]]:
 
 
 def strip_fields(data: Any, paths: Iterable[str]) -> Any:
-    """Deep copy of ``data`` without the given field paths."""
+    """Deep copy of ``data`` without the given field paths (and whatever :func:`extract_fields` returns for them)."""
     data = copy.deepcopy(data)
 
     def drop(node: Any, segs: list[tuple[str, bool]]) -> None:
-        if not isinstance(node, dict) or not segs:
+        if not segs:
             return
-        (name, is_array), rest = segs[0], segs[1:]
+        if isinstance(node, list):  # a list where an object is expected: drop text items, walk the rest
+            node[:] = [item for item in node if not isinstance(item, str)]
+            for item in node:
+                drop(item, segs)
+            return
+        if not isinstance(node, dict):
+            return
+        (name, _), rest = segs[0], segs[1:]
         if name not in node:
             return
-        if not rest:
+        if not rest or isinstance(node[name], str):  # the field itself, or text where the path expects an object
             del node[name]
-        elif is_array and isinstance(node[name], list):
-            for item in node[name]:
-                drop(item, rest)
         else:
             drop(node[name], rest)
 
@@ -296,6 +311,7 @@ class ToolSpec:
         side_effect: whether the tool may produce new artifact versions.
         output_trust: trust label on outputs; ``UNTRUSTED`` unless the tool is a
             deterministic internal tool whose output is verified by construction.
+            Never ``SYSTEM``: that label marks control-plane text (rejections) only.
         reads / writes: argument fields whose values are artifact IDs the call
             may read / produce new versions of (least privilege).
         default_verifiers: verifiers that always run, whatever the model asks.
@@ -374,6 +390,8 @@ class ToolSpec:
             raise ValueError(f"{ref}: action_class must be one of {ACTION_CLASSES}")
         if self.origin not in TOOL_ORIGINS:
             raise ValueError(f"{ref}: origin must be one of {TOOL_ORIGINS}")
+        if self.output_trust is Trust.SYSTEM:  # SYSTEM receipts are rejections: they neither taint nor count as egress
+            raise ValueError(f"{ref}: output_trust cannot be system (that label is for control-plane text only)")
         for path, role in self.argument_roles.items():
             if role not in ARGUMENT_ROLES:
                 raise ValueError(f"{ref}: argument role {role!r} for {path!r} must be one of {sorted(ARGUMENT_ROLES)}")

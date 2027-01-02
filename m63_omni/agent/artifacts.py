@@ -1,8 +1,9 @@
 """Tenant-scoped, content-addressed artifact storage (blueprint §6, §10).
 
 "Raw media stays in artifact storage; the model receives typed references and
-compact representations" (§10). Blobs here are immutable and addressed by
-``content_hash``; a tool never mutates a blob, it returns a new version and the
+compact representations" (§10). Blobs here are immutable and content-addressed
+(JSON blobs by the hash of their canonical JSON encoding, raw bytes by the hash of
+the bytes); a tool never mutates a blob, it returns a new version and the
 control plane stores it. Which version of a named artifact (``asset_91``) is
 *current* on a branch is not stored here at all: it is derived from the
 authoritative event log (ingest events and verified commits), so undo by
@@ -102,9 +103,14 @@ class ArtifactStore:
             return self._bytes.pop((tenant_id, blob_hash), None) is not None
 
     def put(self, tenant_id: str, kind: str, content: Any) -> str:
-        """Store a JSON-serialisable blob; returns its ``sha256:`` hash (idempotent)."""
+        """Store a JSON-serialisable blob; returns the ``sha256:`` hash of its canonical JSON (idempotent).
+
+        The address is the hash of the stored encoding, so the string ``'{"a":1}'`` and the object
+        ``{"a": 1}`` get different addresses (for objects, arrays and numbers this equals
+        ``content_hash(content)``; a string is hashed as its JSON encoding, quotes included).
+        """
         encoded = canonical_json(content)
-        h = content_hash(json.loads(encoded))
+        h = content_hash(encoded.encode("utf-8"))
         with self._lock:
             self._blobs.setdefault((tenant_id, h), (kind, encoded))
         return h

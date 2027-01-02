@@ -192,7 +192,9 @@ def test_partial_commit_repairs_on_a_branch_from_pre_plan_state(cp, session, too
     assert cp.artifacts(session)["asset_91"].hash == h_repair
     # the failed path is preserved (not reversed) on main for audit and training
     assert cp.artifacts(session, MAIN_BRANCH)["asset_91"].hash == h1
-    assert result.outcome == "recovered"
+    # the repair replaced the failed timeline.corrupt call instead of redoing it: that call stays unresolved
+    assert result.final.status == "partial" and result.outcome == "failure"
+    assert [i.split(" ")[0] for i in result.final.unresolved_issues] == ["timeline.corrupt@1"]
     assert [a.hash for a in result.final.completed_artifacts] == [h_repair]
     assert "branch" in kinds(session)
 
